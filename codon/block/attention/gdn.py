@@ -74,7 +74,6 @@ class GatedDeltaAttention(BasicLinearAttention):
         return GatedDeltaAttentionLayerCache
 
     def _conv(self, x, conv, cache):
-        # x: (B, L, D) -> (B, L, D)，返回新的 conv 缓存 (B, D, conv_size-1)
         B, L, D = x.shape
         x = x.transpose(1, 2)
         if cache is None:
@@ -111,9 +110,9 @@ class GatedDeltaAttention(BasicLinearAttention):
         q = F.normalize(q, dim=-1) * (self.dk ** -0.5)
         k = F.normalize(k, dim=-1)
 
-        beta = torch.sigmoid(self.b_proj(hidden_states)).transpose(1, 2)   # (B, H, L)
+        beta = torch.sigmoid(self.b_proj(hidden_states)).transpose(1, 2)
         g = -self.A_log.exp() * F.softplus(self.a_proj(hidden_states) + self.dt_bias)
-        g = g.transpose(1, 2)                                              # (B, H, L)
+        g = g.transpose(1, 2)
 
         qf, kf, vf, bf, gf = (t.float() for t in (q, k, v, beta, g))
         if L == 1:
@@ -123,7 +122,7 @@ class GatedDeltaAttention(BasicLinearAttention):
         else:
             o, S = chunk_gated_delta_rule(qf, kf, vf, bf, gf, S0, self.chunk_size)
 
-        o = o.to(hidden_states.dtype).transpose(1, 2)                     # (B, L, H, Dv)
+        o = o.to(hidden_states.dtype).transpose(1, 2)
         gate = self.g_proj(hidden_states).view(B, L, self.num_heads, self.dv)
         o = self.o_norm(o, gate).reshape(B, L, -1)
         output = self.o_proj(o)
@@ -131,7 +130,6 @@ class GatedDeltaAttention(BasicLinearAttention):
         if use_cache:
             past_key_value.update(S, (cq, ck, cv), steps=L)
             return AttentionOutput(output=output, past_key_value=past_key_value)
-        # past_key_value 为 None：不建 cache，状态走 payload，由上层决定是否转 cache
         payload = {
             'state': S.detach(),
             'conv_state': tuple(c.detach() for c in (cq, ck, cv)),

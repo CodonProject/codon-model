@@ -51,7 +51,7 @@ LM = {
         '<|modality_image_start|>', '<|modality_image_pad|>', '<|modality_image_end|>',
         '<|modality_audio_start|>', '<|modality_audio_pad|>', '<|modality_audio_end|>',
         '<|modality_video_start|>', '<|modality_video_pad|>', '<|modality_video_end|>',
-        '<|frame_start|>', '<|frame_end|>', '<|frame_sep|>',
+        '<|frame_start|>', '<|frame_end|>', '<|frame_sep|>', '<|frame_pad|>',
         '<|timestamp_start|>', '<|timestamp_end|>',
         # Action token
         '<|action_start|>', '<|action_pad|>','<|action_end|>',

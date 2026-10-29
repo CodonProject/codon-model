@@ -1,5 +1,5 @@
 from codon.utils.tokens import PackedTokenizer
-from codon.res import EFFORT_DEFAULT, resolve_effort
+from codon.res import resolve_effort
 from dataclasses import dataclass, field
 from typing import Optional, Union, Literal, Sequence, Any
 import copy
