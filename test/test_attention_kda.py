@@ -1,0 +1,258 @@
+import os
+import sys
+
+project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, project_root)
+
+import unittest
+import torch
+import torch.nn.functional as F
+
+from codon.block.attention import KimiDeltaAttention
+from codon.block.attention.gdn import GatedRMSNorm
+from codon.model.cache import (
+    build_cache,
+    GatedDeltaAttentionLayerCache,
+    KimiDeltaAttentionLayerCache,
+)
+from codon.ops.attn_cuda.kda import (
+    recurrent_kimi_delta_rule,
+    chunk_kimi_delta_rule,
+    _auto_chunk_size,
+)
+from codon.ops.attn_cuda.gdn import chunk_gated_delta_rule
+
+
+class TestKimiDeltaRuleOps(unittest.TestCase):
+    '''KDA 递归算子：recurrent（decode）与 chunk（prefill）必须数值等价。'''
+
+    def setUp(self):
+        torch.manual_seed(0)
+        self.B, self.H, self.L, self.Dk, self.Dv = 2, 3, 130, 16, 16
+
+    def _inputs(self, L=None):
+        L = self.L if L is None else L
+        q = torch.randn(self.B, self.H, L, self.Dk)
+        k = torch.randn(self.B, self.H, L, self.Dk)
+        q = q / q.norm(dim=-1, keepdim=True)
+        k = k / k.norm(dim=-1, keepdim=True)
+        v = torch.randn(self.B, self.H, L, self.Dv)
+        beta = torch.rand(self.B, self.H, L)
+        g = -torch.rand(self.B, self.H, L, self.Dk) * 0.3   # log 衰减 <= 0
+        return q, k, v, beta, g
+
+    def test_chunk_matches_recurrent(self):
+        '''L 不是 chunk_size 整数倍时也要对齐（覆盖尾部 padding）。'''
+        q, k, v, beta, g = self._inputs()
+        o_ref, S_ref = recurrent_kimi_delta_rule(q, k, v, beta, g)
+        for chunk_size in (8, 16, 64):
+            with self.subTest(chunk_size=chunk_size):
+                o, S = chunk_kimi_delta_rule(q, k, v, beta, g, chunk_size=chunk_size)
+                self.assertLess((o - o_ref).abs().max().item(), 1e-5)
+                self.assertLess((S - S_ref).abs().max().item(), 1e-5)
+
+    def test_initial_state(self):
+        q, k, v, beta, g = self._inputs()
+        S0 = torch.randn(self.B, self.H, self.Dk, self.Dv)
+        o_ref, S_ref = recurrent_kimi_delta_rule(q, k, v, beta, g, S0)
+        o, S = chunk_kimi_delta_rule(q, k, v, beta, g, S0)
+        self.assertLess((o - o_ref).abs().max().item(), 1e-5)
+        self.assertLess((S - S_ref).abs().max().item(), 1e-5)
+
+    def test_degenerates_to_gdn(self):
+        '''各通道共享同一衰减时，KDA 应严格退化为 GDN（标量遗忘门）。'''
+        q, k, v, beta, g = self._inputs(L=96)
+        g_scalar = g[..., 0]
+        o_kda, S_kda = chunk_kimi_delta_rule(q, k, v, beta, g[..., :1].expand_as(g))
+        o_gdn, S_gdn = chunk_gated_delta_rule(q, k, v, beta, g_scalar)
+        self.assertLess((o_kda - o_gdn).abs().max().item(), 1e-5)
+        self.assertLess((S_kda - S_gdn).abs().max().item(), 1e-5)
+
+    def test_extreme_per_channel_decay(self):
+        '''一半通道瞬时遗忘（g=-50/step）、一半完全不遗忘：不得溢出成 inf/nan。'''
+        q, k, v, beta, _ = self._inputs()
+        g = torch.zeros(self.B, self.H, self.L, self.Dk)
+        g[..., ::2] = -50.0
+        o, S = chunk_kimi_delta_rule(q, k, v, beta, g)
+        self.assertTrue(torch.isfinite(o).all())
+        self.assertTrue(torch.isfinite(S).all())
+        o_ref, S_ref = recurrent_kimi_delta_rule(q, k, v, beta, g)
+        self.assertLess((o - o_ref).abs().max().item(), 1e-5)
+        self.assertLess((S - S_ref).abs().max().item(), 1e-5)
+
+    def test_large_chunks(self):
+        '''二分衰减核在 C=128/256（多层 2 的幂分解）下仍与递推一致。'''
+        q, k, v, beta, g = self._inputs(L=130)
+        o_ref, S_ref = recurrent_kimi_delta_rule(q, k, v, beta, g)
+        for chunk_size in (128, 256):
+            with self.subTest(chunk_size=chunk_size):
+                o, S = chunk_kimi_delta_rule(q, k, v, beta, g, chunk_size=chunk_size)
+                self.assertLess((o - o_ref).abs().max().item(), 1e-5)
+                self.assertLess((S - S_ref).abs().max().item(), 1e-5)
+
+    def test_auto_chunk_size(self):
+        '''chunk_size=None 按 L 选档（64 / 128 / 256），且结果仍等价。'''
+        self.assertEqual(_auto_chunk_size(512), 64)
+        self.assertEqual(_auto_chunk_size(768), 64)
+        self.assertEqual(_auto_chunk_size(769), 128)
+        self.assertEqual(_auto_chunk_size(2048), 128)
+        self.assertEqual(_auto_chunk_size(3072), 256)
+        for L in (130, 800):
+            with self.subTest(L=L):
+                q, k, v, beta, g = self._inputs(L=L)
+                o_ref, S_ref = recurrent_kimi_delta_rule(q, k, v, beta, g)
+                o, S = chunk_kimi_delta_rule(q, k, v, beta, g)      # 自动档
+                self.assertLess((o - o_ref).abs().max().item(), 1e-5)
+                self.assertLess((S - S_ref).abs().max().item(), 1e-5)
+
+    def test_legacy_tile_size_ignored(self):
+        '''旧版 tile 两级方案的 tile_size 参数保留兼容、不再影响结果。'''
+        q, k, v, beta, g = self._inputs()
+        a = chunk_kimi_delta_rule(q, k, v, beta, g, chunk_size=64, tile_size=8)
+        b = chunk_kimi_delta_rule(q, k, v, beta, g, chunk_size=64, tile_size=64)
+        self.assertLess((a[0] - b[0]).abs().max().item(), 1e-6)
+
+
+class TestGatedRMSNormActivation(unittest.TestCase):
+    '''GatedRMSNorm 的 activation 开关：GDN 用 silu（默认），KDA 用 sigmoid。'''
+
+    def test_activation_switch(self):
+        x = torch.randn(2, 3, 8)
+        gate = torch.randn(2, 3, 8)
+        silu_norm = GatedRMSNorm(8)
+        self.assertEqual(silu_norm.activation, 'silu')
+        self.assertTrue(torch.allclose(silu_norm(x, gate), silu_norm(x) * F.silu(gate)))
+        sigmoid_norm = GatedRMSNorm(8, activation='sigmoid')
+        self.assertTrue(torch.allclose(sigmoid_norm(x, gate), sigmoid_norm(x) * torch.sigmoid(gate)))
+
+
+class TestKimiDeltaAttention(unittest.TestCase):
+    '''KDA block：前向几何、cache 契约、prefill/decode 一致性、梯度。'''
+
+    def setUp(self):
+        torch.manual_seed(0)
+        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        self.B, self.L, self.hidden, self.heads = 2, 64, 128, 4
+        self.x = torch.randn(self.B, self.L, self.hidden, device=self.device)
+
+    def _model(self, **kwargs):
+        return KimiDeltaAttention(
+            hidden_size=self.hidden, num_heads=self.heads, head_k_dim=32, **kwargs
+        ).to(self.device)
+
+    def test_forward_and_cache(self):
+        model = self._model()
+        cache = build_cache(model)
+        self.assertIsInstance(cache, KimiDeltaAttentionLayerCache)
+
+        # 1. Prefill 阶段
+        res = model(self.x, past_key_value=cache)
+        self.assertEqual(res.output.shape, (self.B, self.L, self.hidden))
+        self.assertEqual(cache.seq_length, self.L)
+        self.assertEqual(cache.state.shape, (self.B, self.heads, 32, 32))
+
+        # 2. Decode 单步阶段
+        x_next = torch.randn(self.B, 1, self.hidden, device=self.device)
+        res = model(x_next, past_key_value=cache)
+        self.assertEqual(res.output.shape, (self.B, 1, self.hidden))
+        self.assertEqual(cache.seq_length, self.L + 1)
+
+    def test_cache_type_inherits_gdn(self):
+        '''继承 GDN 缓存，exp_loop._payload_to_cache 的 isinstance 分派才能复用。'''
+        cache = build_cache(self._model())
+        self.assertIsInstance(cache, GatedDeltaAttentionLayerCache)
+
+    def test_payload_contract(self):
+        model = self._model()
+        out = model(self.x)                      # 无 cache → 返回 payload
+        self.assertIsNone(out.past_key_value)
+        self.assertIn('state', out.payload)
+        self.assertIn('conv_state', out.payload)
+        self.assertEqual(out.payload['state'].shape, (self.B, self.heads, 32, 32))
+        self.assertEqual(len(out.payload['conv_state']), 3)
+
+        cache = KimiDeltaAttentionLayerCache.from_payload(out.payload)
+        self.assertEqual(cache.seq_length, 0)
+        res = model(self.x[:, -1:], past_key_value=cache)
+        self.assertEqual(res.output.shape, (self.B, 1, self.hidden))
+
+    def test_prefill_matches_token_by_token(self):
+        '''全序列前向（chunk 路径）与逐 token decode（recurrent 路径）必须一致。'''
+        model = self._model().eval()
+        with torch.no_grad():
+            full = model(self.x).output
+            cache = build_cache(model)
+            steps = [model(self.x[:, t:t + 1], past_key_value=cache).output for t in range(self.L)]
+            stepwise = torch.cat(steps, dim=1)
+        self.assertLess((full - stepwise).abs().max().item(), 1e-4)
+
+    def test_backward_pass(self):
+        model = self._model()
+        x = self.x.clone().requires_grad_(True)
+        model(x).output.sum().backward()
+        self.assertIsNotNone(x.grad)
+        self.assertFalse(torch.isnan(x.grad).any())
+        for name, param in model.named_parameters():
+            if param.grad is None:
+                self.fail(f'{name} 未收到梯度')
+
+    def test_expand_v_and_odd_length(self):
+        '''expand_v != 1（dv > dk）且 L 非 chunk_size 整数倍。'''
+        model = self._model(expand_v=2.0)
+        x = torch.randn(self.B, 37, self.hidden, device=self.device)
+        self.assertEqual(model(x).output.shape, (self.B, 37, self.hidden))
+        with torch.no_grad():
+            full = model(x).output
+            cache = build_cache(model)
+            steps = [model(x[:, t:t + 1], past_key_value=cache).output for t in range(37)]
+            stepwise = torch.cat(steps, dim=1)
+        self.assertLess((full - stepwise).abs().max().item(), 1e-4)
+
+    def test_allow_neg_eigval(self):
+        model = self._model(allow_neg_eigval=True)
+        res = model(self.x)
+        self.assertEqual(res.output.shape, (self.B, self.L, self.hidden))
+        self.assertTrue(torch.isfinite(res.output).all())
+
+    def test_rejects_wrong_cache(self):
+        model = self._model()
+        with self.assertRaises(TypeError):
+            model(self.x, past_key_value=GatedDeltaAttentionLayerCache())
+
+    @unittest.skipUnless(torch.cuda.is_available(), 'compile 测试需要 CUDA')
+    def test_compiled_forward_matches_eager(self):
+        '''`compile_forward=True`（eval、无 cache）与 eager 数值一致。'''
+        eager = self._model().to(torch.bfloat16).eval()
+        compiled = self._model(compile_forward=True).to(torch.bfloat16).eval()
+        compiled.load_state_dict(eager.state_dict())
+
+        def cos(a, b):
+            return torch.nn.functional.cosine_similarity(
+                a.flatten().float(), b.flatten().float(), dim=0).item()
+
+        with torch.no_grad():
+            for x in (self.x.to(torch.bfloat16),
+                      torch.randn_like(self.x).to(torch.bfloat16)):
+                ref = eager(x).output
+                got = compiled(x).output
+                self.assertIsNotNone(compiled._compiled_forward)
+                self.assertLess((got.float() - ref.float()).abs().max().item()
+                                / ref.float().abs().max().item(), 2e-2)
+                self.assertGreater(cos(got, ref), 0.999)
+
+    @unittest.skipUnless(torch.cuda.is_available(), 'compile 测试需要 CUDA')
+    def test_compiled_forward_skipped_in_training_and_decode(self):
+        '''compile 只在 eval + 无 cache 时生效，训练/decode 保持 eager。'''
+        model = self._model(compile_forward=True).to(self.device)
+        model.train()
+        model(self.x)
+        self.assertIsNone(model._compiled_forward)
+
+        model.eval()
+        cache = build_cache(model)
+        model(self.x, past_key_value=cache)                  # 带 cache → eager
+        self.assertIsNone(model._compiled_forward)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -8,6 +8,11 @@ from .gdn import (
     chunk_gated_delta_rule_triton,
     HAS_TRITON as HAS_TRITON_GDN,
 )
+from .kda import (
+    recurrent_kimi_delta_rule,
+    chunk_kimi_delta_rule,
+)
+from .linalg import linear_recurrence_scan, solve_unit_lower
 
 __all__ = [
     'triton_gqa_forward',
@@ -22,4 +27,8 @@ __all__ = [
     'chunk_gated_delta_rule',
     'chunk_gated_delta_rule_triton',
     'HAS_TRITON_GDN',
+    'recurrent_kimi_delta_rule',
+    'chunk_kimi_delta_rule',
+    'linear_recurrence_scan',
+    'solve_unit_lower',
 ]

@@ -4,6 +4,7 @@ from codon.model.cache import ModelCache, build_cache
 from codon.model.sampler import Sampler
 from codon.model.types.language import CausalLanguageModel, CausalLanguageModelOutput
 from codon.block.embedding import InterleavedRotaryEmbedding
+from codon.ops import ValueResidualState
 
 from .config import MotifChordConfig
 from .vision import MotifChordVisionProjector
@@ -283,6 +284,14 @@ class MotifChord(CausalLanguageModel):
 
         all_attentions = [] if output_attentions else None
 
+        # Value Residual（ResFormer, arXiv:2410.17897）：跨层 value 载体每次 forward 新建。
+        # 混合后的 value 直接写进递归状态 / KV cache，所以 decode 每步只需该步的 V_1，
+        # cache 契约不变；增量 prefill 的新 chunk 也天然从本 chunk 的第一层取 V_1。
+        value_residual_state = (
+            None if getattr(self.config, 'value_residual', 'none') == 'none'
+            else ValueResidualState()
+        )
+
         for i, layer in enumerate(self.decoder):
             layer_past = None
             if isinstance(past_key_values, ModelCache):
@@ -297,6 +306,7 @@ class MotifChord(CausalLanguageModel):
                 position_emb=self.position_emb,
                 embedding_start=start_pos,
                 past_key_value=layer_past,
+                value_residual_state=value_residual_state,
             )
             x = out.output
 

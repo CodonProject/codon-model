@@ -91,7 +91,8 @@ MoE(
     num_experts: int,
     num_shared_experts: int = 0,
     use_aux_loss: bool = False,
-    use_gate: bool = False
+    use_gate: bool = False,
+    hidden_features: Optional[int] = None
 )
 ```
 
@@ -105,6 +106,7 @@ MoE(
 | num_shared_experts | int | 0 | Number of shared experts |
 | use_aux_loss | bool | False | Whether to use auxiliary loss for load balancing |
 | use_gate | bool | False | Whether to use Gated MLP for experts |
+| hidden_features | int | `model_dim * 4` | Intermediate dim per expert (fine-grained MoE shrinks it) |
 
 #### Attributes
 
@@ -168,6 +170,56 @@ output = moe(x)
 print(f"Output shape: {output.output.shape}")  # [2, 64, 768]
 print(f"Aux loss: {output.aux_loss}")
 ```
+
+---
+
+## Routing implementation (performance)
+
+`MoE.forward` routes with **sorted bucketing** instead of the classic per-expert
+`torch.where` lookup:
+
+1. flatten `topk_indices` to `[T*K]` and `argsort(stable=True)` it, so every expert's
+   tokens become one contiguous slice;
+2. gather inputs once (`x_flat[pair_token]`) and run each expert on its slice;
+3. apply the routing weights and scatter back with a **single** `index_add_`.
+
+This removes `num_experts` × (`torch.where` + `nonzero` + per-expert `index_add_`);
+`nonzero` in particular forces a device→host sync per expert per layer.
+
+For gated experts (`gate_proj` + `up_proj` + `down_proj`) the two input projections are
+concatenated and executed as one GEMM (`MoE._expert_forward`): same FLOPs, one kernel
+fewer, and a 2× wider `N` which tensor cores like. Shared experts use the same path.
+
+Measured on `model_dim=768, hidden=2048, num_experts=8, top_k=2` + 1 shared expert,
+bf16, RTX 5070 Laptop (min-of-10):
+
+| tokens | routing loop | sorted bucketing | speedup | CUDA kernels (T=2048) |
+| --- | --- | --- | --- | --- |
+| 1 | 1.17 ms | **0.98 ms** | 1.22× | — |
+| 64 | 2.41 ms | **1.76 ms** | 1.37× | — |
+| 512 | 3.10 ms | **1.86 ms** | 1.67× | — |
+| 2048 | 3.39 ms | **3.05 ms** | 1.11× | 158 → **107** |
+
+At large token counts the expert GEMMs dominate (≈1.35 ms for the routed part, ≈0.65 ms
+for the shared expert), so the win shrinks; at small/medium token counts the routing
+overhead is a large share.
+
+**int8 / QAT.** When `gate_proj` and `up_proj` are `Int8Linear` (i.e. `qat='ffn'`),
+`_expert_forward` switches to `codon.block.int8_linear.fused_gate_up`, which computes
+both projections with **one** int8 GEMM (activation quantized once, weights concatenated
+as `[2N, K]`). This matters for correctness of QAT: the bf16 `torch.cat` path would
+silently read the bf16 master weights and skip int8 entirely. The fused path is bitwise
+identical to calling the two `Int8Linear` layers separately. Note the crossover:
+int8 only pays off above ~4096 rows *per expert*, so decode and short prefills should
+stay bf16 — see [INT8 Quantization](int8.md#moe-专家gate--up-投影融合).
+
+**Fine-grained experts.** When many small experts are used (e.g. `num_experts=64`),
+per-expert GEMMs have tiny `M` and the loop is the bottleneck: use
+`codon/exp/block/moe.py::ParallelMoE` (`ParallelMoE.from_moe(moe)`), which packs tokens
+into `[E, capacity, dim]` and runs batched GEMMs — measured **10× faster** at
+`E=64, hidden=256` (13.1 → 3.8 ms at 2048 tokens, 14.5 → 1.2 ms at 512). At `E=8` it is
+*not* faster than the loop above (3.30 vs 3.05 ms at 2048 tokens), so the default stays
+with `MoE`; see [moe_memory.md](moe_memory.md) for its memory knobs.
 
 ---
 

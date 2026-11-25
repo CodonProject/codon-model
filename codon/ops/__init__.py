@@ -6,6 +6,15 @@ from .nms import nms_2d_suppression, nms_2d_peaks
 from .math import angle_diff, solve_3x3, l2_hys_normalize
 
 from .attention import AttentionOutput, apply_attention
+from .value_residual import ValueResidualState
+from .int8 import (
+    HAS_TRITON as HAS_TRITON_INT8,
+    dequantize,
+    int8_gemm,
+    quantize_per_channel,
+    quantize_per_token,
+    w8a8_linear,
+)
 from .bio import (
     anti_hebbian_update,
     bcm_update,
@@ -73,6 +82,15 @@ __all__ = [
     # attention
     'AttentionOutput',
     'apply_attention',
+    # value_residual
+    'ValueResidualState',
+    # int8
+    'HAS_TRITON_INT8',
+    'quantize_per_token',
+    'quantize_per_channel',
+    'dequantize',
+    'int8_gemm',
+    'w8a8_linear',
     # bio
     'anti_hebbian_update',
     'bcm_update',

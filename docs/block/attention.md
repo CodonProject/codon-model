@@ -21,7 +21,13 @@ MultiHeadAttention(
     use_gate: bool = False,
     dropout: float = 0.1,
     bias: bool = True,
-    is_causal: bool = True
+    is_causal: bool = True,
+    rope_dim: int = 0,
+    use_triton: bool = False,
+    native_gqa: bool = False,
+    value_residual: str = None,
+    value_residual_lambda: float = 2.0,
+    value_residual_init: float = 0.5
 )
 ```
 
@@ -37,6 +43,12 @@ MultiHeadAttention(
 | dropout | float | 0.1 | Dropout probability |
 | bias | bool | True | Whether to use bias in linear layers |
 | is_causal | bool | True | Whether to apply a causal mask |
+| rope_dim | int | 0 | If > 0, apply RoPE to only the last `rope_dim` dims per head |
+| use_triton | bool | False | Enable the Triton GQA kernel on CUDA prefill |
+| native_gqa | bool | False | Let SDPA group KV heads instead of expanding them (only worth it with a fused kernel) |
+| value_residual | str | None | Value-residual mode (`identity`/`constant`/`learnable`), see `block/value_residual.py` |
+| value_residual_lambda | float | 2.0 | λ used by `constant` mode |
+| value_residual_init | float | 0.5 | Initial λ1/λ2 for `learnable` mode |
 
 #### Attributes
 
@@ -61,8 +73,8 @@ def forward(
     position_emb: BasicEmbedding = None,
     embedding_start: int = 0,
     embedding_pos: torch.Tensor = None,
-    past_key_value: tuple[torch.Tensor, torch.Tensor] = None,
-    use_cache: bool = False
+    past_key_value: KVLayerCache = None,
+    value_residual_state: ValueResidualState = None
 ) -> AttentionOutput
 ```
 
@@ -77,13 +89,13 @@ def forward(
 | position_emb | BasicEmbedding | None | Positional embedding module |
 | embedding_start | int | 0 | Starting position for embedding |
 | embedding_pos | torch.Tensor | None | Explicit position indices for positional embedding |
-| past_key_value | tuple | None | Past key-value cache |
-| use_cache | bool | False | Whether to use KV cache |
+| past_key_value | KVLayerCache | None | Past key-value cache |
+| value_residual_state | ValueResidualState | None | Cross-layer value-residual state |
 
 **Returns:** `AttentionOutput` object containing:
 - `output`: Output tensor
 - `attention_weights`: Attention weights (if output_attentions=True)
-- `past_key_value`: KV cache (if use_cache=True)
+- `past_key_value`: KV cache (if one was passed in)
 
 #### Example Usage
 
@@ -177,6 +189,11 @@ attention = MultiHeadAttention(
 )
 ```
 
+With `native_gqa=False` (the default) the KV heads are expanded to the query head
+count once per call and the causal mask stays implicit. `native_gqa=True` instead
+asks SDPA to group the heads — worth it only when the backend has a fused GQA
+kernel; here it falls back to the math path and is 5–18× slower, so leave it off.
+
 ### QK Normalization
 
 QK normalization improves training stability and can enable training with larger batch sizes:
@@ -203,24 +220,25 @@ attention = MultiHeadAttention(
 
 ### KV Caching for Inference
 
-Enable KV caching for efficient autoregressive generation:
+Caches are explicit objects, so the caller owns their lifetime:
 
 ```python
-# Prefill
-output = attention(
-    hidden_states,
-    use_cache=True
-)
-past_kv = output.past_key_value
+from codon.model.cache import build_cache
 
-# Decode (subsequent steps)
+# Prefill
+cache = build_cache(attention)
+output = attention(hidden_states, past_key_value=cache)
+print(cache.seq_length)          # prompt length
+print(cache.capacity)            # pre-allocated slots (grows geometrically)
+
+# Decode (subsequent steps) — reuse the same cache object
 next_token = torch.randn(2, 1, 768)
-output = attention(
-    next_token,
-    past_key_value=past_kv,
-    use_cache=True
-)
+output = attention(next_token, past_key_value=cache)
 ```
+
+`KVLayerCache` stores keys/values in pre-allocated buffers and appends in place
+instead of re-concatenating per step; see `docs/ops/attention.md` for the
+measured cost of the old `torch.cat` behaviour.
 
 ---
 

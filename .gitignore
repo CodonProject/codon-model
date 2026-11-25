@@ -219,3 +219,6 @@ dev/
 
 # Tensorboard
 runs/
+
+# torch.compile / inductor 本地编译缓存
+.torchinductor/

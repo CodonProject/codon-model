@@ -91,6 +91,7 @@ codon/
 
 - [Block Modules](block/)
   - [Attention](block/attention.md) - MultiHeadAttention / MultiHeadAttentionKEV / MultiHeadFourier
+  - [KDA / GDN](block/kda.md) - KimiDeltaAttention / GatedDeltaAttention chunk 与 recurrent 算子
   - [Transformer](block/transformer.md) - TransformerDenseDecoder / TransformerMoEDecoder
   - [MLP](block/mlp.md) - MLP and SwiGLU
   - [Convolution](block/conv.md) - CausalConv1d, ConvBlock, DepthwiseSeparableConv
@@ -99,6 +100,8 @@ codon/
   - [Normalization](block/norm.md) - RMSNorm / ZCRMSNorm
   - [Adaptive Norm](block/adanorm.md) - AdaLayerNorm
   - [MoE](block/moe.md) - Mixture of Experts
+  - [MoE Training Memory](block/moe_memory.md) - Fine-grained expert memory accounting and optimization checklist
+  - [INT8 Quantization](block/int8.md) - W8A8 Triton kernels, fused quantize/dequantize, QAT layer
   - [LoRA](block/lora.md) - LinearLoRA / ConvLoRA / EmbeddingLoRA
   - [FiLM](block/film.md) - Feature-wise Linear Modulation
   - [Fusion](block/fusion.md) - Multimodal fusion
@@ -121,6 +124,7 @@ codon/
   - [Seed Management](utils/seed.md) - seed_everything
   - [System Information](utils/info.md) - SystemEnvironment
   - [Generation](utils/generate.md) - Streaming generation
+  - [Decode CUDA Graph](utils/decode_graph.md) - Capture single-token decode into CUDA Graphs
   - [Service](utils/service.md) - OpenAI-compatible FastAPI service
   - [Media](utils/media.md) - Image / audio payload decoding for chat & service
   - [Session](utils/session.md) - Multimodal dialogue Session with dynamic masking

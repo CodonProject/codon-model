@@ -13,6 +13,7 @@ from codon.model.cache import (
     KVLayerCache
 )
 from codon.block.attention.base import BasicAttention
+from codon.block.value_residual import ValueResidualGate
 
 
 class MultiHeadAttention(BasicAttention):
@@ -47,6 +48,11 @@ class MultiHeadAttention(BasicAttention):
         is_causal: Optional[bool] = True,
         rope_dim: Optional[int] = 0,
         use_triton: bool = False,
+        value_residual: Optional[str] = 'none',
+        value_residual_lambda: float = 2.0,
+        value_residual_init: float = 0.5,
+        native_gqa: bool = False,
+        qat: str = 'none',
     ):
         '''
         Initialize a standard MHA / GQA attention layer.
@@ -70,6 +76,33 @@ class MultiHeadAttention(BasicAttention):
                                       Defaults to 0 (full-head RoPE via position_emb).
             use_triton (bool, optional): Enable Triton GQA kernels on CUDA prefill.
                                          Defaults to False.
+            value_residual (str, optional): Value Residual (ResFormer) mode in
+                                            'none' / 'identity' / 'constant' /
+                                            'learnable'. Defaults to 'none'.
+            value_residual_lambda (float, optional): λ for the 'constant' mode.
+                                                     Defaults to 2.0.
+            value_residual_init (float, optional): initial λ1 / λ2 for the
+                                                   'learnable' mode. Defaults to 0.5.
+            native_gqa (bool, optional): Pass K/V with fewer heads straight to
+                                         SDPA's `enable_gqa` path instead of copying
+                                         them to the query head count. Only a win
+                                         when the backend has a fused GQA kernel;
+                                         otherwise SDPA silently falls back to the
+                                         math path (measured 10x slower here).
+                                         Defaults to False.
+            qat (str, optional): INT8 QAT mode for the projections —
+                                 `'none'` / `'attn'` (q,k,v,o) / `'qkv'`
+                                 (q,k,v) / `'output'` (o only). Weights stay bf16
+                                 masters; only the forward GEMM runs in int8.
+                                 QK-norm, RoPE, the sigmoid gate and the KV cache
+                                 stay high precision. Note that `Int8Linear`
+                                 falls back to bf16 for narrow layers
+                                 (`out_features < 256`, e.g. the k/v
+                                 projections of a GQA layer) because there the
+                                 quantization cost exceeds the GEMM gain —
+                                 pass `force_int8` on those layers explicitly if
+                                 you want them quantized anyway.
+                                 Defaults to `'none'`.
         '''
         # 几何推导（head_dim/kv_dim/num_kv_queries 及整除断言）由 BasicAttention 完成
         super().__init__(
@@ -84,6 +117,7 @@ class MultiHeadAttention(BasicAttention):
         self.is_causal = is_causal
         self.rope_dim = rope_dim
         self.use_triton = use_triton
+        self.native_gqa = bool(native_gqa)
 
         # 1. Query / Key / Value projections
         self.q_proj = nn.Linear(hidden_size, hidden_size, bias=bias)
@@ -102,6 +136,52 @@ class MultiHeadAttention(BasicAttention):
         # 4. Output projection
         self.o_proj = nn.Linear(hidden_size, hidden_size, bias=bias)
 
+        # 5. Value Residual（ResFormer，arXiv:2410.17897）：V' = λ1·V_1 + λ2·V
+        self.v_res = (ValueResidualGate(value_residual, init=value_residual_init,
+                                        constant=value_residual_lambda)
+                      if value_residual != 'none' else None)
+
+        # 6. INT8 QAT：把选中的投影换成 Int8Linear（权重仍是 bf16 master，前向走 int8 GEMM）
+        self.qat = qat
+        self.int8_projections = ()
+        if qat != 'none':
+            self.int8_projections = self._apply_qat(qat)
+
+    def _apply_qat(self, mode: str) -> Tuple[str, ...]:
+        '''
+        按模式把投影层替换成 `Int8Linear`（in-place，幂等）。
+
+        Args:
+            mode (str): `'attn'`（q/k/v/o 全部）、`'qkv'`（q/k/v，保留 o_proj）、
+                `'output'`（只量化 o_proj，对 softmax 输出分布零扰动）。
+
+        Returns:
+            tuple: 被替换的属性名。
+        '''
+        from codon.block.int8_linear import Int8Linear
+
+        modes = {
+            'attn': ('q_proj', 'k_proj', 'v_proj', 'o_proj'),
+            'qkv': ('q_proj', 'k_proj', 'v_proj'),
+            'output': ('o_proj',),
+        }
+        if mode not in modes:
+            raise ValueError(
+                f"unknown qat mode {mode!r}; expected one of {sorted(modes)}"
+            )
+        names = modes[mode]
+        for name in names:
+            layer = getattr(self, name)
+            if not isinstance(layer, Int8Linear):
+                setattr(self, name, Int8Linear.from_linear(layer))
+        return tuple(names)
+
+    def qat_summary(self) -> dict:
+        '''量化覆盖情况；`:attr:qat == 'none'` 时为全零。'''
+        from codon.block.int8_linear import qat_summary
+
+        return qat_summary(self)
+
     @classmethod
     def cache_type(cls) -> type:
         '''标准 MHA/GQA 使用 KV 缓存。'''
@@ -117,6 +197,7 @@ class MultiHeadAttention(BasicAttention):
         embedding_start: int = 0,
         embedding_pos: torch.Tensor = None,
         past_key_value: Optional[BasicLayerCache] = None,
+        value_residual_state=None,
     ) -> AttentionOutput:
         '''
         Standard MHA / GQA forward pass with optional KV cache and RoPE.
@@ -131,6 +212,8 @@ class MultiHeadAttention(BasicAttention):
             embedding_start (int, optional): Starting position index.
             embedding_pos (torch.Tensor, optional): Explicit position indices.
             past_key_value (BasicLayerCache, optional): KV cache (KVLayerCache).
+            value_residual_state (ValueResidualState, optional): ResFormer 的跨层
+                value 载体；None 时不做混合。
 
         Returns:
             AttentionOutput: Output tensor, optional weights, and updated cache.
@@ -166,8 +249,12 @@ class MultiHeadAttention(BasicAttention):
 
         # ---- 2. Key / Value (standard MHA / GQA) ----
         use_cache = isinstance(past_key_value, KVLayerCache)
+        # 固定窗口 decode 时掩码由 cache 给出，本身已是加法掩码（无需再判别 0/1）。
+        additive_mask = False
         k = self.reshape_kv(self.k_proj(kv_states), kv_len_input, batch_size)
         v = self.reshape_kv(self.v_proj(kv_states), kv_len_input, batch_size)
+        if self.v_res is not None:
+            v = self.v_res(v, value_residual_state)
 
         current_key_value = None
         if self.rope_dim > 0:
@@ -186,6 +273,11 @@ class MultiHeadAttention(BasicAttention):
         if use_cache:
             k, v = past_key_value.update(k, v, dim=2)
             current_key_value = past_key_value
+            if attention_mask is None and past_key_value.is_static:
+                # 固定窗口 decode：k/v 是整段容量（形状静态），无效位置靠加法掩码屏蔽，
+                # 这样整条 decode 路径可以进 CUDA Graph。
+                attention_mask = past_key_value.attention_mask()
+                additive_mask = True
 
         # Triton GQA Prefill
         if can_use_triton and HAS_TRITON_GQA and attention_mask is None:
@@ -199,8 +291,13 @@ class MultiHeadAttention(BasicAttention):
             except Exception:
                 pass
 
-        # ---- 3. GQA expansion (native fallback) ----
-        if self.num_kv_queries > 1:
+        # ---- 3. GQA heads ----
+        # 默认显式把 K/V 复制到 query 头数：这样 SDPA 能用 mem-efficient / flash 融合核。
+        # 实测（RTX 5070 Laptop, torch 2.13, bf16, [2,8,2048,96]）：expand + is_causal 1.13 ms /
+        # 58 MB，而 enable_gqa=True 因为后端没有 GQA 融合核、静默退回 math 路径要 11.47 ms /
+        # 683 MB。所以「原生 GQA」只在确认后端支持时才值得开（native_gqa=True）。
+        native_gqa = self.native_gqa and self.num_kv_queries > 1 and not output_attentions
+        if self.num_kv_queries > 1 and not native_gqa:
             kv_seq_len_total = k.shape[2]
             k = k[:, :, None, :, :].expand(batch_size, self.num_kv_heads, self.num_kv_queries, kv_seq_len_total, self.head_dim)
             v = v[:, :, None, :, :].expand(batch_size, self.num_kv_heads, self.num_kv_queries, kv_seq_len_total, self.head_dim)
@@ -213,7 +310,9 @@ class MultiHeadAttention(BasicAttention):
             attention_mask=attention_mask,
             output_attentions=output_attentions,
             is_causal=self.is_causal,
-            dropout=self.dropout if self.training else 0.0
+            dropout=self.dropout if self.training else 0.0,
+            enable_gqa=native_gqa,
+            additive_mask=additive_mask,
         )
 
         output = attn_output.output

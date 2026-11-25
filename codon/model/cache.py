@@ -17,34 +17,198 @@ class BasicLayerCache:
 
 
 class KVLayerCache(BasicLayerCache):
-    '''标准 MHA/GQA 的 KV 缓存 (K, V 独立存储)'''
-    def __init__(self):
+    '''标准 MHA/GQA 的 KV 缓存 (K, V 独立存储)
+
+    底层是「按需指数扩容」的预分配缓冲：每步 decode 只把新的 K/V 写进已有缓冲的
+    尾部切片，而不是像 `torch.cat` 那样每步重新分配并搬运整段 K/V。
+
+    `self.k` / `self.v` 始终是逻辑长度 `[..., :seq_length, ...]` 的视图，形状与旧的
+    cat 版本完全一致，调用方（`MultiHeadAttention.forward` 等）无需改动。
+
+    为什么值得改：decode 时每层每步都要更新 cache，`torch.cat` 的显存搬运量随序列
+    长度线性增长，累计 O(L^2)；预分配 + 翻倍扩容的累计搬运量是 O(L)，并且省掉每步
+    一次 cudaMalloc/free（本机一次 kernel launch 约 0.32 ms，分配同样不便宜）。
+
+    扩容策略：需要更多容量时取 `max(2 * capacity, capacity + min_grow)`，与
+    Python `list` 的摊还分析一致；`min_grow` 避免小 prefill 反复扩容。
+    '''
+    def __init__(self, grow_factor: float = 2.0, min_grow: int = 64):
         self.k: Optional[torch.Tensor] = None
         self.v: Optional[torch.Tensor] = None
-    
+        self._k_buf: Optional[torch.Tensor] = None
+        self._v_buf: Optional[torch.Tensor] = None
+        self._len: int = 0
+        self._cap: int = 0
+        self._dim: int = 2
+        self.grow_factor = float(grow_factor)
+        self.min_grow = int(min_grow)
+        self._static = False
+        self._mask_buf: Optional[torch.Tensor] = None
+
+    @property
+    def is_static(self) -> bool:
+        '''是否为固定窗口模式（`k`/`v` 返回整段容量视图）。'''
+        return self._static
+
+    def enable_static_window(self, capacity: Optional[int] = None) -> 'KVLayerCache':
+        '''
+        切到**固定形状 decode 窗口**模式，供 CUDA Graph 使用。
+
+        普通模式下 `self.k/self.v` 是长度 `seq_length` 的视图，每步 decode 长度 +1，
+        形状随之变化 → 无法 capture。固定窗口模式下：
+        - `k`/`v` 始终返回整段容量 `[..., capacity, ...]` 的视图（形状不变）；
+        - 无效位置由 `attention_mask()` 给出的加法掩码屏蔽；
+        - 每次前向前用 `set_length(pos)` 把写指针设到目标位置（在 graph 外调用）。
+
+        Args:
+            capacity: 期望容量；给定时会先把缓冲扩到至少这么大。
+
+        Returns:
+            KVLayerCache: self。
+        '''
+        self._static = True
+        if capacity is not None and self._k_buf is not None:
+            target = max(int(capacity), self._len)
+            if target != self._cap:
+                self._resize(target)
+        self._sync_views()
+        return self
+
+    def _resize(self, target: int) -> None:
+        '''把缓冲重分配到恰好 `target` 个位置（保留已写入的前缀）。'''
+        target = max(int(target), self._len)
+        if target == self._cap:
+            return
+        for name, src_buf in (('_k_buf', self._k_buf), ('_v_buf', self._v_buf)):
+            shape = list(src_buf.shape)
+            shape[self._dim] = target
+            new_buf = torch.empty(shape, dtype=src_buf.dtype, device=src_buf.device)
+            if self._len > 0:
+                new_buf.narrow(self._dim, 0, self._len).copy_(
+                    src_buf.narrow(self._dim, 0, self._len)
+                )
+            setattr(self, name, new_buf)
+        self._cap = target
+
+    def set_length(self, length: int) -> None:
+        '''把逻辑长度设为 `length`（固定窗口模式下用于把写指针对齐到某个位置）。'''
+        self._len = int(length)
+        self._sync_views()
+
+    def attention_mask(self) -> torch.Tensor:
+        '''
+        固定窗口模式下给 attention 的加法掩码 `[1, 1, 1, capacity]`：前 `seq_length`
+        位为 0、其余为 `-inf`。
+
+        掩码写入是 in-place 的（不重新分配），可以在 graph 外每步更新。
+        '''
+        if self._k_buf is None:
+            raise RuntimeError('attention_mask() called before the cache has any content')
+        cap = self._k_buf.shape[self._dim]
+        if self._mask_buf is None or self._mask_buf.shape[-1] != cap:
+            self._mask_buf = torch.full(
+                (1, 1, 1, cap), float('-inf'),
+                dtype=self._k_buf.dtype, device=self._k_buf.device,
+            )
+        self._mask_buf.fill_(float('-inf'))
+        if self._len > 0:
+            self._mask_buf[..., :self._len] = 0.0
+        return self._mask_buf
+
     @property
     def seq_length(self) -> int:
-        return self.k.shape[2] if self.k is not None else 0  # [Batch, Head, Seq, Dim]
-    
+        return self._len
+
+    @property
+    def capacity(self) -> int:
+        '''当前预分配缓冲的序列长度容量（>= seq_length）。'''
+        return self._cap
+
+    def _grow(self, need: int) -> None:
+        grown = max(int(self._cap * self.grow_factor), self._cap + self.min_grow)
+        cap = max(need, grown)
+        if cap <= self._cap:
+            return
+        k_buf, v_buf = self._k_buf, self._v_buf
+        for name, src_buf in (('_k_buf', k_buf), ('_v_buf', v_buf)):
+            shape = list(src_buf.shape)
+            shape[self._dim] = cap
+            new_buf = torch.empty(shape, dtype=src_buf.dtype, device=src_buf.device)
+            if self._len > 0:
+                new_buf.narrow(self._dim, 0, self._len).copy_(
+                    src_buf.narrow(self._dim, 0, self._len)
+                )
+            setattr(self, name, new_buf)
+        self._cap = cap
+        self._sync_views()
+
+    def _sync_views(self) -> None:
+        if self._k_buf is None:
+            self.k = None
+            self.v = None
+            return
+        if self._static:
+            self.k = self._k_buf
+            self.v = self._v_buf
+            return
+        self.k = self._k_buf.narrow(self._dim, 0, self._len)
+        self.v = self._v_buf.narrow(self._dim, 0, self._len)
+
     def update(self, k_new: torch.Tensor, v_new: torch.Tensor, dim: int = 2) -> Tuple[torch.Tensor, torch.Tensor]:
-        if self.k is None:
-            self.k = k_new.detach()
-            self.v = v_new.detach()
+        n = k_new.shape[dim]
+        if n == 0:
+            return self.k, self.v
+
+        if self._k_buf is None:
+            self._dim = dim
+            self._len = 0
+            self._cap = 0
+            cap = max(n, self.min_grow)
+            k_shape = list(k_new.shape)
+            k_shape[dim] = cap
+            v_shape = list(v_new.shape)
+            v_shape[dim] = cap
+            self._k_buf = torch.empty(k_shape, dtype=k_new.dtype, device=k_new.device)
+            self._v_buf = torch.empty(v_shape, dtype=v_new.dtype, device=v_new.device)
+            self._cap = cap
         else:
-            if self.k.device != k_new.device:
-                self.to(k_new.device)
-            self.k = torch.cat([self.k, k_new], dim=dim)
-            self.v = torch.cat([self.v, v_new], dim=dim)
+            if self._k_buf.device != k_new.device or self._k_buf.dtype != k_new.dtype:
+                self.to(k_new.device, k_new.dtype)
+
+        need = self._len + n
+        if need > self._cap:
+            if self._static:
+                # 固定窗口不允许重新分配：形状一变 graph 就失效了。
+                raise RuntimeError(
+                    f'static KV window overflow: need {need} > capacity {self._cap}'
+                )
+            self._grow(need)
+
+        # 缓存是推理用的：与旧实现一致，写入不携带梯度图。
+        with torch.no_grad():
+            self._k_buf.narrow(self._dim, self._len, n).copy_(k_new)
+            self._v_buf.narrow(self._dim, self._len, n).copy_(v_new)
+        self._len = need
+        self._sync_views()
         return self.k, self.v
-    
+
     def reset(self):
         self.k = None
         self.v = None
-        
-    def to(self, device: torch.device, dtype: Optional[torch.dtype] = None) -> 'KVLayerCache':
-        if self.k is not None:
-            self.k = self.k.to(device=device, dtype=dtype)
-            self.v = self.v.to(device=device, dtype=dtype)
+        self._k_buf = None
+        self._v_buf = None
+        self._len = 0
+        self._cap = 0
+        self._mask_buf = None
+
+    def to(self, device: torch.device = None, dtype: Optional[torch.dtype] = None) -> 'KVLayerCache':
+        # 兼容 `cache.to(torch.float64)` 这种只给 dtype 的调用
+        if isinstance(device, torch.dtype):
+            device, dtype = None, device
+        if self._k_buf is not None:
+            self._k_buf = self._k_buf.to(device=device, dtype=dtype)
+            self._v_buf = self._v_buf.to(device=device, dtype=dtype)
+            self._sync_views()
         return self
 
 
@@ -219,6 +383,20 @@ class GatedDeltaAttentionLayerCache(BasicLayerCache):
         if self.conv_state is not None:
             self.conv_state = tuple(c.to(device=device, dtype=dtype) for c in self.conv_state)
         return self
+
+
+class KimiDeltaAttentionLayerCache(GatedDeltaAttentionLayerCache):
+    '''
+    Kimi DeltaNet (KDA) 的固定大小状态缓存。
+
+    状态布局与 GatedDeltaAttentionLayerCache 完全一致：
+      - state: [B, H, Dk, Dv] 带遗忘的 delta-rule 状态；
+      - conv_state: (cq, ck, cv) 三份 depthwise short conv 历史。
+
+    KDA 与 GDN 的区别仅在衰减是「每通道对角」而非「每头标量」，状态本身同形，
+    故直接继承其实现（from_payload / update / reset / to 全部沿用）。
+    继承也保证 exp_loop._payload_to_cache 的 isinstance 分派能直接复用。
+    '''
 
 
 class HCALayerCache(BasicLayerCache):

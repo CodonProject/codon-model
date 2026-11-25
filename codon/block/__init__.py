@@ -1,5 +1,7 @@
 from .attention import AttentionOutput, MultiHeadAttention, MultiHeadAttentionKEV
 from .attention_residuals import AttnResState, AttnResOutput, AttnResWrapper
+from .value_residual import ValueResidualGate, ValueResidualState
+from .hyper_connections import HyperConnection, HyperConnectionBlock, HyperConnectionOutput
 from .codebook import LookupFreeQuantization, LookupFreeQuantizationOutput
 from .conv import (
     CausalConv1d,
@@ -26,6 +28,17 @@ from .fusion import (
 )
 from .lora import BasicLoRA, Conv1dLoRA, Conv2dLoRA, EmbeddingLoRA, LinearLoRA
 from .mlp import MLP
+from .int8_linear import (
+    Int8Linear,
+    QATPolicy,
+    apply_int8_qat,
+    apply_int8_qat_by_name,
+    export_int8_weight,
+    fused_gate_up,
+    int8_fast_path_enabled,
+    int8_pair_enabled,
+    qat_summary,
+)
 from .moe import Expert, MoE, MoEInfo, MoEOutput
 from .pixelshuffle import PixelShuffleUpSample, UnPixelShuffleDownSample
 from .transformer import (
@@ -51,6 +64,13 @@ __all__ = [
     'AttnResState',
     'AttnResOutput',
     'AttnResWrapper',
+    # value_residual
+    'ValueResidualGate',
+    'ValueResidualState',
+    # hyper_connections
+    'HyperConnection',
+    'HyperConnectionBlock',
+    'HyperConnectionOutput',
     # codebook
     'LookupFreeQuantization',
     'LookupFreeQuantizationOutput',
@@ -85,6 +105,16 @@ __all__ = [
     'LinearLoRA',
     # mlp
     'MLP',
+    # int8_linear
+    'Int8Linear',
+    'QATPolicy',
+    'apply_int8_qat',
+    'apply_int8_qat_by_name',
+    'export_int8_weight',
+    'fused_gate_up',
+    'int8_fast_path_enabled',
+    'int8_pair_enabled',
+    'qat_summary',
     # moe
     'Expert',
     'MoE',

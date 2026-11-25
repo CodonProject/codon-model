@@ -1,6 +1,4 @@
-import torch.nn.functional as F
-
-from codon.base    import *
+from codon import *
 from codon.ops.bio import (
     hebbian_update, 
     oja_update, 

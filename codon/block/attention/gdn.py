@@ -1,5 +1,6 @@
 from codon import *
 from codon.block.attention.base import BasicLinearAttention
+from codon.block.value_residual import ValueResidualGate
 from codon.model.cache import GatedDeltaAttentionLayerCache
 from codon.ops import AttentionOutput
 from codon.ops.attn_cuda.gdn import (
@@ -11,10 +12,15 @@ from codon.ops.attn_cuda.gdn import (
 
 
 class GatedRMSNorm(BasicModel):
-    '''RMSNorm(x) * silu(gate)，GatedDeltaNet 的输出归一化。'''
-    def __init__(self, dim, eps=1e-6):
+    '''RMSNorm(x) * act(gate) 的门控输出归一化。
+
+    activation 语义：'silu' 为 GDN 默认（fla 的 GatedDeltaNet 用 silu）；
+    'sigmoid' 为 KDA（fla 的 KimiDeltaAttention 用 sigmoid）。
+    '''
+    def __init__(self, dim, eps=1e-6, activation='silu'):
         super().__init__()
         self.eps = eps
+        self.activation = activation
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x, gate=None):
@@ -23,7 +29,7 @@ class GatedRMSNorm(BasicModel):
         xf = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)
         out = (xf * self.weight.float()).to(dtype)
         if gate is not None:
-            out = out * F.silu(gate)
+            out = out * (torch.sigmoid(gate) if self.activation == 'sigmoid' else F.silu(gate))
         return out
 
 
@@ -36,7 +42,9 @@ class GatedDeltaAttention(BasicLinearAttention):
     forward 全量重写，仅继承类型身份与 hidden_size/num_heads/head_dim 字段。
     '''
     def __init__(self, hidden_size, num_heads, head_k_dim=None, expand_v=2.0,
-                 conv_size=4, chunk_size=64, bias=False, dropout=0.0, **kwargs):
+                 conv_size=4, chunk_size=64, bias=False, dropout=0.0,
+                 value_residual='none', value_residual_lambda=2.0,
+                 value_residual_init=0.5, **kwargs):
         super().__init__(hidden_size=hidden_size, num_heads=num_heads,
                          num_kv_heads=num_heads, dropout=dropout, bias=bias, **kwargs)
 
@@ -69,6 +77,11 @@ class GatedDeltaAttention(BasicLinearAttention):
 
         self.o_norm = GatedRMSNorm(self.dv)
 
+        # Value Residual（ResFormer，arXiv:2410.17897）：V' = λ1·V_1 + λ2·V（族首层不混合）
+        self.v_res = (ValueResidualGate(value_residual, init=value_residual_init,
+                                        constant=value_residual_lambda)
+                      if value_residual != 'none' else None)
+
     @classmethod
     def cache_type(cls):
         return GatedDeltaAttentionLayerCache
@@ -84,7 +97,7 @@ class GatedDeltaAttention(BasicLinearAttention):
 
     def forward(self, hidden_states, attention_mask=None, output_attentions=False,
                 position_emb=None, embedding_start=0, embedding_pos=None,
-                past_key_value=None) -> AttentionOutput:
+                past_key_value=None, value_residual_state=None) -> AttentionOutput:
         B, L, _ = hidden_states.shape
 
         use_cache = past_key_value is not None
@@ -107,6 +120,8 @@ class GatedDeltaAttention(BasicLinearAttention):
         q = q.view(B, L, self.num_heads, self.dk).transpose(1, 2)
         k = k.view(B, L, self.num_heads, self.dk).transpose(1, 2)
         v = v.view(B, L, self.num_heads, self.dv).transpose(1, 2)
+        if self.v_res is not None:
+            v = self.v_res(v, value_residual_state)
         q = F.normalize(q, dim=-1) * (self.dk ** -0.5)
         k = F.normalize(k, dim=-1)
 

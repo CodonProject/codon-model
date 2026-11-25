@@ -1,12 +1,4 @@
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-import math
-
-from typing import Optional, Dict
-from dataclasses import dataclass
-
-from codon.base import BasicModel
+from codon import *
 from codon.ops.bio import (
     hebbian_update, 
     oja_update, 

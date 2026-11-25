@@ -34,7 +34,8 @@ def apply_attention(
     attention_mask: torch.Tensor = None,
     output_attentions: bool = False,
     is_causal: bool = None,
-    dropout: float = 0.0
+    dropout: float = 0.0,
+    enable_gqa: bool = False
 ) -> AttentionOutput
 ```
 
@@ -45,15 +46,22 @@ def apply_attention(
 | query_states | torch.Tensor | - | Query states tensor |
 | key_states | torch.Tensor | - | Key states tensor |
 | value_states | torch.Tensor | - | Value states tensor |
-| attention_mask | torch.Tensor | None | Attention mask |
+| attention_mask | torch.Tensor | None | Attention mask (0/1 or additive) |
 | output_attentions | bool | False | Whether to output attention weights |
 | is_causal | bool | None | Whether to apply causal mask |
 | dropout | float | 0.0 | Dropout probability |
+| enable_gqa | bool | False | Pass `enable_gqa=True` to SDPA instead of expanding KV heads |
+
+`enable_gqa=True` is only profitable when the backend has a fused grouped-query
+kernel. On backends where it falls back to the math implementation it is much
+slower than expanding the KV heads once — measure before turning it on. If the
+KV head count differs from the query head count and `enable_gqa=False`, K/V heads
+are expanded here with `repeat_interleave`.
 
 **Input shapes:**
-- `query_states`: `[batch, heads, q_len, head_dim]`
-- `key_states`: `[batch, heads, k_len, head_dim]`  
-- `value_states`: `[batch, heads, v_len, head_dim]`
+- `query_states`: `[batch, query_heads, q_len, head_dim]`
+- `key_states`: `[batch, key_heads, k_len, head_dim]`  
+- `value_states`: `[batch, key_heads, v_len, head_dim]`
 
 **Returns:** `AttentionOutput` containing:
 - `output`: Attention output `[batch, heads, q_len, head_dim]`
@@ -136,7 +144,70 @@ output = apply_attention(
 
 ## Notes
 
-1. **Mixed Precision**: The function automatically handles dtype consistency for mixed-precision operations.
-2. **Flash Attention**: When available, uses PyTorch's `F.scaled_dot_product_attention` for optimized performance.
-3. **Causal Mask**: Automatically handles KV cache scenarios where `src_len > tgt_len`.
-4. **Mask Format**: Accepts both binary masks (0/1) and additive masks (-inf/0).
+1. **Mask dtype**: an explicit mask is built in the *query* dtype, and the
+   backend receives it as an additive mask. Building it in fp32 (the old
+   behaviour) breaks bf16, because the fp32 mask upcasts the scores and the
+   softmax weights then cannot be multiplied by the bf16 values.
+2. **Causal masking**: `is_causal=True` with `q_len == k_len` is a flag passed to
+   SDPA, so no `[q_len, k_len]` tensor is materialised. That tensor used to be
+   built on every call — 36 MB at L=768, 66 MB at L=2048, 172 MB at L=4096,
+   plus its construction time.
+3. **Decode does not need a mask**: a single query token attends to every key,
+   so `q_len == 1` skips both causal and explicit masking regardless of
+   `is_causal`.
+4. **Chunked prefill** (`q_len < k_len` with `is_causal=True`) still needs an
+   explicitly aligned mask (`diagonal = k_len - q_len`); it is built only for
+   that case.
+5. **Mask Format**: Accepts both binary masks (0/1) and additive masks
+   (`-inf` / 0). A binary mask is detected by `0 <= v <= 1`; anything else is
+   treated as additive and passed through unchanged.
+6. **Backend probe**: SDPA is used whenever it accepts the call; the manual
+   `matmul → softmax → matmul` path is only entered for `output_attentions=True`
+   or on backend refusal. It materialises the full score matrix, so it costs
+   much more memory (measured 677 MB vs 58 MB for bf16 `[2,8,2048,96]`).
+
+---
+
+## Performance Notes
+
+Measured on an RTX 5070 Laptop (8 GB, torch 2.13.0+cu132), bf16, query
+`[2, 8, L, 96]`, key/value `[2, 2, L, 96]`, min of repeats. Laptop clocks drift
+by 30–50%, so treat these as orders of magnitude, not as precise constants.
+
+| Case | L=768 | L=2048 |
+|------|-------|--------|
+| `apply_attention`, causal, expand GQA (`enable_gqa=False`) | 0.20 ms / 46 MB | 1.0–2.5 ms / 69 MB |
+| `apply_attention`, causal, `enable_gqa=True` | 1.8 ms | 11.8 ms |
+| `apply_attention`, additive mask path | 0.6 ms | 4.7 ms |
+| Full `MultiHeadAttention` layer (projections + norms + gate) | 0.65 ms / 54 MB | 1.6–1.8 ms / 82 MB |
+
+Two findings worth remembering:
+
+- `torch.nn.functional.scaled_dot_product_attention` picks the memory-efficient
+  kernel here; flash is unavailable (`No available kernel`) for these shapes on
+  this GPU. The memory-efficient kernel is ~10× faster than the math fallback.
+- `enable_gqa=True` has no memory-efficient kernel, so it falls back to math and
+  is 5–18× slower than expanding KV heads. Keep `native_gqa=False` (the default
+  in `MultiHeadAttention`) unless a fused GQA kernel is verified present.
+
+---
+
+## KV Cache
+
+`codon.model.cache.KVLayerCache` pre-allocates the key/value buffers and grows
+them geometrically (`grow_factor=2.0`, `min_grow=64`), exposing `k`/`v` as
+`narrow(...)` views of the logical length. The older implementation concatenated
+a fresh tensor on every step, which copies O(seq_len) bytes per layer per token.
+
+Measured single-layer update, bf16 `[2, 8, S, 96]`, 32 steps:
+
+| Context | Pre-allocated | `torch.cat` per step |
+|---------|---------------|----------------------|
+| 1024 | 2.5 ms | 0.5 ms |
+| 4096 | 0.9 ms | 4.5 ms |
+| 8192 | 1.0 ms | 9.5 ms |
+
+The pre-allocated path is flat (~30–80 µs/step); concatenation grows linearly
+(~17 → 140 → 298 µs/step) and additionally churns the allocator, which at 8k
+context produced occasional 40 ms/step stalls. For a single layer the end-to-end
+decode difference is hidden under launch overhead; it matters at depth.

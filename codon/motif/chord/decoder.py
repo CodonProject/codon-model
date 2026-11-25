@@ -1,6 +1,6 @@
 from codon import *
 
-from codon.ops import AttentionOutput
+from codon.ops import AttentionOutput, ValueResidualState
 from codon.block.attention import GatedDeltaAttention, MultiHeadAttention
 from codon.block.mlp import MLP
 from codon.block.embedding import InterleavedRotaryEmbedding
@@ -36,8 +36,12 @@ class GDNDecoder(BasicModel):
             hidden_size=config.model_dim,
             num_heads=config.num_heads,
             head_k_dim=config.gdn_head_k_dim,
+            expand_v=config.gdn_expand_v,
             bias=False,
-            dropout=config.dropout
+            dropout=config.dropout,
+            value_residual=config.value_residual,
+            value_residual_lambda=config.value_residual_lambda,
+            value_residual_init=config.value_residual_init,
         )
 
         self.ffn_norm = RMSNorm(config.model_dim)
@@ -56,7 +60,8 @@ class GDNDecoder(BasicModel):
         position_emb: InterleavedRotaryEmbedding = None,
         embedding_start: Union[int, torch.Tensor] = 0,
         embedding_pos: torch.Tensor = None,
-        past_key_value: Optional[GatedDeltaAttentionLayerCache] = None
+        past_key_value: Optional[GatedDeltaAttentionLayerCache] = None,
+        value_residual_state: Optional[ValueResidualState] = None,
     ) -> DecoderOutput:
         residual = hidden_states
         attn_out: AttentionOutput = self.attn(
@@ -66,7 +71,8 @@ class GDNDecoder(BasicModel):
             position_emb=position_emb,
             embedding_start=embedding_start,
             embedding_pos=embedding_pos,
-            past_key_value=past_key_value
+            past_key_value=past_key_value,
+            value_residual_state=value_residual_state,
         )
         hidden_states = residual + self.dropout(attn_out.output)
 
@@ -101,7 +107,10 @@ class GQADecoder(BasicModel):
             use_gate=True,
             bias=False,
             dropout=config.dropout,
-            is_causal=True
+            is_causal=True,
+            value_residual=config.value_residual,
+            value_residual_lambda=config.value_residual_lambda,
+            value_residual_init=config.value_residual_init,
         )
 
         self.ffn_norm = RMSNorm(config.model_dim)
@@ -120,7 +129,8 @@ class GQADecoder(BasicModel):
         position_emb: InterleavedRotaryEmbedding = None,
         embedding_start: Union[int, torch.Tensor] = 0,
         embedding_pos: torch.Tensor = None,
-        past_key_value: Optional[KVLayerCache] = None
+        past_key_value: Optional[KVLayerCache] = None,
+        value_residual_state: Optional[ValueResidualState] = None,
     ) -> DecoderOutput:
         current_rope = position_emb if position_emb is not None else self.rope_emb
 
@@ -132,7 +142,8 @@ class GQADecoder(BasicModel):
             position_emb=current_rope,
             embedding_start=embedding_start,
             embedding_pos=embedding_pos,
-            past_key_value=past_key_value
+            past_key_value=past_key_value,
+            value_residual_state=value_residual_state,
         )
         hidden_states = residual + self.dropout(attn_out.output)
 
@@ -179,6 +190,7 @@ class HybridDecoder(BasicModel):
         embedding_start: Union[int, torch.Tensor] = 0,
         embedding_pos: torch.Tensor = None,
         past_key_value: Optional[BasicLayerCache] = None,
+        value_residual_state: Optional[ValueResidualState] = None,
     ) -> DecoderOutput:
         return self.inner(
             hidden_states=hidden_states,
@@ -188,4 +200,5 @@ class HybridDecoder(BasicModel):
             embedding_start=embedding_start,
             embedding_pos=embedding_pos,
             past_key_value=past_key_value,
+            value_residual_state=value_residual_state,
         )

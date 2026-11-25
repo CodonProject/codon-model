@@ -567,3 +567,4 @@ class SEBlock(BasicModel):
         
         # Scale: (B,C,H,W) * (B,C,1,1)
         return x * s
+

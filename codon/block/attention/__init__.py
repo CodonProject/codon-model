@@ -4,6 +4,7 @@
 from codon.block.attention.mha import MultiHeadAttention
 from codon.block.attention.base import BasicAttention, BasicLinearAttention
 from codon.block.attention.gdn import GatedDeltaAttention
+from codon.block.attention.kda import KimiDeltaAttention
 from codon.block.attention._legacy import (
     MultiHeadAttentionLegacy,
     MultiHeadAttentionKEV
@@ -17,6 +18,7 @@ __all__ = [
     'BasicAttention',
     'BasicLinearAttention',
     'GatedDeltaAttention',
+    'KimiDeltaAttention',
     'MultiHeadAttention',
     'MultiHeadAttentionLegacy',
     'MultiHeadAttentionKEV',

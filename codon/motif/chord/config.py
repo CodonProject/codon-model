@@ -19,6 +19,14 @@ class MotifChordConfig:
     # ===== Gated GQA 专用 =====
     use_attn_gate: bool = True
 
+    # ===== Value Residual（ResFormer, arXiv:2410.17897） =====
+    # V' = λ1·V_1 + λ2·V，按 value 几何分族，每族首层不混合。
+    # 'none' 关闭；'identity' λ1=λ2=0.5；'constant' λ1=λ2=value_residual_lambda；
+    # 'learnable' λ1/λ2 可学、初始化为 value_residual_init。
+    value_residual: str = 'none'
+    value_residual_lambda: float = 2.0
+    value_residual_init: float = 0.5
+
     # ===== 视觉（DINOv3 ViT-B/16） =====
     vision_dim: int = 768
     vision_patch_size: int = 16
