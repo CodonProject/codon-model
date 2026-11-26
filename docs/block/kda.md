@@ -219,5 +219,5 @@ KimiDeltaAttention(hidden_size=768, num_heads=8, head_k_dim=128,
 ## 相关文档
 
 - [Attention](attention.md) —— MHA / GQA / KEV / Fourier
-- [INT8 Quantization](int8.md) —— `Int8Linear` 与 QAT（其中「KDA 只支持 fp32」一条已过时：
+- [INT8 Quantization](../qat/int8.md) —— `Int8Linear` 与 QAT（其中「KDA 只支持 fp32」一条已过时：
   现在 chunk 路径接受 bf16 输入）

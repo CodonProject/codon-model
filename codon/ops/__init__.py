@@ -7,7 +7,8 @@ from .math import angle_diff, solve_3x3, l2_hys_normalize
 
 from .attention import AttentionOutput, apply_attention
 from .value_residual import ValueResidualState
-from .int8 import (
+# int8 kernel 已迁到 `codon.qat.int8`；保留这里的旧路径（`HAS_TRITON_INT8` 别名不变）。
+from codon.qat.int8 import (
     HAS_TRITON as HAS_TRITON_INT8,
     dequantize,
     int8_gemm,

@@ -274,7 +274,7 @@ def w8a8_linear(
     带动态量化的 W8A8 线性层：`x` 任意 `[..., in]`，`weight` 为 `[out, in]`。
 
     激活与权重都在本次调用内量化（QAT 的 fake-quant 前向），输出 bf16。
-    梯度不经过本函数——需要反向时用 `codon.block.int8_linear.Int8Linear`。
+    梯度不经过本函数——需要反向时用 `codon.qat.Int8Linear`。
     '''
     shape = x.shape
     x2 = x.reshape(-1, shape[-1])

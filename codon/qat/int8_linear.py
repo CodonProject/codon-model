@@ -1,7 +1,7 @@
 '''
 INT8（W8A8）QAT 线性层。
 
-前向走 `codon.ops.int8` 的融合 int8 GEMM，反向用 STE（straight-through
+前向走 `codon.qat.int8` 的融合 int8 GEMM，反向用 STE（straight-through
 estimator）在 bf16 上算梯度——和标准 QAT 一样，量化被视为恒等映射：
 
     y = (x_i8 · w_i8) · s_x · s_w            # 前向：int8 tensor core
@@ -24,13 +24,18 @@ estimator）在 bf16 上算梯度——和标准 QAT 一样，量化被视为恒
 
 MoE 场景：每个专家的 `fc1`/`fc2` 各自是 `Int8Linear` 时，前向自动变成
 「按专家分段的小 `M` int8 GEMM」；`M` 小时请把 `BLOCK_M` 降下来（见
-`codon.ops.int8._triton_launch` 的默认值）。
+`codon.qat.int8._triton_launch` 的默认值）。
 '''
 
-from codon import *
+import math
 
-from codon.ops.int8 import (
-    HAS_TRITON,
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from codon.base import BasicModel
+
+from .int8 import (
     _MIN_K_ALIGN as _INT8_K_ALIGN,
     dequantize,
     int8_gemm,
@@ -40,12 +45,10 @@ from codon.ops.int8 import (
 
 __all__ = [
     'Int8Linear',
-    'QATPolicy',
-    'apply_int8_qat',
-    'apply_int8_qat_by_name',
     'export_int8_weight',
+    'fused_gate_up',
     'int8_fast_path_enabled',
-    'qat_summary',
+    'int8_pair_enabled',
 ]
 
 # 输出维低于该阈值时，量化开销（per-token 激活 + per-channel 权重）大于 GEMM 收益。
@@ -74,151 +77,6 @@ def int8_fast_path_enabled(in_features: int, out_features: int) -> bool:
       「反量化 + bf16 matmul」（实测比直接 bf16 慢 1.8×）。
     '''
     return out_features >= _INT8_MIN_OUT_FEATURES and in_features % _INT8_K_ALIGN == 0
-
-
-@dataclass
-class QATPolicy:
-    '''
-    按**模块路径**决定哪些 `nn.Linear` 量化。
-
-    默认策略「只量化 FFN，其余保持 bf16」：
-
-    - `include=('ffn',)`：命中 `...ffn...` 路径的线性层才量化（专家 FFN / dense FFN）；
-    - `exclude`：注意力投影、embedding/head、norm、value-residual 门、HC 混合参数一律保持 bf16；
-    - 叶子名是 `gate` / `router` 的一律跳过（MoE 路由器必须高精度，否则 top-k 会被量化噪声打乱）。
-
-    需要更激进的配置时传 `include=('ffn', 'attn')` 这类组合；想全量化就 `include=('',)`。
-    '''
-
-    include: Tuple[str, ...] = ('ffn',)
-    exclude: Tuple[str, ...] = (
-        'attn',
-        'attention',
-        'router',
-        'embed',
-        'head',
-        'norm',
-        'v_res',
-        'hc_',
-        'lm_head',
-    )
-    save_int8_activations: bool = False
-    # 强制走 int8 GEMM，忽略 `int8_fast_path_enabled` 的窄层启发式（测试 / 对照用）
-    force_int8: bool = False
-
-    @classmethod
-    def ffn(cls, save_int8_activations: bool = False,
-            force_int8: bool = False) -> 'QATPolicy':
-        '''只量化 FFN（专家 FFN / dense FFN）。默认策略，通常也是精度最划算的。'''
-        return cls(save_int8_activations=save_int8_activations, force_int8=force_int8)
-
-    @classmethod
-    def attention(cls, save_int8_activations: bool = False,
-                  force_int8: bool = False) -> 'QATPolicy':
-        '''
-        只量化注意力投影（`q_proj` / `k_proj` / `v_proj` / `o_proj`）。
-
-        QK-norm、RoPE、输出门（`g_proj` 走 sigmoid）、KV cache 都保持高精度：
-        门控和 softmax 前的归一化对量化噪声最敏感，收益却最小。
-        '''
-        return cls(
-            include=('attn', 'attention'),
-            exclude=('router', 'g_proj', 'embed', 'head', 'norm', 'v_res', 'hc_', 'lm_head'),
-            save_int8_activations=save_int8_activations,
-            force_int8=force_int8,
-        )
-
-    @classmethod
-    def ffn_and_attention(cls, save_int8_activations: bool = False,
-                          force_int8: bool = False) -> 'QATPolicy':
-        '''FFN + 注意力投影都量化（KV/QK-norm/门控/embedding 仍保持高精度）。'''
-        return cls(
-            include=('ffn', 'attn', 'attention'),
-            exclude=('router', 'g_proj', 'embed', 'head', 'norm', 'v_res', 'hc_', 'lm_head'),
-            save_int8_activations=save_int8_activations,
-            force_int8=force_int8,
-        )
-
-    @classmethod
-    def full(cls, save_int8_activations: bool = False,
-             force_int8: bool = False) -> 'QATPolicy':
-        '''除 embedding/head、路由器、value-residual 门与 HC 参数外，所有线性层都量化。'''
-        return cls(
-            include=('',),
-            exclude=('router', 'embed', 'head', 'lm_head', 'v_res', 'hc_'),
-            save_int8_activations=save_int8_activations,
-            force_int8=force_int8,
-        )
-
-    def should_quantize(self, path: str) -> bool:
-        leaf = path.rsplit('.', 1)[-1]
-        if leaf in ('gate', 'router'):
-            return False
-        if any(key in path for key in self.exclude):
-            return False
-        return any(key in path for key in self.include)
-
-
-def apply_int8_qat_by_name(module: nn.Module, policy: QATPolicy = None) -> int:
-    '''
-    按 `QATPolicy` 用**完整路径**替换 `nn.Linear`（in-place）。
-
-    与 `apply_int8_qat` 的区别：后者只看叶子名，适合「一把梭」；
-    前者看全路径，能表达「FFN 量化、attention 不量化」这种选择性策略。
-
-    替换过程在 `torch.random.fork_rng()` 里进行：`Int8Linear.__init__` 会初始化权重
-    （随后又被 `from_linear` 覆盖），这些多余的随机数消耗会平移全局 RNG，导致
-    「同 seed 的 QAT 模型与 baseline 模型后续层权重不同」，使数值对照失去意义。
-
-    Args:
-        module: 任意 `nn.Module`。
-        policy: 选择策略，默认 `QATPolicy()`。
-
-    Returns:
-        int: 被替换的层数。
-    '''
-    policy = policy if policy is not None else QATPolicy()
-    targets = [
-        name
-        for name, child in module.named_modules()
-        if isinstance(child, nn.Linear) and policy.should_quantize(name)
-    ]
-    with torch.random.fork_rng(devices=[]):
-        for name in targets:
-            parent_path, _, leaf = name.rpartition('.')
-            parent = module.get_submodule(parent_path) if parent_path else module
-            old = getattr(parent, leaf)
-            setattr(
-                parent,
-                leaf,
-                Int8Linear.from_linear(
-                    old,
-                    save_int8_activations=policy.save_int8_activations,
-                    force_int8=policy.force_int8,
-                ),
-            )
-    return len(targets)
-
-
-@torch.no_grad()
-def qat_summary(module: nn.Module) -> dict:
-    '''
-    统计量化覆盖情况（用于日志/自检）。
-
-    Returns:
-        dict: `int8_layers`（层数）、`int8_params`（被量化层的 bf16 master 参数量）、
-        `total_params`、`ratio`（被量化层参数占比）、`layers`（前 8 个层的路径）。
-    '''
-    int8_modules = [(n, m) for n, m in module.named_modules() if isinstance(m, Int8Linear)]
-    n_int8 = sum(p.numel() for _, m in int8_modules for p in m.parameters())
-    n_total = sum(p.numel() for p in module.parameters())
-    return {
-        'int8_layers': len(int8_modules),
-        'int8_params': int(n_int8),
-        'total_params': int(n_total),
-        'ratio': (n_int8 / n_total) if n_total else 0.0,
-        'layers': [n for n, _ in int8_modules[:8]],
-    }
 
 
 class _Int8Matmul(torch.autograd.Function):
@@ -544,29 +402,3 @@ def fused_gate_up(gate_proj: 'Int8Linear', up_proj: 'Int8Linear', x: torch.Tenso
     if up_proj.bias is not None:
         up = up + up_proj.bias.to(up.dtype)
     return gate, up
-
-
-def apply_int8_qat(module: nn.Module, skip_keys=('router',)) -> int:
-    '''
-    递归把 `nn.Linear` 换成 `Int8Linear`（in-place），跳过名字里含 `skip_keys`
-    的层，以及名字正好是 `gate` 的层——MoE 的路由器必须留在高精度，否则
-    top-k 选择会被量化噪声打乱。（注意 `gate_up_proj` 这类 FFN 内部投影不算路由器。）
-
-    Args:
-        module: 任意 `nn.Module`。
-        skip_keys: 命中这些子串的属性名不替换。
-
-    Returns:
-        int: 被替换的层数。
-    '''
-    replaced = 0
-    with torch.random.fork_rng(devices=[]):
-        for name, child in list(module.named_children()):
-            if isinstance(child, nn.Linear):
-                if name == 'gate' or any(key in name for key in skip_keys):
-                    continue
-                setattr(module, name, Int8Linear.from_linear(child))
-                replaced += 1
-            else:
-                replaced += apply_int8_qat(child, skip_keys=skip_keys)
-    return replaced

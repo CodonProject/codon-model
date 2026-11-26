@@ -7,7 +7,7 @@ import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from codon.block.int8_linear import (  # noqa: E402
+from codon.qat import (  # noqa: E402
     Int8Linear,
     QATPolicy,
     apply_int8_qat_by_name,

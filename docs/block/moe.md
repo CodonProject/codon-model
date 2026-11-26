@@ -213,13 +213,13 @@ for the shared expert), so the win shrinks; at small/medium token counts the rou
 overhead is a large share.
 
 **int8 / QAT.** When `gate_proj` and `up_proj` are `Int8Linear` (i.e. `qat='ffn'`),
-`_expert_forward` switches to `codon.block.int8_linear.fused_gate_up`, which computes
+`_expert_forward` switches to `codon.qat.fused_gate_up`, which computes
 both projections with **one** int8 GEMM (activation quantized once, weights concatenated
 as `[2N, K]`). This matters for correctness of QAT: the bf16 `torch.cat` path would
 silently read the bf16 master weights and skip int8 entirely. The fused path is bitwise
 identical to calling the two `Int8Linear` layers separately. Note the crossover:
 int8 only pays off above ~4096 rows *per expert*, so decode and short prefills should
-stay bf16 — see [INT8 Quantization](int8.md#moe-专家gate--up-投影融合).
+stay bf16 — see [INT8 Quantization](../qat/int8.md#moe-专家gate--up-投影融合).
 
 **推理快路径：`torch._grouped_mm`.** 推理（`no_grad`）且 token 数适中时，`MoE` 把
 「按专家分组的 GEMM」交给 `torch._grouped_mm`：权重预先堆成 `[E, D, 2H]` / `[E, H, D]`

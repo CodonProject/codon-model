@@ -247,18 +247,25 @@ class MoE(BasicModel):
         if gate_proj is None or up_proj is None:
             return expert(x)
 
-        # int8 专家：QAT 把 gate_proj / up_proj 换成 Int8Linear 后，下面的 bf16
-        # `torch.cat` 拼权重路径会绕开 int8（只读 bf16 master 权重），端到端等于
-        # 没量化。这里改走一次 int8 GEMM 同时算 gate/up（激活只量化一次）。
+        # int8 / int4 专家：QAT 把 gate_proj / up_proj 换成 Int8Linear / Int4Linear 后，
+        # 下面的 bf16 `torch.cat` 拼权重路径会绕开量化（只读 bf16 master 权重），
+        # 端到端等于没量化。这里改走一次量化 GEMM 同时算 gate/up（激活只量化一次）。
         try:
-            from codon.block.int8_linear import Int8Linear, fused_gate_up, int8_pair_enabled
+            from codon.qat import (Int8Linear, Int4Linear, fused_gate_up,
+                                   fused_gate_up_int4, int8_pair_enabled,
+                                   int4_pair_enabled)
         except Exception:                            # pragma: no cover - 理论上不会发生
             Int8Linear = None                        # type: ignore[assignment]
+        rows = x.numel() // x.shape[-1]
         if (Int8Linear is not None
                 and isinstance(gate_proj, Int8Linear) and isinstance(up_proj, Int8Linear)
-                and int8_pair_enabled(gate_proj, up_proj,
-                                      rows=x.numel() // x.shape[-1])):
+                and int8_pair_enabled(gate_proj, up_proj, rows=rows)):
             gate, up = fused_gate_up(gate_proj, up_proj, x)
+            return expert.down_proj(expert.act(gate) * up)
+        if (Int4Linear is not None
+                and isinstance(gate_proj, Int4Linear) and isinstance(up_proj, Int4Linear)
+                and int4_pair_enabled(gate_proj, up_proj, rows=rows)):
+            gate, up = fused_gate_up_int4(gate_proj, up_proj, x)
             return expert.down_proj(expert.act(gate) * up)
 
         if gate_proj.bias is None and up_proj.bias is None:

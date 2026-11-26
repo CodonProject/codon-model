@@ -1,7 +1,24 @@
 # INT8 Quantization (W8A8)
 
-`codon/ops/int8.py` + `codon/block/int8_linear.py`：手写 Triton int8 kernel（融合量化与反量化）
-和一个可以直接塞进训练流程的 QAT 线性层。
+`codon/qat/` 下的三个文件：手写 Triton int8 kernel（融合量化与反量化）、
+可以直接塞进训练流程的 QAT 线性层，以及「哪些层量化」的策略。
+
+## 模块布局
+
+| 文件 | 内容 | 依赖 |
+| --- | --- | --- |
+| `codon/qat/int8.py` | `quantize_per_token` / `quantize_per_channel` / `dequantize` / `int8_gemm` / `w8a8_linear`、两个 Triton kernel、`HAS_TRITON` | 只有 torch / triton |
+| `codon/qat/int8_linear.py` | `Int8Linear`（STE 反向）、四种融合 matmul、`fused_gate_up`、`export_int8_weight`、窄层/行数启发式（`int8_fast_path_enabled` / `int8_pair_enabled`） | `codon.qat.int8` |
+| `codon/qat/policy.py` | `QATPolicy`（`ffn()` / `attention()` / `ffn_and_attention()` / `full()`，`bits=8|4`，int4 另有 `int4_group_size`）、`apply_qat_by_name` / `apply_qat`（`apply_int8_qat*` 是旧名字）、`qat_summary` | `codon.qat.int8_linear`、`codon.qat.int4_linear` |
+
+`codon/qat/__init__.py` 把三块全部 re-export，所以推荐 `from codon.qat import ...`。
+旧路径 `codon.block.int8_linear` / `codon.ops.int8` / `codon.block.QATPolicy`
+仍然可用（`codon/block/__init__.py` 与 `codon/ops/__init__.py` 里做了转发），
+但新代码请用 `codon.qat`。
+
+> 4-bit 权重（W4A8）见 [INT4 Quantization](int4.md)：接口完全对称
+> （`Int4Linear` / `QATPolicy(bits=4)` / `apply_int4_qat_by_name`），显存降到 1/4，
+> 但本机速度与 int8/bf16 持平。
 
 ## 结论先说
 
@@ -61,7 +78,7 @@
 
 ## 实现
 
-### 1. `_quantize_per_token_kernel`（`codon/ops/int8.py`）
+### 1. `_quantize_per_token_kernel`（`codon/qat/int8.py`）
 
 一行一个 program，两次扫过该行：先求 `amax`，再写回 int8 与 `scale`。
 
@@ -120,7 +137,7 @@ tl.store(c_ptrs, out.to(tl.bfloat16), ...)
 ## QAT 用法
 
 ```python
-from codon.block.int8_linear import apply_int8_qat
+from codon.qat import apply_int8_qat
 
 n = apply_int8_qat(moe)          # nn.Linear -> Int8Linear，跳过含 'gate'/'router' 的层
 # ... 正常训练；反向是 STE（前向量化，梯度按 bf16 全精度回传）
@@ -176,7 +193,7 @@ policy = QATPolicy.ffn(force_int8=True)   # 忽略窄层启发式
 也可以自己写策略：
 
 ```python
-from codon.block.int8_linear import QATPolicy, apply_int8_qat_by_name
+from codon.qat import QATPolicy, apply_int8_qat_by_name
 
 policy = QATPolicy(
     include=('ffn', 'attn.q_proj', 'attn.o_proj'),
@@ -231,7 +248,7 @@ bf16 GEMM（见 [MoE](moe.md) 的 sorted bucketing）。这个「快路径」有
 `int8_pair_enabled`）就改走 `fused_gate_up`：
 
 ```python
-from codon.block.int8_linear import fused_gate_up
+from codon.qat import fused_gate_up
 
 gate, up = fused_gate_up(expert.gate_proj, expert.up_proj, x)   # 一次 int8 GEMM
 out = expert.down_proj(expert.act(gate) * up)
@@ -260,7 +277,7 @@ int8 侧有一个约 **0.19 ms 的固定地板**：激活量化 + GEMM + `chunk`
 `RuntimeError: self.size(0) needs to be greater than 16, but got 4`），且反量化要走
 `134 MB` fp32 中间量的 4–5 趟 elementwise，实测比现有融合 kernel 慢 **3–7×**
 （`8192×768×4096`：triton 0.486 ms vs `_int_mm` 路径 3.448 ms）。现有 Triton 融合
-kernel 保留（`codon/ops/int8.py` 未改）。
+kernel 保留（`codon/qat/int8.py` 未改）。
 
 ### 冻结后的自动门控（`_INT8_FROZEN_MIN_ROWS`）
 

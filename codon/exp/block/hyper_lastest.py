@@ -1,28 +1,9 @@
-'''
-Kimi 线性 hybrid + Hyper-Connections 的实验 block。
-
-一个 `BasicBlock` = 「3 个 KimiDeltaAttention 子层 + 1 个 GQA 子层」，四条子层的 FFN 默认都是 MoE；
-整条残差主干被 Hyper-Connections（arXiv:2409.19606）换成 `num_streams` 条残差流（论文里叫
-expansion rate，常用 2 / 4），每个子层的 attn / ffn 两个残差位置各有一个 HC。
-
-三个变体按「block 在整体栈中的位置」区分（value residual 只挂在 GQA 子层上）：
-
-    Prelude  写入 GQA 的 V_1（它是该 value 几何族的第一个执行到的层）
-    Body     读取 V_1，与自己的 value 混合
-    Coda     读取 V_1，并把 GQA 的 MoE 换成 dense SwiGLU FFN
-
-数据形状约定：block 的输入输出都是超隐藏矩阵 `[n, B, L, d]`（n = num_streams），
-`HyperStack` 负责在入口 `expand_streams`、出口 `reduce_streams` —— attention / cache /
-MoE 都不需要感知残差流维度。
-'''
 from codon import *
 
 from codon.block.attention import KimiDeltaAttention, MultiHeadAttention
 from codon.block.hyper_connections import HyperConnectionBlock, HyperConnectionOutput
-from codon.block.int8_linear import QATPolicy, apply_int8_qat_by_name, qat_summary
-from codon.block.mlp import MLP
-from codon.block.moe import MoE, MoEOutput
-from codon.exp.block.moe import ParallelMoE
+from codon.qat import QATPolicy, apply_qat_by_name, qat_summary
+from codon.block.ffn import DenseFFN, MoEFFN
 from codon.model.cache import build_cache
 from codon.ops import ValueResidualState
 from codon.ops.hyper_connections import expand_streams, reduce_streams
@@ -43,72 +24,6 @@ class BlockOutput:
     aux_loss: Optional[torch.Tensor] = None
     attention_weights: Optional[List[torch.Tensor]] = None
     past_key_values: Optional[List[Any]] = None
-
-
-class DenseFFN(BasicModel):
-    '''
-    dense SwiGLU FFN，把 [B, L, d] 映射回 [B, L, d]，没有 aux_loss。
-
-    与 `MoEFFN` 用同一套接口（`forward` 返回 tensor，`last_aux_loss` 恒为 None），
-    这样 `Coda` 只需要换掉 GQA 子层的 ffn 实现。
-    '''
-    def __init__(self, dim: int, hidden_features: int = None, dropout: float = 0.0):
-        super().__init__()
-        self.mlp = MLP.SwiGLU(
-            in_features=dim,
-            hidden_features=hidden_features,
-            dropout=dropout,
-        )
-        self.last_aux_loss = None
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        self.last_aux_loss = None
-        return self.mlp(x)
-
-
-class MoEFFN(BasicModel):
-    '''
-    MoE FFN 包装：`codon.block.moe.MoE` 返回 `MoEOutput`，这里转成 tensor 并
-    把 aux_loss 挂在 `last_aux_loss` 上，供 block 收集（与 HC 只吃 tensor 的接口一致）。
-
-    专家数很大时自动换成 `ParallelMoE`（padded bmm，一次算完所有专家）：逐专家
-    Python 循环在小 M 下每个专家只有几十个 token，launch 与 GEMM 效率都很差；
-    实测 E=64（细粒度）时 `ParallelMoE` 快约 10×，E=8 时两者相当甚至略慢，
-    所以由 `parallel_threshold`（默认 32）决定。
-    '''
-    def __init__(
-        self,
-        dim: int,
-        top_k: int = 2,
-        num_experts: int = 8,
-        num_shared_experts: int = 1,
-        use_aux_loss: bool = True,
-        use_gate: bool = True,
-        hidden_features: Optional[int] = None,
-        dropout: float = 0.0,
-        parallel_threshold: Optional[int] = 32,
-    ):
-        super().__init__()
-        moe = MoE(
-            model_dim=dim,
-            top_k=top_k,
-            num_experts=num_experts,
-            num_shared_experts=num_shared_experts,
-            use_aux_loss=use_aux_loss,
-            use_gate=use_gate,
-            hidden_features=hidden_features,
-        )
-        if parallel_threshold is not None and num_experts >= parallel_threshold:
-            self.moe = ParallelMoE.from_moe(moe)
-        else:
-            self.moe = moe
-        self.dropout = nn.Dropout(dropout)
-        self.last_aux_loss = None
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        output: MoEOutput = self.moe(x)
-        self.last_aux_loss = output.aux_loss
-        return self.dropout(output.output)
 
 
 def _build_ffn(
@@ -242,6 +157,7 @@ class BasicBlock(BasicModel):
         bias: bool = False,
         layer_offset: int = 0,
         qat: str = 'none',
+        qat_bits: int = 8,
     ):
         '''
         Args:
@@ -279,8 +195,10 @@ class BasicBlock(BasicModel):
             dropout: 子层内的 dropout。
             bias: attention 投影是否带 bias。
             layer_offset: 本 block 第一个 HC 连接的 `layer_index`，让 Eq.14 的轮转跨 block 连续。
-            qat: int8 QAT 范围 —— `'none'`（默认，全 bf16）、`'ffn'`（只量化 FFN 投影）、
+            qat: QAT 范围 —— `'none'`（默认，全 bf16）、`'ffn'`（只量化 FFN 投影）、
                 `'all'`（FFN + attention 投影）。路由器、norm、HC/value-residual 参数永远保持 bf16。
+            qat_bits: 权重位宽 —— `8` → `Int8Linear`（W8A8，默认）、`4` → `Int4Linear`
+                （W4A8：权重 4-bit、激活 8-bit；显存是 bf16 的 1/4，误差见 `docs/qat/int4.md`）。
         '''
         super().__init__()
 
@@ -370,6 +288,7 @@ class BasicBlock(BasicModel):
             self.enable_compile_train(compile_train_mode)
 
         self.qat = qat
+        self.qat_bits = int(qat_bits)
         if qat != 'none':
             self.apply_qat()
 
@@ -421,7 +340,7 @@ class BasicBlock(BasicModel):
 
     def apply_qat(self, policy: 'QATPolicy' = None) -> int:
         '''
-        按策略把本 block 的 `nn.Linear` 换成 `Int8Linear`（in-place，可重复调用）。
+        按策略把本 block 的 `nn.Linear` 换成量化层（in-place，可重复调用）。
 
         `qat='ffn'`：只量化每个子层的 FFN（专家 `fc1`/`fc2`、dense `gate_up_proj`/`down_proj`）；
         `qat='attn'`：只量化注意力投影（KDA 的 q/k/v/o、GQA 的 q/k/v/o）；
@@ -429,21 +348,24 @@ class BasicBlock(BasicModel):
         `qat='all'`：除路由器/norm/HC/value-residual 外的全部线性层。
         所有模式都跳过 MoE 路由器（`gate`）、norm、HC 混合参数与 value-residual 门。
 
+        位宽由 `qat_bits` 决定：8 → `Int8Linear`（W8A8），4 → `Int4Linear`（W4A8）。
+
         Returns:
             int: 被替换的层数。
         '''
         if policy is None:
+            bits = int(getattr(self, 'qat_bits', 8))
             if self.qat == 'ffn':
-                policy = QATPolicy.ffn()
+                policy = QATPolicy.ffn(bits=bits)
             elif self.qat == 'attn':
-                policy = QATPolicy.attention()
+                policy = QATPolicy.attention(bits=bits)
             elif self.qat in ('ffn+attn', 'attn+ffn'):
-                policy = QATPolicy.ffn_and_attention()
+                policy = QATPolicy.ffn_and_attention(bits=bits)
             elif self.qat == 'all':
-                policy = QATPolicy.full()
+                policy = QATPolicy.full(bits=bits)
             else:
                 raise ValueError(f"unknown qat mode: {self.qat!r}")
-        return apply_int8_qat_by_name(self, policy=policy)
+        return apply_qat_by_name(self, policy=policy)
 
     def qat_summary(self) -> dict:
         '''量化覆盖情况（层数 / 参数占比 / 前几个层路径）。'''
@@ -569,8 +491,9 @@ class HyperStack(BasicModel):
     没有接 `ModelCache` / `MotifChord`：本类只用「cache 列表」这一层最薄的约定，
     方便独立做消融。
 
-    `qat`（int8 QAT）：`'none'` 全 bf16；`'ffn'` 只量化 FFN 投影（推荐）；
+    `qat`（量化感知训练）：`'none'` 全 bf16；`'ffn'` 只量化 FFN 投影（推荐）；
     `'all'` 再加上 attention 投影。路由器 / norm / HC / value-residual 永远 bf16。
+    位宽由 `qat_bits` 选：8 → W8A8（`Int8Linear`），4 → W4A8（`Int4Linear`）。
     '''
     def __init__(
         self,
@@ -583,6 +506,7 @@ class HyperStack(BasicModel):
         value_residual: str = 'learnable',
         use_cache: bool = False,
         qat: str = 'none',
+        qat_bits: int = 8,
         **block_kwargs,
     ):
         super().__init__()
@@ -605,6 +529,7 @@ class HyperStack(BasicModel):
             num_kda=num_kda,
             value_residual=value_residual,
             qat=qat,
+            qat_bits=qat_bits,
         )
         common.update(block_kwargs)
 

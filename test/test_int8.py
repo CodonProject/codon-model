@@ -8,7 +8,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from codon.ops.int8 import (
+from codon.qat.int8 import (
     HAS_TRITON,
     dequantize,
     int8_gemm,
@@ -16,7 +16,7 @@ from codon.ops.int8 import (
     quantize_per_token,
     w8a8_linear,
 )
-from codon.block.int8_linear import Int8Linear, apply_int8_qat, export_int8_weight
+from codon.qat import Int8Linear, apply_int8_qat, export_int8_weight
 
 CUDA = torch.cuda.is_available()
 
@@ -208,7 +208,7 @@ class TestInt8Linear(unittest.TestCase):
 
     def test_narrow_layer_falls_back_to_bf16(self):
         '''窄层（N < 256）应退化为 bf16 直算，而不是付量化开销。'''
-        from codon.block.int8_linear import int8_fast_path_enabled
+        from codon.qat import int8_fast_path_enabled
 
         self.assertFalse(int8_fast_path_enabled(64, 32))
         self.assertTrue(int8_fast_path_enabled(768, 768))

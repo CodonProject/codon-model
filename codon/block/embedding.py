@@ -752,10 +752,6 @@ class InterleavedFourierRotaryEmbedding(InterleavedRotaryEmbedding):
         cos_per_axis = torch.cat(fourier_cos_list, dim=-1)  # [max_len, half]
         sin_per_axis = torch.cat(fourier_sin_list, dim=-1)  # [max_len, half]
 
-        # 频率表只有 half = model_dim // 2 列（`_rotate_half` 用 d 配 d + half），
-        # 因此不能直接用父类按 model_dim 生成的 interleave_idx（其值域可超过 half-1）。
-        # 这里在 half 宽度上重建同样的「轴轮转」顺序：第 p 个频率槽属于轴 p % num_axes，
-        # 在「按轴分块拼接」的布局中位于 j * k + i。
         half = model_dim // 2
         k = half // num_axes
         half_interleave_idx = torch.tensor(

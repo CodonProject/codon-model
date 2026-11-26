@@ -3,7 +3,7 @@ GQA / MHA 的 INT8（W8A8 QAT）投影：接线、数值、梯度、缓存、冻
 
 注意 `Int8Linear` 的形状启发式：`out_features < 256`（GQA 的 k/v 投影就是这种）
 或 `in_features % 16 != 0` 时自动走 bf16 快路径，因为量化开销大于 GEMM 收益
-（见 `codon/block/int8_linear.py::int8_fast_path_enabled` 里的实测）。
+（见 `codon/qat/int8_linear.py::int8_fast_path_enabled` 里的实测）。
 '''
 
 import sys, os, unittest
@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import torch
 
 from codon.block.attention.mha import MultiHeadAttention
-from codon.block.int8_linear import (
+from codon.qat import (
     Int8Linear,
     QATPolicy,
     apply_int8_qat_by_name,

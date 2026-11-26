@@ -53,6 +53,7 @@ class MultiHeadAttention(BasicAttention):
         value_residual_init: float = 0.5,
         native_gqa: bool = False,
         qat: str = 'none',
+        qat_bits: int = 8,
     ):
         '''
         Initialize a standard MHA / GQA attention layer.
@@ -90,19 +91,23 @@ class MultiHeadAttention(BasicAttention):
                                          otherwise SDPA silently falls back to the
                                          math path (measured 10x slower here).
                                          Defaults to False.
-            qat (str, optional): INT8 QAT mode for the projections —
+            qat (str, optional): QAT mode for the projections —
                                  `'none'` / `'attn'` (q,k,v,o) / `'qkv'`
                                  (q,k,v) / `'output'` (o only). Weights stay bf16
-                                 masters; only the forward GEMM runs in int8.
+                                 masters; only the forward GEMM runs quantized.
                                  QK-norm, RoPE, the sigmoid gate and the KV cache
-                                 stay high precision. Note that `Int8Linear`
-                                 falls back to bf16 for narrow layers
+                                 stay high precision. Note that the quantized
+                                 linear layer falls back to bf16 for narrow layers
                                  (`out_features < 256`, e.g. the k/v
                                  projections of a GQA layer) because there the
                                  quantization cost exceeds the GEMM gain —
                                  pass `force_int8` on those layers explicitly if
                                  you want them quantized anyway.
                                  Defaults to `'none'`.
+            qat_bits (int, optional): 权重位宽 — `8`（`Int8Linear`，W8A8，默认）
+                                 或 `4`（`Int4Linear`，W4A8：权重 4-bit、
+                                 激活仍 8-bit）。4-bit 需要 `in_features`
+                                 为偶数才能打包。Defaults to 8.
         '''
         # 几何推导（head_dim/kv_dim/num_kv_queries 及整除断言）由 BasicAttention 完成
         super().__init__(
@@ -141,15 +146,16 @@ class MultiHeadAttention(BasicAttention):
                                         constant=value_residual_lambda)
                       if value_residual != 'none' else None)
 
-        # 6. INT8 QAT：把选中的投影换成 Int8Linear（权重仍是 bf16 master，前向走 int8 GEMM）
+        # 6. QAT：把选中的投影换成 Int8Linear / Int4Linear（权重仍是 bf16 master）
         self.qat = qat
+        self.qat_bits = int(qat_bits)
         self.int8_projections = ()
         if qat != 'none':
             self.int8_projections = self._apply_qat(qat)
 
     def _apply_qat(self, mode: str) -> Tuple[str, ...]:
         '''
-        按模式把投影层替换成 `Int8Linear`（in-place，幂等）。
+        按模式把投影层替换成量化线性层（in-place，幂等）。
 
         Args:
             mode (str): `'attn'`（q/k/v/o 全部）、`'qkv'`（q/k/v，保留 o_proj）、
@@ -158,8 +164,9 @@ class MultiHeadAttention(BasicAttention):
         Returns:
             tuple: 被替换的属性名。
         '''
-        from codon.block.int8_linear import Int8Linear
+        from codon.qat import Int4Linear, Int8Linear
 
+        cls = Int4Linear if self.qat_bits == 4 else Int8Linear
         modes = {
             'attn': ('q_proj', 'k_proj', 'v_proj', 'o_proj'),
             'qkv': ('q_proj', 'k_proj', 'v_proj'),
@@ -172,13 +179,13 @@ class MultiHeadAttention(BasicAttention):
         names = modes[mode]
         for name in names:
             layer = getattr(self, name)
-            if not isinstance(layer, Int8Linear):
-                setattr(self, name, Int8Linear.from_linear(layer))
+            if not isinstance(layer, (Int8Linear, Int4Linear)):
+                setattr(self, name, cls.from_linear(layer))
         return tuple(names)
 
     def qat_summary(self) -> dict:
         '''量化覆盖情况；`:attr:qat == 'none'` 时为全零。'''
-        from codon.block.int8_linear import qat_summary
+        from codon.qat import qat_summary
 
         return qat_summary(self)
 

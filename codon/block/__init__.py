@@ -8,6 +8,7 @@ from .conv import (
     ConvBlock,
     DepthwiseSeparableConv,
     ResBasicBlock,
+    SEBlock,
     calculate_causal_layer,
 )
 from .embedding import (
@@ -27,8 +28,10 @@ from .fusion import (
     LowRankFusion,
 )
 from .lora import BasicLoRA, Conv1dLoRA, Conv2dLoRA, EmbeddingLoRA, LinearLoRA
-from .mlp import MLP
-from .int8_linear import (
+from .mlp import MLP, MLPMixer, SMLP, ResMLP
+# int8 / QAT 的实现已迁到 `codon.qat`；这里保留 `codon.block.*` 的旧路径，
+# 方便既有模型代码与脚本不改 import。
+from codon.qat import (
     Int8Linear,
     QATPolicy,
     apply_int8_qat,
@@ -54,6 +57,7 @@ from .manifold import (
 )
 from .fourier import MultiHeadFourier
 from .adanorm import AdaLayerNorm
+from .ffn import DenseFFN, MoEFFN
 
 __all__ = [
     # attention
@@ -79,6 +83,7 @@ __all__ = [
     'ConvBlock',
     'DepthwiseSeparableConv',
     'ResBasicBlock',
+    'SEBlock',
     'calculate_causal_layer',
     # embedding
     'BasicEmbedding',
@@ -105,7 +110,10 @@ __all__ = [
     'LinearLoRA',
     # mlp
     'MLP',
-    # int8_linear
+    'MLPMixer',
+    'SMLP',
+    'ResMLP',
+    # int8 / QAT（实现在 codon.qat，这里转发以兼容旧路径）
     'Int8Linear',
     'QATPolicy',
     'apply_int8_qat',
@@ -137,5 +145,8 @@ __all__ = [
     # Fourier
     'MultiHeadFourier',
     # adanorm
-    'AdaLayerNorm'
+    'AdaLayerNorm',
+    # FFN
+    'DenseFFN',
+    'MoEFFN'
 ]

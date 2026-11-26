@@ -101,11 +101,14 @@ codon/
   - [Adaptive Norm](block/adanorm.md) - AdaLayerNorm
   - [MoE](block/moe.md) - Mixture of Experts
   - [MoE Training Memory](block/moe_memory.md) - Fine-grained expert memory accounting and optimization checklist
-  - [INT8 Quantization](block/int8.md) - W8A8 Triton kernels, fused quantize/dequantize, QAT layer
   - [LoRA](block/lora.md) - LinearLoRA / ConvLoRA / EmbeddingLoRA
   - [FiLM](block/film.md) - Feature-wise Linear Modulation
   - [Fusion](block/fusion.md) - Multimodal fusion
   - [Codebook](block/codebook.md) - LookupFreeQuantization
+
+- [QAT / INT8](qat/)
+  - [INT8 Quantization](qat/int8.md) - W8A8 Triton kernels, fused quantize/dequantize, `Int8Linear`, QAT policies
+  - [INT4 Quantization (W4A8)](qat/int4.md) - packed int4 weights + int8 activations, `Int4Linear`, STE backward, 4x smaller weights
 
 - [Motif Models](motif/)
   - [MotifA1](motif/motif_a1.md) - Causal language model with GQA and remote loading
