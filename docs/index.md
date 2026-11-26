@@ -144,6 +144,8 @@ codon/
 
 - [Training Pipelines](pipeline.md)
   - [Pretrain / SFT](pipeline.md) - Multimodal (image / audio) batches, placeholder params, LoRA & compile notes
+  - [Training step speedups](pipeline.md#训练步加速) - Fused AdamW and `compile_step` (fwd+loss+bwd only)
+  - [Deep-stack training profile](pipeline.md#深栈训练步先看是不是-dispatch-受限) - Launch-bound analysis, `compile_mode`, per-module fwd+bwd split
 
 - [Developer Tools](dev/cli.md)
   - [CLI](dev/cli.md) - `codon hash`, `codon clear`

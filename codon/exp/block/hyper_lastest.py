@@ -22,6 +22,7 @@ from codon.block.hyper_connections import HyperConnectionBlock, HyperConnectionO
 from codon.block.int8_linear import QATPolicy, apply_int8_qat_by_name, qat_summary
 from codon.block.mlp import MLP
 from codon.block.moe import MoE, MoEOutput
+from codon.exp.block.moe import ParallelMoE
 from codon.model.cache import build_cache
 from codon.ops import ValueResidualState
 from codon.ops.hyper_connections import expand_streams, reduce_streams
@@ -69,6 +70,11 @@ class MoEFFN(BasicModel):
     '''
     MoE FFN 包装：`codon.block.moe.MoE` 返回 `MoEOutput`，这里转成 tensor 并
     把 aux_loss 挂在 `last_aux_loss` 上，供 block 收集（与 HC 只吃 tensor 的接口一致）。
+
+    专家数很大时自动换成 `ParallelMoE`（padded bmm，一次算完所有专家）：逐专家
+    Python 循环在小 M 下每个专家只有几十个 token，launch 与 GEMM 效率都很差；
+    实测 E=64（细粒度）时 `ParallelMoE` 快约 10×，E=8 时两者相当甚至略慢，
+    所以由 `parallel_threshold`（默认 32）决定。
     '''
     def __init__(
         self,
@@ -80,9 +86,10 @@ class MoEFFN(BasicModel):
         use_gate: bool = True,
         hidden_features: Optional[int] = None,
         dropout: float = 0.0,
+        parallel_threshold: Optional[int] = 32,
     ):
         super().__init__()
-        self.moe = MoE(
+        moe = MoE(
             model_dim=dim,
             top_k=top_k,
             num_experts=num_experts,
@@ -91,6 +98,10 @@ class MoEFFN(BasicModel):
             use_gate=use_gate,
             hidden_features=hidden_features,
         )
+        if parallel_threshold is not None and num_experts >= parallel_threshold:
+            self.moe = ParallelMoE.from_moe(moe)
+        else:
+            self.moe = moe
         self.dropout = nn.Dropout(dropout)
         self.last_aux_loss = None
 
@@ -110,6 +121,7 @@ def _build_ffn(
     use_gate: bool = True,
     hidden_features: Optional[int] = None,
     dropout: float = 0.0,
+    parallel_threshold: Optional[int] = 32,
 ) -> BasicModel:
     '''`kind` 取 'moe' / 'dense'。'''
     if kind == 'dense':
@@ -125,6 +137,7 @@ def _build_ffn(
         use_gate=use_gate,
         hidden_features=hidden_features,
         dropout=dropout,
+        parallel_threshold=parallel_threshold,
     )
 
 
@@ -207,12 +220,19 @@ class BasicBlock(BasicModel):
         num_kda: int = 3,
         kda_head_k_dim: int = 128,
         kda_expand_v: float = 1.0,
+        kda_compile_op: bool = False,
+        kda_compile_op_mode: str = 'default',
+        kda_compile_train: bool = False,
+        kda_compile_train_mode: str = 'default',
+        compile_train: bool = False,
+        compile_train_mode: str = 'default',
         moe_top_k: int = 2,
         moe_num_experts: int = 8,
         moe_num_shared_experts: int = 1,
         moe_use_aux_loss: bool = True,
         moe_use_gate: bool = True,
         moe_hidden_features: Optional[int] = None,
+        moe_parallel_threshold: Optional[int] = 32,
         gqa_ffn: str = 'moe',
         value_residual: str = 'learnable',
         value_residual_lambda: float = 2.0,
@@ -232,10 +252,26 @@ class BasicBlock(BasicModel):
             num_kda: block 内 KDA 子层个数（`3 kimi + 1 gqa` 里的 3）。
             kda_head_k_dim: KDA 的 head_k 维度；`None` 则由 `dim // num_heads` 推出。
             kda_expand_v: KDA 的 value 扩展倍率。
+            kda_compile_op: 用 torch.compile 包 KDA 的块内核（前向+反向，训练可用）。
+                本机实测子层 fwd+bwd：L=512 13.2→6.2 ms、L=2048 29.4→15.8 ms。
+            kda_compile_op_mode: 算子 torch.compile 的 mode（默认 'default'）。
+            kda_compile_train: 训练态用 torch.compile 包整层 KDA 前向（含反向）——
+                比只编译算子多融合 conv/norm/gating，实测子层 fwd+bwd
+                L=512 15.4→5.3 ms、L=2048 35.9→14.0 ms。与 `kda_compile_op`
+                同时开启时以整层编译为准。
+            kda_compile_train_mode: 整层训练编译的 mode（默认 'default'）。
+            compile_train: 训练态把**每个子层**（`HyperConnectionBlock`：attn + ffn + 残差流混合）
+                单独包一层 torch.compile，eval/推理仍走 eager。比只编译 KDA 多覆盖 MoE 与 HC，
+                实测单 block fwd+bwd：L=512 123.8→50.4 ms（2.45×）、L=2048 168.1→89.2 ms（1.89×）。
+                开启后 `kda_compile_train` 自动关闭（避免嵌套编译）。
+            compile_train_mode: 子层编译的 mode（默认 'default'）。
             moe_top_k / moe_num_experts / moe_num_shared_experts / moe_use_aux_loss / moe_use_gate: MoE FFN 配置。
             moe_hidden_features: 每个专家的中间维；`None` 时用 `MoE` 的默认 `dim * 4`。
                 做细粒度小专家时设为 `dim // m`，同时把 `moe_num_experts` ×`m`、`moe_top_k` ×`m`，
                 可保持激活参数量不变而总参数 ×`m`。
+            moe_parallel_threshold: 专家数达到该值时 FFN 自动换成 `ParallelMoE`（padded bmm）；
+                `None` 表示永远用逐专家循环的 `MoE`。细粒度专家（E≥32）建议保留默认 32；
+                `qat != 'none'` 时强制用 `MoE`（`ParallelMoE` 的堆叠参数不支持 int8 替换）。
             gqa_ffn: GQA 子层用什么 FFN —— 'moe' 或 'dense'（Coda 用后者）。
             value_residual: GQA 子层的 value residual 模式（'none' / 'identity' / 'constant' / 'learnable'）。
             value_residual_lambda / value_residual_init: 对应 constant / learnable 模式的初始值。
@@ -269,6 +305,7 @@ class BasicBlock(BasicModel):
             use_gate=moe_use_gate,
             hidden_features=moe_hidden_features,
             dropout=dropout,
+            parallel_threshold=(None if qat != 'none' else moe_parallel_threshold),
         )
 
         cells = []
@@ -284,6 +321,10 @@ class BasicBlock(BasicModel):
                         bias=bias,
                         dropout=dropout,
                         value_residual='none',
+                        compile_op=kda_compile_op,
+                        compile_op_mode=kda_compile_op_mode,
+                        compile_train=(False if compile_train else kda_compile_train),
+                        compile_train_mode=kda_compile_train_mode,
                     ),
                     ffn=_build_ffn('moe', dim, **ffn_kwargs),
                     dropout=dropout,
@@ -322,9 +363,61 @@ class BasicBlock(BasicModel):
             for i, cell in enumerate(cells)
         ])
 
+        self.compile_train = bool(compile_train)
+        self.compile_train_mode = compile_train_mode
+        self._compiled_calls = []
+        if compile_train:
+            self.enable_compile_train(compile_train_mode)
+
         self.qat = qat
         if qat != 'none':
             self.apply_qat()
+
+    def enable_compile_train(self, mode: str = 'default') -> int:
+        '''
+        把每个子层（`HyperConnectionBlock.forward`，即 attn + ffn + 残差流混合的整体）单独包一层
+        `torch.compile(..., dynamic=False)`，只在训练态生效。
+
+        与 `torch.compile(整模型)` 的区别：编译单元小、每张图只覆盖 1 个子层，峰值显存低、
+        某个子层编译失败只影响它自己；代价是跨子层的常量折叠做不了，增益略低
+        （单 block fwd+bwd：整模型式约 3×，子层式 2.45×）。
+
+        实现上直接把 `layer.forward` 换成闭包（不改模块结构，因此 `state_dict` 的 key 不变）；
+        编译在首次前向时惰性发生、每个输入形状一张图。编译执行抛异常时该子层永久回退 eager，
+        不影响其它子层。
+
+        Args:
+            mode: torch.compile 的 mode（'default' / 'reduce-overhead' / 'max-autotune'）。
+
+        Returns:
+            int: 本次新编译的子层数（重复调用不会重复包）。
+        '''
+        if not hasattr(torch, 'compile'):
+            raise RuntimeError('torch.compile is unavailable in this PyTorch build')
+        count = 0
+        for layer in self.layers:
+            if getattr(layer, '_compiled_train_fn', None) is not None:
+                continue
+            eager_forward = layer.forward
+            compiled_forward = torch.compile(eager_forward, dynamic=False, mode=mode)
+
+            def forward(*args, _layer=layer, _eager=eager_forward,
+                        _compiled=compiled_forward, **kwargs):
+                if not _layer.training or getattr(_layer, '_compile_train_failed', False):
+                    return _eager(*args, **kwargs)
+                try:
+                    return _compiled(*args, **kwargs)
+                except Exception:
+                    _layer._compile_train_failed = True
+                    return _eager(*args, **kwargs)
+
+            layer.forward = forward
+            layer._compiled_train_fn = compiled_forward
+            self._compiled_calls.append(compiled_forward)
+            count += 1
+        self.compile_train = True
+        self.compile_train_mode = mode
+        return count
 
     def apply_qat(self, policy: 'QATPolicy' = None) -> int:
         '''

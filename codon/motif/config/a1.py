@@ -2,6 +2,8 @@ import torch.nn as nn
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import LinearLR, CosineAnnealingLR, SequentialLR
 
+from codon.optim import build_adamw
+
 
 def build_config(total_steps: int) -> dict:
     if total_steps >= 20000:
@@ -23,12 +25,12 @@ def build_config(total_steps: int) -> dict:
     }
 
 def build_optim_and_scheduler(model: nn.Module, config: dict) -> tuple[AdamW, SequentialLR]:
-    optimizer = AdamW(
+    optimizer = build_adamw(
         model.parameters(),
         lr=config['lr_peak'],
         betas=config['betas'],
         eps=config['eps'],
-        weight_decay=config['weight_decay']
+        weight_decay=config['weight_decay'],
     )
     
     warmup_scheduler = LinearLR(

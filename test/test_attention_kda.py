@@ -253,6 +253,150 @@ class TestKimiDeltaAttention(unittest.TestCase):
         model(self.x, past_key_value=cache)                  # 带 cache → eager
         self.assertIsNone(model._compiled_forward)
 
+    @unittest.skipUnless(torch.cuda.is_available(), 'autocast 测试需要 CUDA')
+    def test_train_step_under_autocast(self):
+        '''bf16 参数 + 外层 bf16 autocast + 反向（训练脚本的默认形态）不报 dtype 错。
+
+        算子内部显式升 fp32；若外层 autocast 把 `@` 降到 bf16 并返回 bf16，
+        写回 fp32 的块内核时会 `Index put requires the source and destination
+        dtypes match`。因此算子自己在 autocast 关闭的上下文里执行。
+        '''
+        from codon.ops.attn_cuda.kda import chunk_kimi_delta_rule
+
+        model = self._model().to(self.device).to(torch.bfloat16)
+        model.train()
+        x = self.x.to(torch.bfloat16)
+        with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16):
+            out = model(x)
+            loss = out.output.float().pow(2).mean()
+        loss.backward()
+        self.assertTrue(all(p.grad is None or torch.isfinite(p.grad).all()
+                            for p in model.parameters()))
+
+        B, H, L, Dk, Dv = 1, 2, 16, 8, 8
+        q = torch.randn(B, H, L, Dk, device=self.device, dtype=torch.bfloat16)
+        k = torch.randn(B, H, L, Dk, device=self.device, dtype=torch.bfloat16)
+        v = torch.randn(B, H, L, Dv, device=self.device, dtype=torch.bfloat16)
+        beta = torch.rand(B, H, L, device=self.device, dtype=torch.bfloat16)
+        g = -torch.rand(B, H, L, Dk, device=self.device, dtype=torch.bfloat16)
+        with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16):
+            o, S = chunk_kimi_delta_rule(q, k, v, beta, g)
+        self.assertEqual(o.dtype, torch.bfloat16)
+        self.assertTrue(torch.isfinite(o).all())
+
+    @unittest.skipUnless(torch.cuda.is_available(), 'compile 测试需要 CUDA')
+    def test_compiled_op_matches_eager(self):
+        '''`compile_op=True` 的块内核与 eager 前向/梯度一致（fp32）。'''
+        from codon.ops.attn_cuda.kda import chunk_kimi_delta_rule
+
+        torch.manual_seed(0)
+        B, H, L, Dk, Dv = 1, 2, 40, 8, 8
+        base = [
+            torch.randn(B, H, L, Dk, device=self.device),
+            torch.randn(B, H, L, Dk, device=self.device),
+            torch.randn(B, H, L, Dv, device=self.device),
+            torch.rand(B, H, L, device=self.device),
+            -torch.rand(B, H, L, Dk, device=self.device),
+        ]
+
+        def run(op):
+            tensors = [t.clone().requires_grad_(True) for t in base]
+            o, S = op(*tensors)
+            (o.float().pow(2).mean() + S.float().pow(2).mean() * 0.01).backward()
+            return o.detach(), S.detach(), [t.grad for t in tensors]
+
+        o_e, S_e, g_e = run(chunk_kimi_delta_rule)
+        o_c, S_c, g_c = run(torch.compile(chunk_kimi_delta_rule, dynamic=False))
+        self.assertLess((o_c - o_e).abs().max().item(), 1e-4)
+        self.assertLess((S_c - S_e).abs().max().item(), 1e-4)
+        for a, b in zip(g_e, g_c):
+            self.assertLess((b - a).abs().max().item(), 1e-4)
+
+    @unittest.skipUnless(torch.cuda.is_available(), 'compile 测试需要 CUDA')
+    def test_compile_op_train_step(self):
+        '''`compile_op=True` 在训练态生效：bf16 + autocast + 反向，与 eager 一致。'''
+        eager = self._model().to(torch.bfloat16)
+        comp = self._model(compile_op=True).to(torch.bfloat16)
+        comp.load_state_dict(eager.state_dict())
+        eager.train(), comp.train()
+        x = self.x.to(torch.bfloat16)
+
+        outs = []
+        for model in (eager, comp):
+            for p in model.parameters():
+                p.grad = None
+            with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16):
+                out = model(x).output
+            out.float().pow(2).mean().backward()
+            outs.append(out.detach())
+
+        self.assertIsNone(eager._compiled_chunk)
+        self.assertIsNotNone(comp._compiled_chunk)
+        ref, got = outs[0].float(), outs[1].float()
+        self.assertLess((got - ref).abs().max().item() / ref.abs().max().item(), 2e-2)
+        self.assertGreater(
+            torch.nn.functional.cosine_similarity(got.flatten(), ref.flatten(), dim=0).item(),
+            0.999,
+        )
+        self.assertTrue(all(p.grad is None or torch.isfinite(p.grad).all()
+                            for p in comp.parameters()))
+
+        # 同一形状第二次调用复用同一份编译产物
+        cached = comp._compiled_chunk
+        comp(x)
+        self.assertIs(comp._compiled_chunk, cached)
+
+    @unittest.skipUnless(torch.cuda.is_available(), 'compile 测试需要 CUDA')
+    def test_compile_train_matches_eager(self):
+        '''`compile_train=True` 在训练态编译整层，输出与梯度与 eager 一致。'''
+        eager = self._model().to(torch.bfloat16)
+        comp = self._model(compile_train=True).to(torch.bfloat16)
+        comp.load_state_dict(eager.state_dict())
+        eager.train(), comp.train()
+        x = self.x.to(torch.bfloat16)
+
+        outs = []
+        for model in (eager, comp):
+            for p in model.parameters():
+                p.grad = None
+            with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16):
+                out = model(x).output
+            out.float().pow(2).mean().backward()
+            outs.append(out.detach())
+
+        self.assertIsNone(eager._compiled_forward)
+        self.assertIsNotNone(comp._compiled_forward)
+        self.assertEqual(comp._compiled_key, 'train')
+        ref, got = outs[0].float(), outs[1].float()
+        self.assertLess((got - ref).abs().max().item() / ref.abs().max().item(), 2e-2)
+        self.assertGreater(
+            torch.nn.functional.cosine_similarity(got.flatten(), ref.flatten(), dim=0).item(),
+            0.999,
+        )
+        for name, p in comp.named_parameters():
+            if p.grad is not None:
+                self.assertTrue(torch.isfinite(p.grad).all(), name)
+
+    @unittest.skipUnless(torch.cuda.is_available(), 'compile 测试需要 CUDA')
+    def test_compile_train_skips_decode_and_op_compile(self):
+        '''带 cache 的 decode 不吃整层编译；整层编译时不叠加算子编译。'''
+        from codon.ops.attn_cuda.kda import chunk_kimi_delta_rule
+
+        model = self._model(compile_train=True, compile_op=True).to(torch.bfloat16)
+        model.train()
+        model(self.x.to(torch.bfloat16))
+        self.assertEqual(model._compiled_key, 'train')
+        # 算子编译被 inline 掉：训练态 _chunk_rule() 直接返回 eager 版本
+        self.assertIs(model._chunk_rule(), chunk_kimi_delta_rule)
+        self.assertIsNone(model._compiled_chunk)
+
+        model.eval()
+        cache = build_cache(model)
+        with torch.no_grad():
+            model(self.x.to(torch.bfloat16), past_key_value=cache)   # 带 cache → eager
+        self.assertEqual(model._compiled_key, 'train')          # 没被 eval 编译覆盖
+
+
 
 if __name__ == '__main__':
     unittest.main()

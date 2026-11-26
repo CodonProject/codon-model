@@ -1,4 +1,5 @@
 '''`codon/exp/block/hyper_lastest.py`：3 KDA + 1 GQA 子层 + HC(exp=4) 的 hybrid block。'''
+import copy
 import os
 import sys
 import unittest
@@ -257,6 +258,75 @@ class TestHyperStack(unittest.TestCase):
         # Prelude 是族首层，只登记 V_1，λ 不该有梯度
         prelude_vr = stack.blocks[0].layers[-1].inner.attn.v_res
         self.assertIsNone(prelude_vr.lambda_first.grad)
+
+
+class TestCompileTrain(unittest.TestCase):
+    '''`compile_train=True`：每个子层单独 torch.compile（只在训练态生效）。'''
+
+    def test_wraps_each_sublayer_without_changing_state_dict(self):
+        eager = BasicBlock(**_small(num_kda=1))
+        compiled = BasicBlock(**_small(num_kda=1), compile_train=True)
+
+        self.assertFalse(eager.compile_train)
+        self.assertTrue(compiled.compile_train)
+        self.assertEqual(len(compiled._compiled_calls), compiled.num_sublayers)
+        self.assertEqual(len(eager._compiled_calls), 0)
+        # 参数名不变（编译是替换 forward 的闭包，不改模块结构）
+        self.assertEqual(list(eager.state_dict().keys()), list(compiled.state_dict().keys()))
+        # 重复调用不再包
+        self.assertEqual(compiled.enable_compile_train('default'), 0)
+
+    def test_eval_forward_untouched(self):
+        block = BasicBlock(**_small(num_kda=1), compile_train=True)
+        block.eval()
+        streams = torch.randn(2, 2, 5, 32)
+        out = _run(block, streams)
+        self.assertEqual(tuple(out.output.shape), (2, 2, 5, 32))
+        # eval 走 eager，不建图
+        self.assertTrue(all(
+            getattr(layer, '_compile_train_failed', False) is False for layer in block.layers))
+
+    @unittest.skipUnless(torch.cuda.is_available(), 'compile 测试需要 CUDA')
+    def test_training_step_matches_eager(self):
+        torch.manual_seed(0)
+        ref = BasicBlock(**_small(num_kda=1))
+        eager = copy.deepcopy(ref).cuda().bfloat16().train()
+        compiled = BasicBlock(**_small(num_kda=1), compile_train=True).cuda().bfloat16().train()
+        compiled.load_state_dict(ref.state_dict())
+
+        torch.manual_seed(1)
+        streams = torch.randn(2, 2, 16, 32, device='cuda', dtype=torch.bfloat16)
+
+        def step(block):
+            block.zero_grad(set_to_none=True)
+            with torch.autocast('cuda', dtype=torch.bfloat16):
+                out = _run(block, streams)
+            loss = out.output.float().pow(2).mean()
+            if out.aux_loss is not None:
+                loss = loss + out.aux_loss.float()
+            loss.backward()
+            return loss.item()
+
+        loss_eager = step(eager)
+        loss_compiled = step(compiled)
+        rel = abs(loss_compiled - loss_eager) / max(abs(loss_eager), 1e-6)
+        self.assertLess(rel, 5e-2, f'loss rel diff = {rel:.3e}')
+        for name, param in compiled.named_parameters():
+            if param.grad is not None:
+                self.assertTrue(torch.isfinite(param.grad).all(), name)
+
+    @unittest.skipUnless(torch.cuda.is_available(), 'compile 测试需要 CUDA')
+    def test_sublayer_compile_skips_kda_layer_compile(self):
+        # 子层已经整体编译时，KDA 内部不应再嵌一层整层编译
+        block = BasicBlock(**_small(num_kda=1), compile_train=True,
+                           kda_compile_train=True).cuda().bfloat16().train()
+        streams = torch.randn(2, 2, 8, 32, device='cuda', dtype=torch.bfloat16)
+        with torch.autocast('cuda', dtype=torch.bfloat16):
+            _run(block, streams)
+        for layer in block.layers:
+            attn = layer.inner.attn
+            if hasattr(attn, '_compiled_key'):
+                self.assertIsNone(attn._compiled_key)
 
 
 if __name__ == '__main__':

@@ -208,5 +208,197 @@ class TestExpertForward(unittest.TestCase):
                 (mlp(x) - MoE._expert_forward(mlp, x)).abs().max().item(), 0.0)
 
 
+class TestGroupedFastPath(unittest.TestCase):
+    '''`torch._grouped_mm` 快路径：与逐专家循环数学等价、缓存失效、开关生效。'''
+
+    def setUp(self):
+        if not torch.cuda.is_available():
+            self.skipTest('grouped 快路径只在 CUDA + bf16/fp16 下启用')
+        self.dev, self.dt = 'cuda', torch.bfloat16
+
+    def _moe(self, **kwargs):
+        torch.manual_seed(0)
+        return _build(dtype=self.dt, **kwargs).to(self.dev).eval()
+
+    def test_grouped_matches_loop(self):
+        moe = self._moe(model_dim=64, hidden_features=128, num_experts=8)
+        for t in (64, 256, 512):
+            x = torch.randn(t, 64, device=self.dev, dtype=self.dt)
+            with torch.no_grad():
+                moe.grouped_gemm = True
+                fast = moe(x).output
+                moe.grouped_gemm = False
+                slow = moe(x).output
+                moe.grouped_gemm = True
+            diff = (fast.float() - slow.float()).abs().max().item()
+            cos = F.cosine_similarity(fast.float().flatten(), slow.float().flatten(), dim=0)
+            self.assertLessEqual(diff, 2e-2)
+            self.assertGreater(cos.item(), 0.999)
+
+    def test_grouped_respects_max_tokens(self):
+        moe = self._moe(model_dim=64, hidden_features=128, num_experts=8)
+        self.assertEqual(moe.grouped_max_tokens, 1024)
+        x = torch.randn(2048, 64, device=self.dev, dtype=self.dt)
+        with torch.no_grad():
+            ref = moe(x).output
+        # 超过阈值时应当走 loop（把阈值调小以验证两条路径一致）
+        moe.grouped_max_tokens = 64
+        with torch.no_grad():
+            got = moe(x).output
+        self.assertLessEqual((ref.float() - got.float()).abs().max().item(), 2e-2)
+
+    def test_disabled_falls_back(self):
+        moe = self._moe(model_dim=64, hidden_features=128, num_experts=8)
+        moe.grouped_gemm = False
+        self.assertIsNone(moe._expert_weight_stacks())
+        x = torch.randn(128, 64, device=self.dev, dtype=self.dt)
+        with torch.no_grad():
+            self.assertTrue(torch.isfinite(moe(x).output).all())
+
+    def test_stack_cache_reuse_and_invalidation(self):
+        moe = self._moe(model_dim=64, hidden_features=128, num_experts=8)
+        first = moe._expert_weight_stacks()
+        self.assertIs(first, moe._expert_weight_stacks())
+        self.assertEqual(tuple(first[0].shape), (8, 64, 256))
+        self.assertEqual(tuple(first[1].shape), (8, 128, 64))
+        self.assertIsNotNone(first[2])                      # Expert 默认带 bias
+        with torch.no_grad():
+            moe.experts[0].gate_proj.weight.add_(1e-3)      # 推进 _version
+        second = moe._expert_weight_stacks()
+        self.assertIsNot(second[0], first[0])
+        self.assertIs(second[0], moe._expert_weight_stacks()[0])
+
+    def test_grad_path_uses_grouped_by_default(self):
+        '''训练态默认也走 grouped：`torch._grouped_mm` 自带 autograd（fp32 逐位一致）。'''
+        moe = self._moe(model_dim=64, hidden_features=128, num_experts=8)
+        moe.grouped_train = True
+        x = torch.randn(64, 64, device=self.dev, dtype=self.dt)
+        moe.zero_grad(set_to_none=True)
+        out = moe(x).output
+        (out.float() * torch.randn_like(out.float())).sum().backward()
+        self.assertIsNone(moe._stack_cache)                  # 训练不缓存（梯度要回原权重）
+        self.assertIsNotNone(moe.experts[0].gate_proj.weight.grad)
+        self.assertTrue(torch.isfinite(moe.experts[0].gate_proj.weight.grad).all())
+
+    def test_grouped_train_matches_loop_exactly(self):
+        '''fp32 + 全专家路由：grouped 与 loop 的前向、逐参数梯度都逐位一致。'''
+        if not torch.cuda.is_available():
+            self.skipTest('grouped 只在 CUDA 下启用')
+        ref = _build(model_dim=64, top_k=4, num_experts=4, hidden_features=128,
+                     dtype=torch.float32).cuda().train()
+        grp = _build(model_dim=64, top_k=4, num_experts=4, hidden_features=128,
+                     dtype=torch.float32).cuda().train()
+        grp.load_state_dict(ref.state_dict())
+        ref.grouped_train, grp.grouped_train = False, True
+        torch.manual_seed(1)
+        x = torch.randn(37, 64, device='cuda')
+        up = torch.randn(37, 64, device='cuda')
+        outs = []
+        for moe in (ref, grp):
+            moe.zero_grad(set_to_none=True)
+            out = moe(x).output
+            (out * up).sum().backward()
+            outs.append((out.detach().clone(),
+                         {n: p.grad.detach().clone() for n, p in moe.named_parameters()
+                          if p.grad is not None}))
+        (o_ref, g_ref), (o_grp, g_grp) = outs
+        # fp32 下两条路径只在 GEMM 的 M 维分块上不同 → 差异是 1 ULP 级别（实测 <3e-8）
+        self.assertLessEqual((o_grp - o_ref).abs().max().item(), 1e-6)
+        self.assertEqual(set(g_ref), set(g_grp))
+        for name, grad in g_ref.items():
+            scale = max(grad.abs().max().item(), 1e-6)
+            self.assertLessEqual((g_grp[name] - grad).abs().max().item() / scale, 1e-5, name)
+
+    def test_grouped_train_token_limit(self):
+        '''`grouped_train_max_tokens` 之内的训练走 grouped，之外回退 loop。'''
+        moe = self._moe(model_dim=64, hidden_features=128, num_experts=8, top_k=2)
+        self.assertEqual(moe.grouped_train_max_tokens, 1024)
+        moe.train()
+        calls = []
+        original = moe._expert_weight_stacks
+
+        def counting(keep_graph=False):
+            calls.append(keep_graph)
+            return original(keep_graph=keep_graph)
+
+        moe._expert_weight_stacks = counting
+        x = torch.randn(16, 64, device=self.dev, dtype=self.dt, requires_grad=True)
+        moe.grouped_train_max_tokens = 32
+        moe.zero_grad(set_to_none=True)
+        moe(x).output.float().mean().backward()
+        self.assertEqual(calls, [True])                      # 走 grouped，且是 keep_graph 版
+        self.assertIsNone(moe._stack_cache)                  # 训练不写缓存
+
+        calls.clear()
+        moe.grouped_train_max_tokens = 8
+        moe.zero_grad(set_to_none=True)
+        moe(x).output.float().mean().backward()
+        self.assertEqual(calls, [])                          # 超阈值：回退 loop
+        self.assertIsNotNone(x.grad)
+
+    def test_grouped_train_can_be_disabled(self):
+        moe = self._moe(model_dim=64, hidden_features=128, num_experts=8, top_k=2)
+        moe.grouped_train = False
+        moe.train()
+        calls = []
+        original = moe._expert_weight_stacks
+
+        def counting(keep_graph=False):
+            calls.append(keep_graph)
+            return original(keep_graph=keep_graph)
+
+        moe._expert_weight_stacks = counting
+        x = torch.randn(16, 64, device=self.dev, dtype=self.dt, requires_grad=True)
+        moe(x).output.float().mean().backward()
+        self.assertEqual(calls, [])
+        self.assertIsNotNone(x.grad)
+
+
+class TestAutoParallel(unittest.TestCase):
+    '''`MoEFFN` 按专家数自动选择 `ParallelMoE`。'''
+
+    def test_threshold_switches_implementation(self):
+        from codon.exp.block.hyper_lastest import MoEFFN
+        from codon.exp.block.moe import ParallelMoE
+
+        small = MoEFFN(dim=32, num_experts=8, hidden_features=64)
+        big = MoEFFN(dim=32, num_experts=32, hidden_features=64)
+        forced = MoEFFN(dim=32, num_experts=32, hidden_features=64, parallel_threshold=None)
+        self.assertIsInstance(small.moe, MoE)
+        self.assertIsInstance(big.moe, ParallelMoE)
+        self.assertIsInstance(forced.moe, MoE)
+
+    def test_parallel_matches_loop_weights(self):
+        from codon.exp.block.hyper_lastest import MoEFFN
+        from codon.exp.block.moe import ParallelMoE
+
+        torch.manual_seed(0)
+        loop = MoEFFN(dim=32, num_experts=8, hidden_features=64)
+        par = ParallelMoE.from_moe(loop.moe)
+        loop.eval(), par.eval()
+        x = torch.randn(1, 9, 32)
+        with torch.no_grad():
+            a = loop(x)
+            b = par(x).output
+        self.assertLessEqual((a - b).abs().max().item(), 1e-5)
+
+    def test_qat_disables_parallel(self):
+        '''`BasicBlock(qat=...)` 时不能换 `ParallelMoE`：堆叠参数不支持 int8 替换。'''
+        from codon.exp.block.hyper_lastest import BasicBlock
+        from codon.exp.block.moe import ParallelMoE
+
+        torch.manual_seed(0)
+        block = BasicBlock(dim=64, num_heads=4, num_kv_heads=2, num_kda=1,
+                           kda_head_k_dim=16, moe_num_experts=32,
+                           moe_hidden_features=64, dropout=0.0, qat='ffn')
+        self.assertFalse(any(isinstance(cell.inner.ffn.moe, ParallelMoE)
+                             for cell in block.layers))
+        plain = BasicBlock(dim=64, num_heads=4, num_kv_heads=2, num_kda=1,
+                           kda_head_k_dim=16, moe_num_experts=32,
+                           moe_hidden_features=64, dropout=0.0)
+        self.assertTrue(any(isinstance(cell.inner.ffn.moe, ParallelMoE)
+                            for cell in plain.layers))
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

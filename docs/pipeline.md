@@ -89,6 +89,113 @@ SFT 数据集把 batch 右填充到 `pad_length`，这对 chord 是安全的：�
 
 ---
 
+## 训练步加速
+
+两个开关都在 `PretrainConfig` 上，默认全部关闭（`optimizer_fused=None` 时按可用性自动选）。
+
+```python
+cfg = PretrainConfig(
+    optimizer_fused=True,      # 融合 AdamW（CUDA 上默认自动开启）
+    compile_step=True,         # 只编译 fwd + loss + backward 这一段
+)
+```
+
+`codon.optim.build_adamw` 是这两条路径共用的构造器：
+
+```python
+build_adamw(params, *, lr=3e-4, betas=(0.9, 0.95), eps=1e-8,
+            weight_decay=0.1, fused: bool | None = None) -> torch.optim.AdamW
+```
+
+* `fused=None`：参数全在 CUDA 上才尝试 `fused=True`，失败时静默回退到默认实现；
+  显式传 `True` 则失败直接抛错（避免「以为开了融合」）；
+* 接受参数组 list（`PretrainPipeline` 用它把 norm / bias 的 weight decay 设 0）。
+
+`compile_step=True` 时 `train_step` 里的前向 + loss + `backward` 被 `torch.compile`
+包成一个函数（`dynamic=False`），`clip_grad_norm_`、`optimizer.step`、`scheduler.step`
+留在图外——它们本来就是单 kernel / 纯 Python。
+
+实测（RTX 5070 Laptop 8 GB，`MotifA1` 8 层 55.9M，bf16 autocast，B=1，L=1024）：
+
+| 配置 | opt.step（单独） | 整步 median | 整步 best | 峰值显存 |
+|------|-----------------|------------|----------|---------|
+| 默认 AdamW（foreach） | 17.5 ms | 67.8 ms | 51.0 ms | 1340 MB |
+| `optimizer_fused=True` | **6.3 ms** | 49.5 ms | 44.1 ms | 1348 MB |
+| 再加 `compile_step=True` | — | **31.6 ms** | **31.1 ms** | 1195 MB |
+
+即融合优化器约 1.4×、再加行内编译约 2.1×（按 best 口径 1.16× / 1.64×；本机时钟抖动大，
+建议看同进程交替测量的 median）。编译成本：`compile_step` 约 2.8 s/形状；
+`compiled=True`（整个 `model` 包一层 graph）是 1.21×、编译 ~15 s；把整个 step
+（含优化器）一起编译能到 1.79× 但要 75 s，且换形状就重编，所以默认只给到函数级。
+
+注意：融合 AdamW 的 flatten/临时缓冲会多占显存（单测里 1771 vs 1366 MB，端到端因为
+峰值由激活主导，反而便宜一些）；显存吃紧时保持 `optimizer_fused=False`。
+
+### 深栈训练步：先看是不是 dispatch 受限
+
+`compiled` / `compile_step` 都接受 `compile_mode`（`PretrainConfig.compile_mode`，
+取 `torch.compile` 的 `default` / `reduce-overhead` / `max-autotune`）。
+对 `codon.exp.block.hyper_lastest.BasicBlock` 这种「4 条 hyper stream × 4 个子层 ×
+KDA/MoE」的深栈，**一步要发近 2 万个 kernel**，瓶颈在派发而不是算力：
+`torch.profiler` 显示 GPU 忙碌 99.5 ms、墙钟 343 ms，GPU 利用率不到 30%。
+
+实测（RTX 5070 Laptop 8 GB，bf16 autocast，B=1，`HyperStack(num_blocks=2, dim=768,
+num_streams=4, num_kda=3, kda_head_k_dim=128, moe_num_experts=8, moe_hidden_features=2048)`
++ embed/head = 340.9M；L=512；每项 min-of-5）：
+
+| 配置 | fwd | fwd+bwd | clip | opt.step | 整步 | 峰值 |
+|------|-----|---------|------|----------|------|------|
+| eager | 86.0 | 243.3 | 9.6 | 19.9 | 270.6 ms | 3943 MB |
+| `compiled=True`（default） | 29.3 | 65.0 | 7.8 | 19.7 | 115.1 ms | 3279 MB |
+| `compiled=True, compile_mode='reduce-overhead'` | — | — | 7.6 | 15.3 | **84.9 ms** | 2636 MB |
+| `compile_step=True`（default） | 23.1 | 60.0 | 7.6 | 16.2 | 105.4 ms | 3253 MB |
+| `compile_step=True, compile_mode='reduce-overhead'` | — | — | 9.0 | 19.5 | 88.9 ms | 2596 MB |
+| 子层编译（`BasicBlock(compile_train=True)`） | 39.0 | 87.2 | 10.5 | 17.4 | 151.3 ms | 3274 MB |
+
+最后一行是介于 eager 和 `compiled=True` 之间的折中（**2.45×**）：把每个
+`HyperConnectionBlock` 子层（attn + ffn + 残差流混合）**单独**包一层
+`torch.compile(..., dynamic=False)`，只在训练态生效，eval / decode 仍走 eager。
+好处是编译单元小、每形状几秒、`state_dict` 的 key 不变（编译器是替换 `forward` 的闭包），
+某个子层编译失败只影响它自己；代价是跨子层的常量折叠做不了，所以不如整模型编译快。
+`HyperStack(compile_train=True)` 会传给每个 block。单块实测（183.1M，fwd+bwd）：
+L=512 123.8 → 50.4 ms（2.45×）、L=2048 168.1 → 89.2 ms（1.89×）。
+
+同一脚本的 dense 对照（8 层 MHA+SwiGLU，66.9M，L=512）：eager 29.5 ms →
+`compile_step=True` 14.8 ms（**2.0×**），只有深栈才吃得到 3× 的编译收益。
+同一 HyperStack 在 L=1024 上 eager 187.1 ms → `compile_step` 119.6 ms（1.56×，
+峰值 5236 MB）——序列越长越接近算力受限，编译的边际收益随之下降。
+
+训练态各模块的 fwd+bwd 拆分（1 个 `BasicBlock`，183.1M，L=512，4 条 stream）：
+KDA 子层 15.66 ms × 3 = 47 ms（**57%**）、GQA 子层 1.90 ms、MoE FFN 6.90 ms × 4 = 27.6 ms
+（33%）、HC 与残差约 6 ms（7%）。KDA 算子里 chunk 核对 L=512 是 fwd 2.51 / bwd 6.81 ms，
+剩下的 6.4 ms 花在 conv / 投影 / 门控的 fwd+bwd 上。
+
+结论与建议：
+
+1. 深栈训练优先开 `compiled=True` 或 `compile_step=True`（2.4–3.2×），比继续抠单个算子收益大；
+2. `reduce-overhead` 用 CUDA Graph 摊掉 launch，最快，但它与 GQA 的 flash-attn 反向在本机
+   8 GB 上组合会 CUDA 崩溃（dense 模型实测 `_flash_attention_backward` illegal memory
+   access），所以 `compile_mode` 默认仍是 `default`，需要时显式打开并自行验证；
+3. 剩下的 85 ms 里，`clip_grad_norm_`（7.6 ms）与融合 AdamW（19.5 ms）已是单 kernel 级，
+   再往下要动 KDA 的反向或给 MoE 训练路径上 fused kernel。KDA 那条已经做了：
+   把 KDA 子层在训练态交给 `torch.compile`（`BasicBlock(kda_compile_train=True)`，
+   见 [`docs/block/kda.md`](block/kda.md) 的「训练：`compile_op` / `compile_train`」），
+   子层 fwd+bwd L=512 15.4 → 5.3 ms、整块 1.49×、340.9M 整模型 L=512 整步
+   369.9 → 246.9 ms。它是 `compiled=True` 之外的一个「只编译一块」的折中：
+   编译单元小、每形状几秒、不占 CUDA Graph pool。两者不要叠加。
+   再往上一层的中档方案是**子层编译**（`compile_train=True`，见上表）：整步 151.3 ms
+   （2.45×），比只编译 KDA 的 1.50× 多覆盖了 MoE 与 HC 那 40% 的时间，
+   又不必像 `compiled=True` 那样整模型一个 graph。三者不要叠加，按
+   eager < `kda_compile_train`（1.50×）< `compile_train`（2.45×）<
+   `compiled=True`（3.2×）/ `reduce-overhead`（4.4×）挑一个。
+
+另外：`codon/ops/attn_cuda/kda.py` 的两个算子在 autocast 下曾被压成 bf16 的 `@` 写回
+fp32 缓冲（`Index put requires the source and destination dtypes match`），现已用
+`_disable_autocast` 包住算子体——训练脚本的「bf16 参数 + bf16 autocast + 反向」是默认形态，
+见 `test/test_attention_kda.py::test_train_step_under_autocast`。
+
+---
+
 ## 注意事项
 
 1. **LoRA 与冻结塔**：`lora=LoRAConfig(target='all-linear')` 会把冻结的视觉 / 音频塔里的

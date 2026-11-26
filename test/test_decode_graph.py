@@ -69,7 +69,11 @@ class TestStaticKVWindow(unittest.TestCase):
             for t, tok in enumerate(steps):
                 a = attn(hidden_states=tok, past_key_value=growing, embedding_start=3 + t).output
                 b = attn(hidden_states=tok, past_key_value=static, embedding_start=3 + t).output
-                self.assertLessEqual((a - b).abs().max().item(), 1e-5, f'step {t}')
+                # 两条路径的 KV 长度不同（4 vs 16），SDPA 可能选到不同后端，
+                # 归约顺序差异在 fp32 下也会到 1e-5 量级，故按相对误差比。
+                scale = max(a.abs().max().item(), 1e-6)
+                self.assertLessEqual((a - b).abs().max().item() / scale, 1e-5,
+                                     f'step {t}')
 
     def test_static_window_overflow_raises(self):
         torch.manual_seed(0)

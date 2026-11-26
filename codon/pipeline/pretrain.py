@@ -3,6 +3,7 @@ from codon.config import field, configclass
 from codon.pipeline.base import BasicPipeline, PipelinePhase, move_to_device
 from codon.pipeline.callback import Callback
 from codon.model.types.language import CausalLanguageModel, CausalLanguageModelOutput
+from codon.optim import build_adamw
 from codon.utils.plan import ContextTrainingPlanner, StatefulPlanRunner
 
 from tqdm import tqdm
@@ -16,6 +17,17 @@ from tqdm import tqdm
 class PretrainConfig:
     # ---- 模型 ----
     compiled: bool = field(default=True)
+    # 把「前向 + CE/aux loss + 反向」整体交给 torch.compile（默认关）。
+    # 与 compiled 二选一即可：compile_step 覆盖范围更大、首次编译更便宜
+    # （8 层 MotifA1 上 2.8 s vs 14.9 s），实测 fwd+bwd 1.23× / 整步 1.79×。
+    compile_step: bool = field(default=False)
+    # torch.compile 的 mode：'default' | 'reduce-overhead' | 'max-autotune'。
+    # 'reduce-overhead' 用 CUDA Graph 摊掉 launch 开销，对 dispatch 受限的栈
+    # （HyperStack：一步约 2 万个 kernel）收益最大——实测 8 层 MotifA1 1.2×，
+    # 2 块 HyperStack（340.9M）L=512 的整步 270→85 ms（3.2×）。
+    # 但它与 GQA 的 flash-attn 反向在本机 8 GB 上组合会 CUDA 崩溃（dense 模型），
+    # 因此默认仍是 'default'，需要时由调用方显式打开。
+    compile_mode: str = field(default='default')
 
     # ---- 数据拆包（多模态用）----
     # None = 默认纯文本拆包：batch -> ({'input_ids': inputs}, labels)
@@ -39,6 +51,9 @@ class PretrainConfig:
     grad_clip_norm: float = field(default=1.0)
     min_lr_ratio: float = field(default=0.1)
     warmup_steps: Optional[int] = field(default=None)
+    # AdamW 用 CUDA 融合实现（multi-tensor，单步 2.8×；显存略增）。
+    # None = 自动（参数全在 CUDA 上时开启，失败回退）。
+    optimizer_fused: Optional[bool] = field(default=None)
 
     # ---- checkpoint（内化）----
     ckpt_dir: str = field(default='./ckpt')
@@ -210,7 +225,9 @@ class PretrainPipeline(BasicPipeline):
 
         self._model = model
         self._model_compiled: Optional[CausalLanguageModel] = (
-            torch.compile(self._model, dynamic=True) if config.compiled else None
+            torch.compile(self._model, dynamic=True,
+                          mode=getattr(config, 'compile_mode', 'default'))
+            if config.compiled else None
         )
         self._tokenizer = tokenizer
         self._config = config
@@ -223,6 +240,7 @@ class PretrainPipeline(BasicPipeline):
         self._scheduler = None
         self._dataset = None
         self._runner = None
+        self._step_fn = None
 
         # ---- 续训：base 的 load_checkpoint 在 setup() 前调用，先缓存 ----
         self._pending_payload: Optional[Dict[str, Any]] = None
@@ -307,12 +325,13 @@ class PretrainPipeline(BasicPipeline):
             else:
                 decay.append(param)
 
-        self._optimizer = torch.optim.AdamW(
+        self._optimizer = build_adamw(
             [
                 {'params': decay, 'weight_decay': cfg.weight_decay},
                 {'params': no_decay, 'weight_decay': 0.0},
             ],
             lr=cfg.learning_rate, betas=(cfg.beta1, cfg.beta2), eps=cfg.eps,
+            fused=getattr(cfg, 'optimizer_fused', None),
         )
         self._scheduler = WarmupCosineSchedule(
             self._optimizer, warmup_steps=warmup,
@@ -366,20 +385,34 @@ class PretrainPipeline(BasicPipeline):
         '''
         return move_to_device(value, device)
 
+    def _fwd_loss_bwd(self, model_kwargs, labels):
+        '''前向 + CE/aux loss + 反向；`compile_step` 打开时整个函数会被编译。'''
+        with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16):
+            output: CausalLanguageModelOutput = self.model(**model_kwargs)
+            loss = F.cross_entropy(output.logits.view(-1, output.logits.size(-1)), labels.view(-1))
+            if output.aux_loss is not None:
+                loss = loss + output.aux_loss
+        loss.backward()
+        return loss
+
+    def _get_step_fn(self):
+        '''懒构建（首次 `train_step` 时才编译，避免 setup 阶段白等）。'''
+        if getattr(self, '_step_fn', None) is None:
+            if getattr(self._config, 'compile_step', False):
+                self._step_fn = torch.compile(
+                    self._fwd_loss_bwd, dynamic=False,
+                    mode=getattr(self._config, 'compile_mode', 'default'))
+            else:
+                self._step_fn = self._fwd_loss_bwd
+        return self._step_fn
+
     def train_step(self, batch):
         model_kwargs, labels = self._unpack_batch(batch)
         model_kwargs = {k: self._to_device(v, self.device) for k, v in model_kwargs.items()}
         labels = labels.to(self.device)
 
         self._optimizer.zero_grad(set_to_none=True)
-
-        with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16):
-            output: CausalLanguageModelOutput = self.model(**model_kwargs)
-            loss = F.cross_entropy(output.logits.view(-1, output.logits.size(-1)), labels.view(-1))
-            if output.aux_loss is not None:
-                loss = loss + output.aux_loss
-
-        loss.backward()
+        loss = self._get_step_fn()(model_kwargs, labels)
 
         if self._config.grad_clip_norm and self._config.grad_clip_norm > 0:
             torch.nn.utils.clip_grad_norm_(self._model.parameters(), self._config.grad_clip_norm)

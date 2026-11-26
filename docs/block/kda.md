@@ -137,13 +137,55 @@ attn = KimiDeltaAttention(hidden_size=768, num_heads=8, head_k_dim=128,
 （同进程内 eager / compiled 交替计时、各取 20–40 轮中位数；序列越短越受 launch
 支配，所以短序列的倍数反而最大。）
 
-- 单独编译算子（不是整层）只有 4.59 → 3.47 ms（1.39×），收益远小于整层 ——
-  conv / silu / normalize / gating 的融合也是大头。
+- 单独编译算子（不是整层、只前向）收益远小于整层 —— conv / silu / normalize /
+  gating 的融合也是大头；训练态（含反向）的算子编译见下一节，那才划算。
 - 数值：fp32 整层 compiled vs eager 差 **5.7e-7**；bf16 差 ≤ 7e-3（≈2 ULP，
   cos 0.99998），换输入/换形状都稳定复现，不是陈旧缓冲。
 - 成本：每个新输入形状首次调用编译 **~2 s**（inductor cache 命中）/最多
   57 s（`L=4096` 冷启动），之后走 cache。`mode='default'` 不占 CUDA graph
   pool（显存紧张时用它），但消不掉 launch，`L=2048` 实测约慢 15%。
+
+## 训练：`compile_op` / `compile_train`
+
+训练一步里 KDA 子层是最大的单项（`BasicBlock` L=512 fwd+bwd：三个 KDA 子层
+≈57% 的时间）。它同样是 **dispatch 受限**：一次算子调用前向+反向会发 **1358 个
+kernel launch**（GPU 只忙 3.5 ms，墙钟 9.3 ms），所以让 inductor 打成图收益很大，
+而且这条路径与推理的 `compile_forward` 是分开的（那个只在 eval 生效）：
+
+```python
+KimiDeltaAttention(hidden_size=768, num_heads=8, head_k_dim=128,
+                   compile_op=True,        # 只编译块内核（训练/推理都生效）
+                   compile_train=True)     # 或：训练时编译整层（更划算）
+```
+
+两个开关的差别与实测（bf16，`B=1`，fwd+bwd 一步）：
+
+| 配置 | 编译单元 | `L=512` | `L=2048` |
+| --- | --- | --- | --- |
+| eager | — | 15.4 ms | 35.9 ms |
+| `compile_op=True` | `chunk_kimi_delta_rule` | 7.1 ms（2.2×） | 17.3 ms（2.1×） |
+| `compile_train=True` | 整层 `_forward_eager` | **5.3 ms（2.9×）** | **14.0 ms（2.6×）** |
+
+- 只编译算子也能拿到 2.1×：算子本身 `L=512` fwd+bwd 10.1 → 3.3 ms、`L=1024`
+  11.6 → 4.5 ms（`B=1,H=8,D=128`）；整层再多融合 conv / silu / normalize /
+  gating，所以更高。
+- 整块 `BasicBlock`（183.1M，4 流，含 MoE，fwd+bwd，同进程交替计时）上：
+  `compile_train` 是 L=512 **1.49×**、L=2048 **1.40×**；`compile_op` 是
+  **1.28×** / **1.33×** —— 因为 MoE 路由与 HC 不吃这块收益（KDA 子层约占
+  整块的 40–57%）。整模型（`HyperStack` 2 块 340.9M，L=512，单进程整步）
+  369.9 → 246.9 ms；若外层已经 `torch.compile` 整个模型（见
+  [`docs/pipeline.md`](../pipeline.md) 的 `compiled=True`），这两个开关的
+  收益会被覆盖，不要叠加。
+- 两者同时开启时**整层编译优先**（算子会被 inline），实现里 `_chunk_rule()`
+  在训练态直接返回 eager 版本，避免嵌套编译。
+- 都只在 `past_key_value is None` 时生效；带 cache 的 decode 走 eager，用
+  [`DecodeGraph`](../utils/decode_graph.md)。
+- 每个新序列长度会单独编译一次（`dynamic=False`）；执行期失败会自动回退 eager
+  并把开关置回 `False`，不会因为编译问题把训练搞崩。
+- 数值：`compile_op` 的 fp32 前向/梯度误差 ≤ 1e-4（`test_compiled_op_matches_eager`）；
+  bf16 层输出 cos ≥ 0.999。MoE 路由的 argmax 会因浮点噪声翻转，整块的梯度
+  逐参数相对差可能到 1e-1 量级，这是路由噪声不是编译错，测试里要按 KDA 子层
+  单独对拍。
 
 同轮实测**不划算**的两条（供参考，不要重做）：
 

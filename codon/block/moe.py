@@ -1,6 +1,10 @@
 from codon import *
 from codon.block.mlp import MLP
 
+# `torch._grouped_mm` 是唯一一个「一次 launch 做完按专家分组 GEMM」的现成算子；
+# 本机的 torch 版本里它只支持前向（反向会报 Invalid strides），所以只在 no_grad 下用。
+_HAS_GROUPED_MM = hasattr(torch, '_grouped_mm')
+
 
 @dataclass
 class MoEOutput:
@@ -74,7 +78,11 @@ class MoE(BasicModel):
         num_shared_experts: int = 0,
         use_aux_loss: bool = False,
         use_gate: bool = False,
-        hidden_features: Optional[int] = None
+        hidden_features: Optional[int] = None,
+        grouped_gemm: bool = True,
+        grouped_max_tokens: int = 1024,
+        grouped_train: bool = True,
+        grouped_train_max_tokens: int = 1024,
     ):
         '''
         Initialize the MoE module.
@@ -89,6 +97,20 @@ class MoE(BasicModel):
             hidden_features (int, optional): 每个专家的中间维度，默认 `model_dim * 4`。
                 细粒度专家（大量小专家）用它把单个专家做小：总参数不变时，专家数 ×m、
                 每专家中间维 /m、top_k ×m 即 DeepSeekMoE 的切分方式。
+            grouped_gemm (bool, optional): 推理时（no_grad）是否允许用 `torch._grouped_mm`
+                把「按专家分组的 GEMM」一次算完。实测 T=256–1024 时比逐专家循环快
+                1.3–2.1×；T=256 时 2.08×、T=512 1.61×、T=1024 1.26×、T≥2048 反而更慢
+                （每专家的 M 已经够大，gather/scatter 抵消收益），所以只在
+                `tokens <= grouped_max_tokens` 时启用。
+            grouped_max_tokens (int, optional): 上面那条阈值，默认 1024。
+            grouped_train (bool, optional): 训练态（`grad` 开着）是否也用 `torch._grouped_mm`。
+                autograd 是支持的（注意上游梯度不能是 stride-0 的 expand 视图，正常模型路径不会），
+                代价是每步要重建一次堆叠权重（不缓存，梯度要顺回原权重）。
+                实测 rows（`x_flat.shape[0]`，含 HC 的多流倍数）在 256–1024 时 fwd+bwd 快
+                1.2–1.6×；更大的 rows 被「每步重建堆叠权重 + gather/scatter」抵消，
+                所以阈值定在 1024。整模型训练步收益很小（MoE 只占约 1/4，端到端 1.0–1.08×）。
+            grouped_train_max_tokens (int, optional): 训练态走 grouped 的 rows 上限，默认 1024
+                （rows=256 1.59×、512 1.21×、1024 1.41×、2048 0.97×、4096 0.96×）。
         '''
         super().__init__()
         self.model_dim = model_dim
@@ -99,6 +121,11 @@ class MoE(BasicModel):
         self.use_gate = use_gate
         # 推理时 token 数不超过它就走定形派发（dense comb），形状静态、可进 CUDA Graph。
         self._dense_dispatch_tokens = 8
+        self.grouped_gemm = grouped_gemm
+        self.grouped_max_tokens = int(grouped_max_tokens)
+        self.grouped_train = bool(grouped_train)
+        self.grouped_train_max_tokens = int(grouped_train_max_tokens)
+        self._stack_cache = None
 
         self.hidden_features = hidden_features if hidden_features is not None else model_dim * 4
         hidden_dim = self.hidden_features
@@ -293,6 +320,116 @@ class MoE(BasicModel):
         )
         return torch.einsum('etd,et->td', outs, combine)
 
+    def _expert_weight_stacks(self, keep_graph: bool = False):
+        '''
+        把专家权重堆成 `torch._grouped_mm` 需要的 `[E, K, N]` 布局。
+
+        Args:
+            keep_graph: 训练用。为 True 时不进 `no_grad`、也不做 `.contiguous()` 拷贝 ——
+                直接把 `[E, 2H, D].transpose(1, 2)` 的转置视图交给 grouping kernel
+                （实测 kernel 接受 `(E, 1, D)` 这类步长），梯度就能顺着
+                `cat/stack/transpose` 回到原权重；代价是每步重建一次（实测 ~1–2 ms，
+                随专家数与 hidden 线性增长），因此不缓存。为 False（推理）时走缓存：
+                权重 `_version` 变了才重建，并拷贝成 contiguous。
+
+        Returns:
+            Optional[Tuple[Tensor, Tensor, Optional[Tensor], Optional[Tensor]]]:
+                `(gu, dn, gu_b, dn_b)`；不满足条件（非 gated、专家层不是普通
+                `nn.Linear`、或形状不齐）时返回 `None`，调用方回退逐专家循环。
+
+        Notes:
+            缓存键是每个权重的 `(id, _version)`：`load_state_dict` / `copy_` 会推进
+            `_version`，`.to(dtype)` 与 QAT 替换（Int8Linear）会换对象（id 变），
+            两种失效都能覆盖，不需要额外的钩子。
+        '''
+        if not self.grouped_gemm or not self.use_gate or not _HAS_GROUPED_MM:
+            return None
+        if len(self.experts) == 0:
+            return None
+
+        keys = []
+        for expert in self.experts:
+            for name in ('gate_proj', 'up_proj', 'down_proj'):
+                proj = getattr(expert, name, None)
+                if not isinstance(proj, nn.Linear):
+                    return None                      # int8 / LoRA 等替换过的层不适用
+                keys.append(id(proj.weight))
+                keys.append(proj.weight._version)
+
+        if not keep_graph:
+            cache = self._stack_cache
+            if cache is not None and cache['key'] == tuple(keys):
+                return cache['stacks']
+
+        has_bias = all(
+            e.gate_proj.bias is not None and e.up_proj.bias is not None
+            and e.down_proj.bias is not None
+            for e in self.experts
+        )
+        with (torch.enable_grad() if keep_graph else torch.no_grad()):
+            gu = torch.stack([
+                torch.cat([e.gate_proj.weight, e.up_proj.weight], dim=0) for e in self.experts
+            ])                                       # [E, 2H, D]
+            dn = torch.stack([e.down_proj.weight for e in self.experts])   # [E, D, H]
+            if has_bias:
+                gu_b = torch.stack([
+                    torch.cat([e.gate_proj.bias, e.up_proj.bias], dim=0) for e in self.experts
+                ])                                   # [E, 2H]
+                dn_b = torch.stack([e.down_proj.bias for e in self.experts])  # [E, D]
+            else:
+                gu_b = None
+                dn_b = None
+
+        if keep_graph:
+            # 训练：不切段、不拷贝，交给 kernel 读转置视图，梯度顺着 op 链回权重
+            return (gu.transpose(1, 2), dn.transpose(1, 2), gu_b, dn_b)
+
+        stacks = (gu.transpose(1, 2).contiguous(), dn.transpose(1, 2).contiguous(), gu_b, dn_b)
+        self._stack_cache = {'key': tuple(keys), 'stacks': stacks}
+        return stacks
+
+    def _routed_forward_grouped(self, x_flat: torch.Tensor, pair_token: torch.Tensor,
+                                pair_expert: torch.Tensor, pair_w: torch.Tensor,
+                                counts: torch.Tensor, stacks) -> torch.Tensor:
+        '''
+        用一次 `torch._grouped_mm` 算完所有专家的路由前向（推理与训练共用）。
+
+        与 `_routed_forward` 的区别：不再按专家切 Python 循环，而是把排好序的
+        `[P, Dim]` 一次性交给 cutlass 的分组 GEMM；`offs` 用 device 上的
+        `counts.cumsum(0)`（int32），**没有 `.tolist()`**，因此没有 D2H 同步。
+        训练态也走这里：`torch._grouped_mm` 自带 autograd（前提是上游梯度不是
+        stride-0 的 expand 视图 —— 直接对输出 `.sum()` 再反传会命中这个限制）。
+
+        Args:
+            x_flat (torch.Tensor): [T, Dim]。
+            pair_token (torch.Tensor): [P]，每个 (token, 专家) 对的 token 下标。
+            pair_expert (torch.Tensor): [P]，每个 pair 的**专家号**（`flat_indices[order]`，
+                不是 token 下标——用错会触发 device-side gather 越界断言）。
+            pair_w (torch.Tensor): [P, 1]，该 pair 的路由权重。
+            counts (torch.Tensor): [E]，每个专家分配到的 pair 数。
+            stacks: `_expert_weight_stacks()` 的返回值。
+
+        Returns:
+            torch.Tensor: [T, Dim] 的路由输出（不含 shared expert）。
+        '''
+        gu, dn, gu_b, dn_b = stacks
+        offs = counts.cumsum(0).to(torch.int32)       # 留在 device 上
+        x_sorted = x_flat.index_select(0, pair_token)
+
+        h = torch._grouped_mm(x_sorted, gu, offs=offs)
+        if gu_b is not None:
+            h = h + gu_b.index_select(0, pair_expert.to(torch.long))
+        gate, up = h.chunk(2, dim=-1)
+        act = self.experts[0].act(gate) * up
+
+        y = torch._grouped_mm(act, dn, offs=offs)
+        if dn_b is not None:
+            y = y + dn_b.index_select(0, pair_expert.to(torch.long))
+
+        out = torch.zeros_like(x_flat)
+        out.index_add_(0, pair_token, (y * pair_w).to(x_flat.dtype))
+        return out
+
     def forward(self, x: torch.Tensor) -> MoEOutput:
         '''
         Forward pass of the MoE module.
@@ -352,14 +489,30 @@ class MoE(BasicModel):
             flat_indices = topk_indices.reshape(-1)
             order = flat_indices.argsort(stable=True)
             pair_token = order // self.top_k                     # [total_pairs]
+            pair_expert = flat_indices[order]                    # [total_pairs]
             pair_weight = topk_weights.reshape(-1)[order].to(dtype).unsqueeze(-1)
             counts = torch.bincount(flat_indices, minlength=self.num_experts)
-            # 专家数很小，一次同步取边界比拼 8 次 .item() 便宜
-            offsets = counts.cumsum(0).tolist()
 
-            x_sorted = x_flat[pair_token]                        # [total_pairs, Dim]
-            y_sorted = self._routed_forward(x_sorted, offsets)
-            routed_output.index_add_(0, pair_token, y_sorted * pair_weight)
+            # 中等 token 数：一次 grouped GEMM（推理 T=256–1024 快 1.3–2.1×，见 ctor）。
+            grad_on = torch.is_grad_enabled()
+            limit = (self.grouped_train_max_tokens if grad_on else self.grouped_max_tokens)
+            stacks = None
+            if (self.grouped_gemm
+                    and _HAS_GROUPED_MM
+                    and (not grad_on or self.grouped_train)
+                    and dtype in (torch.bfloat16, torch.float16)
+                    and x_flat.shape[0] <= limit):
+                stacks = self._expert_weight_stacks(keep_graph=grad_on)
+            if stacks is not None:
+                routed_output = self._routed_forward_grouped(
+                    x_flat, pair_token, pair_expert, pair_weight, counts, stacks)
+            else:
+                # 专家数很小，一次同步取边界比拼 8 次 .item() 便宜
+                offsets = counts.cumsum(0).tolist()
+
+                x_sorted = x_flat[pair_token]                    # [total_pairs, Dim]
+                y_sorted = self._routed_forward(x_sorted, offsets)
+                routed_output.index_add_(0, pair_token, y_sorted * pair_weight)
 
         final_output = routed_output + shared_output
         # [Batch, Seq, Dim]

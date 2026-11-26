@@ -36,10 +36,29 @@ C×C 的块内衰减核：
   3. `chunk_size=None` 时按序列长度自动选（≤ 768 用 64，≥ 3072 用 256，其余 128）；
      短序列是 launch 受限、长序列是块数受限，自动档在实测表里都取到最优点附近。
 '''
+import functools
+
 import torch
 import torch.nn.functional as F
 
 from .linalg import linear_recurrence_scan, solve_unit_lower
+
+
+def _disable_autocast(fn):
+    '''让算子内部始终按显式 dtype（fp32）计算。
+
+    外层若有 `torch.autocast('cuda', bf16)`（训练脚本的常规做法），算子里的 `@`
+    属于 autocast 白名单，会被降到 bf16 并返回 bf16，与显式 fp32 的中间态
+    （`attn = q.new_zeros(...)`、`torch.eye(...)`）冲突——表现为
+    `Index put requires the source and destination dtypes match`。
+    '''
+
+    @functools.wraps(fn)
+    def wrapper(q, k, v, beta, g, *args, **kwargs):
+        with torch.autocast(device_type=q.device.type, enabled=False):
+            return fn(q, k, v, beta, g, *args, **kwargs)
+
+    return wrapper
 
 
 # 自动 chunk_size 的分档阈值（见 `_auto_chunk_size`）
@@ -60,6 +79,7 @@ def _auto_chunk_size(L: int) -> int:
 # ============================================================
 # 逐 token 递推（解码用）
 # ============================================================
+@_disable_autocast
 def recurrent_kimi_delta_rule(q, k, v, beta, g, S=None):
     '''
     逐 token 递推（解码用）。
@@ -93,6 +113,7 @@ def recurrent_kimi_delta_rule(q, k, v, beta, g, S=None):
 # ============================================================
 # Chunk-wise 并行（训练 / prefill 用）
 # ============================================================
+@_disable_autocast
 def chunk_kimi_delta_rule(q, k, v, beta, g, S=None, chunk_size=None, tile_size=None):
     '''
     Chunk-wise 并行（训练 / prefill 用），与递推版本数值等价。

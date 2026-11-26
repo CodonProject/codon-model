@@ -33,7 +33,9 @@ class KimiDeltaAttention(BasicLinearAttention):
                  gate_rank=None, allow_neg_eigval=False,
                  value_residual='none', value_residual_lambda=2.0,
                  value_residual_init=0.5, compile_forward=False,
-                 compile_mode='reduce-overhead', **kwargs):
+                 compile_mode='reduce-overhead', compile_op=False,
+                 compile_op_mode='default', compile_train=False,
+                 compile_train_mode='default', **kwargs):
         '''
         Args:
             head_k_dim: key/query 头维 dk；None 时取 hidden_size // num_heads。
@@ -55,6 +57,24 @@ class KimiDeltaAttention(BasicLinearAttention):
             compile_mode: 传给 torch.compile 的 mode，默认 'reduce-overhead'
                 （CUDA Graphs，launch 受限时最优）；'default' 首次编译更慢但
                 不占 graph pool。
+            compile_op: 用 torch.compile 包块内核 `chunk_kimi_delta_rule`
+                （前向 + 反向，训练也可用）。块内核一次 fwd+bwd 要发上千个
+                kernel，属于 dispatch 受限：本机 L=512 实测 10.1 → 3.3 ms、
+                L=1024 11.6 → 4.5 ms（bf16，B=1,H=8,D=128，含反向）。
+                与 compile_forward 的区别：那个编译整层、只在推理生效；
+                这个只编译算子、训练时同样生效，编译单元小得多。两者不必
+                同时开；若外层已经 torch.compile 整个模型，本项收益会被覆盖。
+                每个新输入形状（序列长度变化）都会单独编译一次。
+            compile_op_mode: 传给算子 torch.compile 的 mode，默认 'default'
+                （autograd 下不能用 CUDA Graphs 的 'reduce-overhead'）。
+            compile_train: 训练态也用 torch.compile 包整层前向（含反向）。
+                只编译算子（`compile_op`）拿不到 conv/norm/gating 的融合，
+                整层编译在训练 fwd+bwd 上实测 L=512 15.4 → 5.3 ms、L=2048
+                35.9 → 14.0 ms（约 2.6–2.9×，比 `compile_op` 的 2.1× 更划算）。
+                只在 `training` 且 `past_key_value is None` 时生效；与 `compile_op`
+                同时开启时整层编译优先（算子编译会被 inline）。
+            compile_train_mode: 训练态整层编译的 mode，默认 'default'
+                （'reduce-overhead' 会启用 CUDA Graphs，autograd 下不安全）。
         '''
         super().__init__(hidden_size=hidden_size, num_heads=num_heads,
                          num_kv_heads=num_heads, dropout=dropout, bias=bias, **kwargs)
@@ -99,6 +119,13 @@ class KimiDeltaAttention(BasicLinearAttention):
         self.compile_forward = bool(compile_forward)
         self.compile_mode = compile_mode
         self._compiled_forward = None
+        self._compiled_key = None                          # 'eval' / 'train'
+        self._compiled_used_mode = None
+        self.compile_op = bool(compile_op)
+        self.compile_op_mode = compile_op_mode
+        self._compiled_chunk = None
+        self.compile_train = bool(compile_train)
+        self.compile_train_mode = compile_train_mode
 
         self.o_norm = GatedRMSNorm(self.dv, activation='sigmoid')
 
@@ -120,29 +147,74 @@ class KimiDeltaAttention(BasicLinearAttention):
         new_cache = xc[..., -(self.conv_size - 1):]
         return F.silu(conv(xc)).transpose(1, 2), new_cache
 
+    def _chunk_rule(self):
+        '''块内核入口：compile_op 时返回编译后的版本，失败则回落 eager。
+
+        训练态若整层已交给 `torch.compile`（`compile_train`），算子会被 inline，
+        这里直接返回 eager 版本，避免嵌套编译。
+        '''
+        if not self.compile_op:
+            return chunk_kimi_delta_rule
+        if self.compile_train and self.training:
+            return chunk_kimi_delta_rule
+        if self._compiled_chunk is None:
+            try:
+                self._compiled_chunk = torch.compile(
+                    chunk_kimi_delta_rule, dynamic=False, mode=self.compile_op_mode)
+            except Exception:                                  # 无 dynamo 的环境
+                self.compile_op = False
+                return chunk_kimi_delta_rule
+        return self._compiled_chunk
+
+    def _layer_compiled(self, key, mode):
+        '''按 (key, mode) 取整层编译产物；mode 变化时重建。'''
+        if (self._compiled_forward is not None and self._compiled_key == key
+                and self._compiled_used_mode == mode):
+            return self._compiled_forward
+        try:
+            compiled = torch.compile(self._forward_eager, mode=mode, fullgraph=False)
+        except Exception:                                      # 无 dynamo 的环境
+            return None
+        self._compiled_forward = compiled
+        self._compiled_key = key
+        self._compiled_used_mode = mode
+        return compiled
+
     def forward(self, hidden_states, attention_mask=None, output_attentions=False,
                 position_emb=None, embedding_start=0, embedding_pos=None,
                 past_key_value=None, value_residual_state=None) -> AttentionOutput:
-        use_compiled = (self.compile_forward and not self.training
-                        and past_key_value is None)
-        if not use_compiled:
+        compiled = None
+        if past_key_value is None:                             # 带 cache 的 decode 走 eager
+            if self.training:
+                if self.compile_train:
+                    compiled = self._layer_compiled('train', self.compile_train_mode)
+                    if compiled is None:
+                        self.compile_train = False
+            elif self.compile_forward:
+                compiled = self._layer_compiled('eval', self.compile_mode)
+                if compiled is None:
+                    self.compile_forward = False
+        if compiled is None:
             return self._forward_eager(
                 hidden_states, attention_mask, output_attentions, position_emb,
                 embedding_start, embedding_pos, past_key_value,
                 value_residual_state)
-        if self._compiled_forward is None:
-            try:
-                self._compiled_forward = torch.compile(
-                    self._forward_eager, mode=self.compile_mode, fullgraph=False)
-            except Exception:                                  # 无 dynamo 的环境
+        try:
+            return compiled(
+                hidden_states, attention_mask, output_attentions, position_emb,
+                embedding_start, embedding_pos, past_key_value,
+                value_residual_state)
+        except Exception:                                      # 编译版执行失败 → 退回 eager
+            if self.training:
+                self.compile_train = False
+            else:
                 self.compile_forward = False
-                return self._forward_eager(
-                    hidden_states, attention_mask, output_attentions, position_emb,
-                    embedding_start, embedding_pos, past_key_value,
-                    value_residual_state)
-        return self._compiled_forward(
-            hidden_states, attention_mask, output_attentions, position_emb,
-            embedding_start, embedding_pos, past_key_value, value_residual_state)
+            self._compiled_forward = None
+            self._compiled_key = None
+            return self._forward_eager(
+                hidden_states, attention_mask, output_attentions, position_emb,
+                embedding_start, embedding_pos, past_key_value,
+                value_residual_state)
 
     def _forward_eager(self, hidden_states, attention_mask=None, output_attentions=False,
                        position_emb=None, embedding_start=0, embedding_pos=None,
@@ -187,7 +259,16 @@ class KimiDeltaAttention(BasicLinearAttention):
         if L == 1:
             o, S = recurrent_kimi_delta_rule(qf, kf, vf, bf, gf, S0)
         else:
-            o, S = chunk_kimi_delta_rule(qf, kf, vf, bf, gf, S0, self.chunk_size)
+            op = self._chunk_rule()
+            if op is chunk_kimi_delta_rule:
+                o, S = chunk_kimi_delta_rule(qf, kf, vf, bf, gf, S0, self.chunk_size)
+            else:
+                try:
+                    o, S = op(qf, kf, vf, bf, gf, S0, self.chunk_size)
+                except Exception:                          # 编译版报错 → 退回 eager
+                    self.compile_op = False
+                    self._compiled_chunk = None
+                    o, S = chunk_kimi_delta_rule(qf, kf, vf, bf, gf, S0, self.chunk_size)
 
         o = o.to(hidden_states.dtype).transpose(1, 2)
         gate = self.g_proj(hidden_states).view(B, L, self.num_heads, self.dv)
