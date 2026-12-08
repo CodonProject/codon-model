@@ -7,6 +7,7 @@
 
 [![HuggingFace](https://img.shields.io/badge/HuggingFace-CodonProject-white?logo=huggingface)](https://huggingface.co/CodonProject)
 [![Modelscope](https://img.shields.io/badge/Modelscope-CodonProject-white?logo=modelscope)](https://www.modelscope.cn/organization/CodonProject)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24973689.svg)](https://doi.org/10.5281/zenodo.24973689)
 
 
 **Codon** is a lightweight PyTorch toolbox designed for research-driven prototyping and rapid architecture exploration. It aims to bridge the gap between abstract algorithmic ideas and trainable deep learning modules, minimizing engineering boilerplate while preserving flexibility.
@@ -107,6 +108,24 @@ codon/
 ├── kit/            # Training loop frameworks (Language/Vision)
 └── utils/          # Core utilities (PackedTokenizers, Session masking, Eval tools)
 ```
+
+## Citation
+
+If you use Codon in your research, please cite the archived release:
+
+```bibtex
+@misc{codon2026zenodo,
+  author    = {{The Codon Project} and Li, Yizhou and Jiang, Mingqi},
+  title     = {Codon: A Lightweight PyTorch Toolbox for Research-Driven Model Prototyping (v0.1.1)},
+  year      = {2026},
+  doi       = {10.5281/zenodo.24973691},
+  publisher = {Zenodo}
+}
+```
+
+The all-versions DOI [10.5281/zenodo.24973689](https://doi.org/10.5281/zenodo.24973689)
+always resolves to the latest release. Machine-readable citation metadata is
+available in [`CITATION.cff`](CITATION.cff).
 
 ## License
 
