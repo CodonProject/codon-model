@@ -5,7 +5,9 @@ from codon.pipeline.callback import Callback
 from codon.model.types.language import CausalLanguageModel, CausalLanguageModelOutput
 from codon.block.engram import Engram
 from codon.optim import build_adamw, Muon, RowSparseAdam
-from codon.utils.plan import ContextTrainingPlanner, StatefulPlanRunner
+from codon.utils.plan import ContextTrainingPlanner, StatefulPlanRunner, Stage, TrainingPlan
+
+import math
 
 from tqdm import tqdm
 
@@ -38,6 +40,9 @@ class PretrainConfig:
     batch_builder: Optional[Callable] = field(default=None)
 
     # ---- 分段上下文计划 ----
+    # 渐进式上下文（Foundation -> Expansion_* -> Stabilization）默认关闭：
+    # 关闭时直接按 target_context 单阶段训练；需要旧行为时显式设为 True。
+    progressive_context: bool = field(default=False)
     base_context: int = field(default=512)
     target_context: int = field(default=4096)
     global_batch_tokens: int = field(default=8192 * 2)
@@ -324,14 +329,7 @@ class PretrainPipeline(BasicPipeline):
     def setup(self):
         self._model = self._model.to(self.device)
 
-        planner = ContextTrainingPlanner(
-            self._model,
-            step_mode=self._config.step_mode,
-            base_context=self._config.base_context,
-            target_context=self._config.target_context,
-            global_batch_tokens=self._config.global_batch_tokens,
-        )
-        self._plan = planner.generate_plan()
+        self._plan = self._build_plan()
         self._total_steps = self._plan.total_steps
         self._plan.print_report()
 
@@ -348,6 +346,47 @@ class PretrainPipeline(BasicPipeline):
             exit_manager.register(self._exit_safety_save)
         except Exception:
             pass
+
+    def _build_plan(self) -> TrainingPlan:
+        '''构建训练计划。
+
+        `progressive_context=False`（默认）时，把三段式计划折叠成
+        target_context 的单阶段计划；`True` 时才启用 Foundation ->
+        Expansion_* -> Stabilization 的渐进式上下文。
+        '''
+        cfg = self._config
+        planner = ContextTrainingPlanner(
+            self._model,
+            step_mode=cfg.step_mode,
+            base_context=cfg.base_context,
+            target_context=cfg.target_context,
+            global_batch_tokens=cfg.global_batch_tokens,
+        )
+        staged = planner.generate_plan()
+        if cfg.progressive_context or len(staged.stages) <= 1:
+            return staged
+
+        # 固定上下文：预算沿用 planner 的 total_tokens，batch/chunk 按
+        # target_context 重新计算（seq_len+1 是 ChunkedTokenStream 的跨度）。
+        seq_len = cfg.target_context
+        effective_len = seq_len + 1
+        batch_size = max(1, cfg.global_batch_tokens // effective_len)
+        chunk_len = batch_size * effective_len
+        steps = math.ceil(staged.total_tokens / chunk_len)
+        stage = Stage(
+            name='Fixed',
+            seq_len=seq_len,
+            chunk_len=chunk_len,
+            batch_size=batch_size,
+            tokens=staged.total_tokens,
+            steps=steps,
+        )
+        return TrainingPlan(
+            total_tokens=staged.total_tokens,
+            total_steps=steps,
+            stages=[stage],
+            step_mode=staged.step_mode,
+        )
 
     def _build_optimizer_and_scheduler(self):
         cfg = self._config
@@ -433,7 +472,7 @@ class PretrainPipeline(BasicPipeline):
             self._pending_runner_state = None
 
     def iterate_epochs(self, dataset):
-        '''一个 "epoch" == 跑完整张计划（Foundation -> Expansion_* -> Stabilization）。'''
+        '''一个 "epoch" == 跑完整张计划（默认单阶段 Fixed；progressive_context=True 时 Foundation -> Expansion_* -> Stabilization）。'''
         self._ensure_runner(dataset)
         while True:
             yield self._runner

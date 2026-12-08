@@ -118,6 +118,10 @@ Total Budget: 8.000 B Tokens | Total Steps: 12,345
 ======================================================================
 ```
 
+> `PretrainPipeline` 默认 `progressive_context=False`，会把上面的多阶段计划折叠成
+> `target_context` 的单阶段；直接使用 `ContextTrainingPlanner`，或显式设置
+> `PretrainConfig(progressive_context=True)` 时才得到多阶段计划。
+
 ---
 
 ### TrainingPlan

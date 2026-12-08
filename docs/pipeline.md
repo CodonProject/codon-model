@@ -50,6 +50,23 @@ pipe = PretrainPipeline(model, tokenizer=tokenizer, config=cfg)
 数据侧：`ChunkedTokenStream` 只产出纯文本 `(inputs, labels)`，多模态需要自带 stream
 （自定义 stream 并组装进 `PretrainPipeline`；pipeline 本身不假设输入形态）。
 
+### 上下文计划（默认固定上下文）
+
+`PretrainPipeline` 默认 `progressive_context=False`：按 `target_context` 单阶段
+训练（计划里只有一个 `Fixed` stage）。旧版的渐进式上下文
+`Foundation -> Expansion_* -> Stabilization` 需要显式开启：
+
+```python
+cfg = PretrainConfig(
+    progressive_context=True,   # 默认 False
+    base_context=512,           # 仅渐进式生效
+    target_context=4096,
+)
+```
+
+两种模式的 token 预算都由 `ContextTrainingPlanner` 计算，区别只在是否把预算
+拆到多个上下文长度上；单阶段模式仍可用 `global_batch_tokens` 控制词元/步。
+
 ---
 
 ## SFT
