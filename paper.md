@@ -9,11 +9,14 @@ tags:
   - multimodal learning
   - research software
 authors:
-  - name: Aiden <!-- TODO: full author name as it should appear in the paper -->
-    orcid: 0000-0000-0000-0000 <!-- TODO: ORCID iD -->
+  - name: Yizhou Li
+    orcid: 0009-0007-0924-4967
+    affiliation: 1
+  - name: Mingqi Jiang
+    orcid: 0009-0003-9021-2065
     affiliation: 1
 affiliations:
-  - name: Independent Researcher <!-- TODO: institution / department -->
+  - name: School of Artificial Intelligence, Hunan Vocational College of Science and Technology, Changsha, Hunan, China
     index: 1
 date: 8 December 2026
 bibliography: paper.bib
@@ -21,23 +24,33 @@ bibliography: paper.bib
 
 # Summary
 
-`Codon` is a lightweight PyTorch toolbox for research-driven deep-learning
-prototyping. It provides composable building blocks for Transformer-style
-models — attention variants (multi-head, grouped-query, and KDA/GDN linear
-attention), normalization layers, SwiGLU MLPs, mixture-of-experts layers,
-positional encodings, hyper-connections, and value residuals — together with
-ready-to-use model families ("motifs"), a training-pipeline template, quantized
-training (QAT), and an inference stack with KV caching, constrained JSON
-decoding, and an OpenAI-compatible server.
+`Codon` is a lightweight PyTorch [@paszke2019pytorch] toolbox for
+research-driven prototyping of deep-learning models. It provides composable
+building blocks for Transformer-style models — attention variants (multi-head,
+grouped-query [@ainslie2023gqa], and KDA/GDN linear attention
+[@kimiteam2025kimilinear; @yang2024gateddelta]), normalization layers, SwiGLU
+MLPs [@shazeer2020glu], mixture-of-experts layers [@dai2024deepseekmoe], Fourier
+positional encodings [@hua2025fope], hyper-connections [@zhu2024hyper], and
+value residuals [@zhou2025valueresidual] — together with ready-to-use model
+families ("motifs"), a training-pipeline template, quantization-aware training,
+and an inference stack with KV caching, constrained JSON decoding, and an
+OpenAI-compatible server.
 
 The library is intentionally small and explicit: every module is a plain
-`torch.nn.Module`, configuration is expressed with dataclasses, and non-standard
-research operators (Engram n-gram memory tables, Riemannian manifold operations,
-bio-inspired learning rules, int4/int8 quantized layers) are integrated into the
-same training, checkpointing, and generation path as conventional layers. The
-goal is to shorten the distance between an algorithmic idea and a trainable,
-evaluated, and deployable model, without the engineering boilerplate that
-usually accompanies research prototypes.
+`torch.nn.Module`, configuration is expressed with dataclasses, and
+non-standard research operators — Engram n-gram memory tables
+[@cheng2026engram], Riemannian manifold operations, bio-inspired learning rules,
+causal spectral mixing [@gan2026caracal], and int4/int8 quantized layers
+[@jacob2018quantization; @frantar2023gptq] — are integrated into the same
+training, checkpointing, and generation path as conventional layers. The goal is
+to shorten the distance between an algorithmic idea and a trainable, evaluated,
+and deployable model, without the engineering boilerplate that usually
+accompanies research prototypes.
+
+Reference models trained with `Codon` are released under the Codon Project
+organization on Hugging Face and ModelScope; for example, `MotifA1-SFT`
+[@the_codon_project_2026] is a 105M-parameter bilingual causal language model
+with dual-mode reasoning, built on this stack.
 
 # Statement of need
 
@@ -74,26 +87,30 @@ The intended audience is graduate students and research engineers who prototype
 language, multimodal, or vision models and who need a codebase small enough to
 modify end-to-end. `Codon` is not a model hub and does not aim to replace
 inference servers or full framework distributions; it is the assembly kit
-between the two.
+between the two. Following the open-source research practice promoted by the
+Journal of Open Source Software [@smith2018joss], the library is published with
+an OSI-approved license, a reproducible test suite, and archived releases.
 
 # State of the field
 
 The PyTorch ecosystem already offers excellent infrastructure, but usually one
 slice at a time. `transformers` [@wolf2020transformers] concentrates on model
-definitions and pretrained weights; `timm` specializes in vision backbones;
-`torchtitan` targets large-scale distributed pretraining; kernel libraries such
-as FlashAttention provide optimized primitives; and MoE-specific packages
-[@gale2022megablocks] cover expert computation. Research code written on top of
-these tools typically stitches several of them together and re-implements the
+definitions and pretrained weights; building blocks for attention and expert
+routing are distributed across kernel libraries and research codebases such as
+MegaBlocks [@gale2022megablocks]; large-scale distributed pretraining is covered
+by systems such as Megatron Core with MoE parallel folding
+[@liu2025parallelfolding]; and low-precision deployment is addressed by
+quantization packages [@frantar2023gptq]. Research code written on top of these
+tools typically stitches several of them together and re-implements the
 surrounding training and evaluation loop.
 
 `Codon` occupies the space between those projects. It favors breadth of
 composable research primitives over a curated zoo of ready-made models, and it
 treats training, quantization, and generation as one contract rather than as
-separate tool chains. Where a mature kernel already exists, `Codon` uses it
-(for example PyTorch SDPA/flash attention, grouped matrix multiplication for
-mixture-of-experts, and fused AdamW), and focuses on the glue that research
-prototypes need.
+separate tool chains. Where a mature kernel already exists, `Codon` uses it —
+PyTorch scaled dot-product attention with FlashAttention-style kernels, grouped
+matrix multiplication for mixture-of-experts, fused AdamW, and Triton kernels for
+its own operators — and focuses on the glue that research prototypes need.
 
 # Software design
 
@@ -106,19 +123,27 @@ dataclasses, so experiments are reproducible from a single printed config.
 The architecture is layered:
 
 - **`codon/block`** — neural building blocks: attention (`mha`, `gqa`, `kda`,
-  `gdn`), normalization (`RMSNorm`, zero-centered and adaptive variants),
-  SwiGLU MLPs, dense and expert-parallel mixture-of-experts layers,
-  hyper-connections, value residuals, and positional encodings.
+  `gdn`, and the K=V multiplexed variant [@kayyam2026qkv]), normalization
+  (`RMSNorm`, zero-centered and adaptive variants), SwiGLU MLPs, dense and
+  expert-parallel mixture-of-experts layers in the spirit of DeepSeekMoE and
+  DeepSeek-V3 [@dai2024deepseekmoe; @deepseekai2024v3], hyper-connections
+  [@zhu2024hyper], value residuals [@zhou2025valueresidual], and positional
+  encodings (RoPE variants [@su2021roformer] and Fourier positional
+  encodings [@hua2025fope]).
 - **`codon/ops`** — research operators implemented with PyTorch and Triton:
-  Engram n-gram memory tables, Riemannian manifold operations, causal Fourier
-  mixing, and bio-inspired learning rules.
+  Engram n-gram memory tables [@cheng2026engram], Riemannian manifold
+  operations, causal Fourier mixing [@gan2026caracal], gated delta-rule and
+  state-space-duality attention [@yang2024gateddelta; @dao2024mamba2], and
+  bio-inspired learning rules.
 - **`codon/model`, `codon/motif`** — model families: dense causal decoders
   (`MotifA1`), mixture-of-experts decoders (`MotifA2`), a multimodal
   image/audio/action decoder (`MotifChord`), and vision autoencoders.
 - **`codon/pipeline`** — training pipelines for pretraining, supervised
-  fine-tuning, and preference optimization (DPO/GRPO), including gradient
-  accumulation, mixed precision, fused optimizers, gradient clipping, callbacks,
-  checkpoint sharding, and resumption.
+  fine-tuning (including parameter-efficient adaptation with LoRA
+  [@hu2021lora] and DoRA [@liu2024dora]), and preference optimization
+  (DPO/GRPO), including gradient accumulation, mixed precision, fused
+  optimizers, gradient clipping, callbacks, checkpoint sharding, and
+  resumption.
 - **`codon/qat`** — quantization-aware training: int8 (W8A8) and int4 (W4A8)
   linear layers with packed weights and fused gate/up projection kernels.
 - **`codon/utils`** — generation, KV caches, sampling, constrained decoding, and
@@ -135,10 +160,14 @@ correctness.
 
 # Research impact statement
 
-<!-- TODO: Replace the placeholders below with concrete evidence. -->
-`Codon` is used by the authors in ongoing work on ... (papers, preprints, or
-theses that use the software, with links/DOIs). External adoption: ...
-(independent groups, course materials, or integrations).
+`Codon` underlies models that the Codon Project trains and releases publicly.
+`MotifA1-SFT` — a 105M-parameter bilingual causal language model with dual-mode
+reasoning — is archived on Hugging Face with its own DOI
+[@the_codon_project_2026], and the accompanying base model, tokenizers, and
+inference examples are published under the same organization on Hugging Face and
+ModelScope. <!-- TODO: add independent citations (papers, theses, courses, or
+third-party projects) that use Codon once available; JOSS reviews ask for
+concrete evidence of research use beyond the authors' own releases. -->
 
 # AI usage disclosure
 
@@ -152,6 +181,7 @@ validated by the human authors, who take full responsibility for the content.
 # Acknowledgements
 
 <!-- TODO: funding sources, collaborators, reviewers. -->
-We thank ... for discussions and feedback.
+We thank the contributors and users of the Codon Project for discussions and
+feedback.
 
 # References
