@@ -58,6 +58,14 @@ from .manifold import (
 from .fourier import MultiHeadFourier
 from .adanorm import AdaLayerNorm
 from .ffn import DenseFFN, MoEFFN
+from .engram import (
+    Engram,
+    EngramConfig,
+    EngramOutput,
+    EngramState,
+    EngramStepOutput,
+    HostPrefetch,
+)
 
 __all__ = [
     # attention
@@ -148,5 +156,12 @@ __all__ = [
     'AdaLayerNorm',
     # FFN
     'DenseFFN',
-    'MoEFFN'
+    'MoEFFN',
+    # Engram conditional memory
+    'Engram',
+    'EngramConfig',
+    'EngramOutput',
+    'EngramState',
+    'EngramStepOutput',
+    'HostPrefetch',
 ]

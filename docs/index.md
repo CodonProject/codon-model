@@ -93,6 +93,7 @@ codon/
   - [Attention](block/attention.md) - MultiHeadAttention / MultiHeadAttentionKEV / MultiHeadFourier
   - [KDA / GDN](block/kda.md) - KimiDeltaAttention / GatedDeltaAttention chunk 与 recurrent 算子
   - [Transformer](block/transformer.md) - TransformerDenseDecoder / TransformerMoEDecoder
+  - [Engram](block/engram.md) - Conditional memory via N-gram lookup: tokenizer compression, gated depthwise conv, sharded tables, host offload, streaming decode
   - [MLP](block/mlp.md) - MLP and SwiGLU
   - [Convolution](block/conv.md) - CausalConv1d, ConvBlock, DepthwiseSeparableConv
   - [Pixel Shuffle](block/pixelshuffle.md) - PixelShuffleUpSample / UnPixelShuffleDownSample

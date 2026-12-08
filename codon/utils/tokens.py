@@ -2,14 +2,15 @@ import json
 import os
 import zipfile
 import copy
-from dataclasses import dataclass
+import unicodedata
+from dataclasses import dataclass, field
 from tokenizers  import Tokenizer, pre_tokenizers, decoders, normalizers
 from tokenizers.models import BPE
 from tokenizers.trainers import BpeTrainer
 
 from transformers import PreTrainedTokenizerFast
 
-from typing import Union, Optional, Generator, Any, List, Dict
+from typing import Union, Optional, Generator, Any, List, Dict, Tuple
 
 from codon.mixins import RemoteResourceMixin
 
@@ -35,6 +36,113 @@ class TokenizerTrainerResult:
         return PackedTokenizer(
             tokenizer=self.tokenizer
         )
+
+
+@dataclass
+class TokenCompression:
+    '''
+    A many-to-one token-id remapping used by Engram's tokenizer compression.
+
+    The mapping is derived from the *textual* content of every token: tokens
+    whose normalized text is identical (e.g. ``A`` / ``a`` / `` a``) are mapped
+    to the same compressed id. Special tokens are kept in their own classes so
+    that BOS/EOS/PAD semantics are never merged into ordinary text.
+
+    Attributes:
+        mapping: LongTensor of shape ``[raw_vocab_size]``. ``mapping[i]`` is the
+            compressed id of raw token id ``i``.
+        compressed_vocab_size: Number of distinct compressed ids.
+        merges: ``compressed_id -> [raw ids]`` for classes with more than one
+            member. Useful for inspection / exporting the equivalence classes.
+        texts: ``compressed_id -> normalized text label`` (special and empty
+            tokens keep their raw token string as label).
+        special_ids: Raw ids that were treated as special (never text-merged).
+        use_nfkc / lower / strip: Normalization flags used to build the mapping.
+    '''
+    mapping: Any
+    compressed_vocab_size: int
+    merges: Dict[int, List[int]] = field(default_factory=dict)
+    texts: Dict[int, str] = field(default_factory=dict)
+    special_ids: Tuple[int, ...] = ()
+    use_nfkc: bool = True
+    lower: bool = True
+    strip: bool = True
+
+    @property
+    def vocab_size(self) -> int:
+        return int(self.mapping.numel())
+
+    @property
+    def compression_rate(self) -> float:
+        '''
+        Fraction of vocabulary entries removed by the remapping (0.0 - 1.0).
+        '''
+        if self.vocab_size == 0:
+            return 0.0
+        return 1.0 - (self.compressed_vocab_size / self.vocab_size)
+
+    def save(self, path: str) -> 'TokenCompression':
+        import torch
+        torch.save({
+            'mapping': self.mapping.cpu(),
+            'compressed_vocab_size': self.compressed_vocab_size,
+            'merges': self.merges,
+            'texts': self.texts,
+            'special_ids': self.special_ids,
+            'use_nfkc': self.use_nfkc,
+            'lower': self.lower,
+            'strip': self.strip,
+        }, path)
+        return self
+
+    @classmethod
+    def load(cls, path: str) -> 'TokenCompression':
+        import torch
+        data = torch.load(path, map_location='cpu', weights_only=False)
+        return cls(**data)
+
+    def __repr__(self) -> str:
+        return (
+            f'TokenCompression(vocab_size={self.vocab_size}, '
+            f'compressed_vocab_size={self.compressed_vocab_size}, '
+            f'compression_rate={self.compression_rate:.2%}, '
+            f'merged_classes={len(self.merges)})'
+        )
+
+
+def apply_token_compression_to_batch(
+    data: Any,
+    compression: TokenCompression,
+    key: str = 'input_ids',
+    inplace: bool = False,
+) -> Any:
+    '''
+    Map token ids of a batch onto ``compression``'s compressed vocabulary.
+
+    This is the data-side half of Engram tokenizer compression: run it once in
+    the collator (or before the first model call) so the model does not repeat
+    the remap in every Engram layer. ``data`` may be a tensor or a mapping such
+    as ``{'input_ids': ..., 'labels': ...}``. The mapping itself is tiny and is
+    moved to the ids' device on the fly.
+    '''
+    import torch
+
+    if not isinstance(compression, TokenCompression):
+        raise TypeError(f'expected TokenCompression, got {type(compression)!r}')
+
+    def remap(ids):
+        if not torch.is_tensor(ids):
+            raise TypeError('token ids must be a torch.Tensor')
+        return compression.mapping.to(ids.device)[ids]
+
+    if torch.is_tensor(data):
+        return remap(data)
+    if isinstance(data, dict):
+        out = data if inplace else dict(data)
+        if key in out:
+            out[key] = remap(out[key])
+        return out
+    raise TypeError(f'unsupported batch type {type(data)!r}; pass a tensor or a dict')
 
 
 def create_tokenizer_trainer(
@@ -241,7 +349,150 @@ class PackedTokenizer(RemoteResourceMixin):
     
     def decode(self, token_ids: List[int], skip_special_tokens: bool = False) -> str:
         return self.fast_tokenizer.decode(token_ids, skip_special_tokens=skip_special_tokens)
-    
+
+    def token_text(self, token_id: int) -> str:
+        '''
+        Decodes a single token id with the raw ``tokenizers`` backend.
+
+        Unlike ``decode([token_id])`` on the fast tokenizer this does not run
+        cleanup and is safe for special tokens. A replacement character (or an
+        empty result) means the lone token does not form valid UTF-8 text; such
+        tokens are treated as non-mergeable by ``build_token_compression``.
+        '''
+        return self.tokenizer.decode([int(token_id)], skip_special_tokens=False)
+
+    def _special_token_ids(self) -> set:
+        special = set()
+        try:
+            special.update(self.tokenizer.get_added_tokens_decoder().keys())
+        except Exception:
+            pass
+
+        # Model-level specials such as the BPE/WordLevel unknown token are not
+        # reported by get_added_tokens_decoder().
+        try:
+            model_unk = getattr(self.tokenizer.model, 'unk_token', None)
+            if model_unk:
+                tid = self.tokenizer.token_to_id(model_unk)
+                if tid is not None:
+                    special.add(int(tid))
+        except Exception:
+            pass
+
+        for key in ('unk_token', 'pad_token', 'bos_token', 'eos_token'):
+            name = self.config.get(key)
+            if name is None:
+                continue
+            tid = self.tokenizer.token_to_id(name)
+            if tid is not None:
+                special.add(int(tid))
+
+        # Common special-token spellings, covering tokenizers that do not
+        # advertise them through either API above.
+        for name in (
+            '<unk>', '[unk]', '<pad>', '[pad]', '<bos>', '[bos]',
+            '<eos>', '[eos]', '<s>', '</s>', '<sep>', '[sep]', '<cls>', '[cls]',
+            '<mask>', '[mask]',
+        ):
+            tid = self.tokenizer.token_to_id(name)
+            if tid is not None:
+                special.add(int(tid))
+        return special
+
+    def build_token_compression(
+        self,
+        use_nfkc: bool = True,
+        lower: bool = True,
+        strip: bool = True,
+        verbose: bool = False,
+    ) -> 'TokenCompression':
+        '''
+        Builds the tokenizer compression mapping described in the Engram paper.
+
+        Every non-special token is decoded on its own and the decoded text is
+        normalized (NFKC + optional lowercase/strip). Tokens with identical
+        normalized text are collapsed into one compressed id, which is
+        equivalent to applying a many-to-one map ``P: V -> V'`` before the
+        N-gram hash. For a 128k tokenizer this removes roughly 23% of the
+        vocabulary (paper: 129280 -> 99116, 23.4% reduction).
+
+        Special tokens and tokens whose standalone decoding is empty/invalid
+        UTF-8 are kept in their own single-token classes: partial byte tokens
+        would otherwise all collapse onto one ``U+FFFD`` class and pollute the
+        lookup table.
+
+        Args:
+            use_nfkc: Apply Unicode NFKC normalization.
+            lower: Lowercase the normalized text before grouping.
+            strip: Strip leading/trailing whitespace before grouping.
+            verbose: Print progress every 10000 tokens.
+
+        Returns:
+            TokenCompression: The mapping (on CPU, dtype int64) plus metadata.
+        '''
+        import torch
+
+        if self._tokenizer is None:
+            raise ValueError('Tokenizer is not loaded.')
+
+        vocab_size = self.vocab_size
+        special_ids = self._special_token_ids()
+
+        # Insertion order follows ascending raw id, so each class's first member
+        # (and therefore its canonical id) is the smallest raw id in the class.
+        groups: Dict[Any, List[int]] = {}
+        labels: Dict[Any, str] = {}
+
+        for raw_id in range(vocab_size):
+            if raw_id in special_ids:
+                key = ('special', raw_id)
+                label = self.tokenizer.id_to_token(raw_id) or f'<special:{raw_id}>'
+            else:
+                text = self.token_text(raw_id)
+                if not text or '\ufffd' in text:
+                    # Invalid / empty standalone decoding: keep unique.
+                    key = ('invalid', raw_id)
+                    label = self.tokenizer.id_to_token(raw_id) or ''
+                else:
+                    if use_nfkc:
+                        text = unicodedata.normalize('NFKC', text)
+                    if lower:
+                        text = text.lower()
+                    if strip:
+                        text = text.strip()
+                    if not text:
+                        key = ('empty', raw_id)
+                        label = ''
+                    else:
+                        key = text
+                        label = text
+
+            groups.setdefault(key, []).append(raw_id)
+            labels[key] = label
+            if verbose and (raw_id + 1) % 10000 == 0:
+                print(f'[token-compression] scanned {raw_id + 1}/{vocab_size}', flush=True)
+
+        mapping = torch.empty(vocab_size, dtype=torch.long)
+        merges: Dict[int, List[int]] = {}
+        texts: Dict[int, str] = {}
+
+        for compressed_id, (key, members) in enumerate(groups.items()):
+            mapping[torch.tensor(members, dtype=torch.long)] = compressed_id
+            texts[compressed_id] = labels[key]
+            if len(members) > 1:
+                merges[compressed_id] = members
+
+        return TokenCompression(
+            mapping=mapping,
+            compressed_vocab_size=len(groups),
+            merges=merges,
+            texts=texts,
+            special_ids=tuple(sorted(special_ids)),
+            use_nfkc=use_nfkc,
+            lower=lower,
+            strip=strip,
+        )
+
     def add_file(self, name: str, data: Union[str, bytes]) -> 'PackedTokenizer':
         if isinstance(data, str):
             data = data.encode('utf-8')

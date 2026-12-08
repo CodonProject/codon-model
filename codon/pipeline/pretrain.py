@@ -3,7 +3,8 @@ from codon.config import field, configclass
 from codon.pipeline.base import BasicPipeline, PipelinePhase, move_to_device
 from codon.pipeline.callback import Callback
 from codon.model.types.language import CausalLanguageModel, CausalLanguageModelOutput
-from codon.optim import build_adamw
+from codon.block.engram import Engram
+from codon.optim import build_adamw, Muon, RowSparseAdam
 from codon.utils.plan import ContextTrainingPlanner, StatefulPlanRunner
 
 from tqdm import tqdm
@@ -54,6 +55,28 @@ class PretrainConfig:
     # AdamW 用 CUDA 融合实现（multi-tensor，单步 2.8×；显存略增）。
     # None = 自动（参数全在 CUDA 上时开启，失败回退）。
     optimizer_fused: Optional[bool] = field(default=None)
+
+    # ---- Engram 参数组（论文：表用 Adam、5× LR、weight decay 0）----
+    # 检测模型里的 Engram 模块，把 tables 拆成独立 RowSparseAdam；
+    # 表不进全局梯度裁剪（稀疏、且裁剪会把 1e-3 量级的梯度 norm 压坏）。
+    enable_engram_optimizer: bool = field(default=True)
+    engram_lr_multiplier: float = field(default=5.0)
+    engram_weight_decay: float = field(default=0.0)
+    engram_clip_norm: Optional[float] = field(default=None)
+    # DDP/分片：表梯度在 backward 里已经跨 rank 求和，而 DDP 会把 dense
+    # 梯度取平均 —— 为了让两者语义一致，这里把已求和的表梯度乘 1/world。
+    # 如果你手动对 dense 梯度做 SUM all_reduce（不是 DDP 平均），设为 False。
+    ddp_table_grad_scaling: bool = field(default=True)
+
+    # 分片 checkpoint：每个 rank 只写自己的表分片（避免 rank0 gather 全表）；
+    # 各 rank 必须写到不同路径/目录，否则会互相覆盖。
+    sharded_checkpoint: bool = field(default=False)
+
+    # ---- Muon（backbone 的 2D/4D 权重；embedding/1D/norm 仍用 AdamW）----
+    use_muon: bool = field(default=False)
+    muon_momentum: float = field(default=0.95)
+    muon_lr_multiplier: float = field(default=1.0)
+    muon_ns_steps: int = field(default=5)
 
     # ---- checkpoint（内化）----
     ckpt_dir: str = field(default='./ckpt')
@@ -236,8 +259,11 @@ class PretrainPipeline(BasicPipeline):
         # ---- 延迟构建（setup / iterate_epochs 里填充）----
         self._plan = None
         self._total_steps = 0
-        self._optimizer = None
-        self._scheduler = None
+        self._optimizers: Dict[str, torch.optim.Optimizer] = {}
+        self._schedulers: Dict[str, torch.optim.lr_scheduler.LRScheduler] = {}
+        self._optimizer = None    # 'backbone' 的别名，兼容旧调用
+        self._scheduler = None    # 'backbone' 的别名，兼容旧调用
+        self._engram_table_ids: set = set()
         self._dataset = None
         self._runner = None
         self._step_fn = None
@@ -278,10 +304,21 @@ class PretrainPipeline(BasicPipeline):
 
     @property
     def current_lr(self) -> float:
-        return self._scheduler.get_last_lr()[0] if self._scheduler is not None else 0.0
+        scheduler = self._schedulers.get('backbone') or self._scheduler
+        return scheduler.get_last_lr()[0] if scheduler is not None else 0.0
 
     def optimizers(self):
+        if self._optimizers:
+            return dict(self._optimizers)
         return {'main': self._optimizer} if self._optimizer is not None else {}
+
+    def _engram_modules(self) -> List[tuple]:
+        '''模型里所有 Engram 模块（name, module），按名字排序保证确定性。'''
+        return sorted(
+            ((name, mod) for name, mod in self._model.named_modules()
+             if isinstance(mod, Engram)),
+            key=lambda item: item[0],
+        )
 
     # ------------------------------------------------------------ setup
     def setup(self):
@@ -316,16 +353,36 @@ class PretrainPipeline(BasicPipeline):
         cfg = self._config
         warmup = cfg.warmup_steps if cfg.warmup_steps is not None else cal_warmup(self._total_steps)
 
-        decay, no_decay = [], []
+        engrams = self._engram_modules()
+        table_ids = {id(mod.tables) for _, mod in engrams}
+        self._engram_table_ids = table_ids
+
+        dense_named: List[tuple] = []
+        table_params: List[torch.Tensor] = []
         for name, param in self._model.named_parameters():
             if not param.requires_grad:
                 continue
-            if param.ndim <= 1 or 'norm' in name.lower():
+            if id(param) in table_ids:
+                table_params.append(param)
+            else:
+                dense_named.append((name, param))
+
+        muon_params: List[torch.Tensor] = []
+        decay, no_decay = [], []
+        for name, param in dense_named:
+            low = name.lower()
+            if cfg.use_muon:
+                is_embedding = 'emb' in low or low.endswith('proj_out.weight')
+                if param.ndim in (2, 4) and not is_embedding:
+                    muon_params.append(param)
+                    continue
+            if param.ndim <= 1 or 'norm' in low:
                 no_decay.append(param)
             else:
                 decay.append(param)
 
-        self._optimizer = build_adamw(
+        optimizers: Dict[str, torch.optim.Optimizer] = {}
+        optimizers['backbone'] = build_adamw(
             [
                 {'params': decay, 'weight_decay': cfg.weight_decay},
                 {'params': no_decay, 'weight_decay': 0.0},
@@ -333,10 +390,37 @@ class PretrainPipeline(BasicPipeline):
             lr=cfg.learning_rate, betas=(cfg.beta1, cfg.beta2), eps=cfg.eps,
             fused=getattr(cfg, 'optimizer_fused', None),
         )
-        self._scheduler = WarmupCosineSchedule(
-            self._optimizer, warmup_steps=warmup,
-            total_steps=self._total_steps, min_lr_ratio=cfg.min_lr_ratio,
-        )
+        if muon_params:
+            optimizers['muon'] = Muon(
+                muon_params,
+                lr=cfg.learning_rate * cfg.muon_lr_multiplier,
+                momentum=cfg.muon_momentum,
+                ns_steps=cfg.muon_ns_steps,
+            )
+        if table_params and cfg.enable_engram_optimizer:
+            # RowSparseAdam 需要稀疏 COO 梯度；直接改模块配置，避免调用方
+            # 还要记得给每个 Engram 传 sparse_grad=True。
+            for _, module in engrams:
+                module.config.sparse_grad = True
+            # RowSparseAdam 只按命中的行更新，避免 5.7B 表的稠密梯度/Adam 状态。
+            optimizers['engram_tables'] = RowSparseAdam(
+                table_params,
+                lr=cfg.learning_rate * cfg.engram_lr_multiplier,
+                betas=(cfg.beta1, cfg.beta2), eps=cfg.eps,
+                weight_decay=cfg.engram_weight_decay,
+            )
+
+        self._optimizers = optimizers
+        self._schedulers = {
+            name: WarmupCosineSchedule(
+                opt, warmup_steps=warmup,
+                total_steps=self._total_steps, min_lr_ratio=cfg.min_lr_ratio,
+            )
+            for name, opt in optimizers.items()
+        }
+        # 兼容旧代码：_optimizer/_scheduler 指向 backbone。
+        self._optimizer = optimizers['backbone']
+        self._scheduler = self._schedulers['backbone']
 
     # ------------------------------------------------------------ 数据 / epoch
     def _ensure_runner(self, dataset):
@@ -411,14 +495,25 @@ class PretrainPipeline(BasicPipeline):
         model_kwargs = {k: self._to_device(v, self.device) for k, v in model_kwargs.items()}
         labels = labels.to(self.device)
 
-        self._optimizer.zero_grad(set_to_none=True)
+        for optimizer in self._optimizers.values():
+            optimizer.zero_grad(set_to_none=True)
         loss = self._get_step_fn()(model_kwargs, labels)
 
-        if self._config.grad_clip_norm and self._config.grad_clip_norm > 0:
-            torch.nn.utils.clip_grad_norm_(self._model.parameters(), self._config.grad_clip_norm)
+        self._scale_sharded_table_grads()
 
-        self._optimizer.step()
-        self._scheduler.step()
+        if self._config.grad_clip_norm and self._config.grad_clip_norm > 0:
+            dense = [p for p in self._model.parameters()
+                     if p.requires_grad and id(p) not in self._engram_table_ids]
+            if dense:
+                torch.nn.utils.clip_grad_norm_(dense, self._config.grad_clip_norm)
+        if (self._config.engram_clip_norm
+                and self._config.engram_clip_norm > 0):
+            self._clip_table_grads(self._config.engram_clip_norm)
+
+        for optimizer in self._optimizers.values():
+            optimizer.step()
+        for scheduler in self._schedulers.values():
+            scheduler.step()
 
         return {
             'loss/train': float(loss.detach().float()),
@@ -427,14 +522,78 @@ class PretrainPipeline(BasicPipeline):
             'seq_len': float(getattr(batch[0], 'seq_len', labels.shape[-1])),
         }
 
+    def _scale_sharded_table_grads(self):
+        '''让分片表梯度与 DDP 的 dense 梯度平均语义一致。'''
+        if not self._config.ddp_table_grad_scaling:
+            return
+        try:
+            import torch.distributed as dist
+        except ImportError:
+            return
+        if not (dist.is_available() and dist.is_initialized()):
+            return
+        if dist.get_world_size() <= 1:
+            return
+        for _, module in self._engram_modules():
+            if module.is_sharded:
+                module.prepare_sharded_grads_for_ddp()
+
+    def _clip_table_grads(self, max_norm: float):
+        '''可选：单独裁剪表梯度（默认不做，只在显式配置时启用）。
+
+        稀疏 COO 梯度不能直接交给 ``clip_grad_norm_``，这里按 ``_values()``
+        的范数缩放；稠密表梯度走标准路径。
+        '''
+        for _, module in self._engram_modules():
+            grad = module.tables.grad
+            if grad is None:
+                continue
+            if grad.is_sparse:
+                values = grad._values()
+                norm = values.norm()
+                if norm > max_norm:
+                    values.mul_(max_norm / (norm + 1e-12))
+            else:
+                torch.nn.utils.clip_grad_norm_([module.tables], max_norm)
+
     # ------------------------------------------------------------ checkpoint
     def state_payload(self):
-        return {
+        modules = self._engram_modules()
+        sharded = self._config.sharded_checkpoint and any(
+            module.is_sharded for _, module in modules
+        )
+        if sharded:
+            # 每个 rank 只序列化自己的表分片，不做 rank0 gather。
+            engram_meta = []
+            engram_shards = [
+                {'name': name, 'shard': module.checkpoint_shard()}
+                for name, module in modules
+            ]
+        else:
+            engram_meta = [
+                {'name': name, 'meta': module.checkpoint_meta()}
+                for name, module in modules
+            ]
+            engram_shards = None
+        payload = {
             'model': self._model.state_dict(),
-            'optimizer': self._optimizer.state_dict() if self._optimizer is not None else None,
-            'scheduler': self._scheduler.state_dict() if self._scheduler is not None else None,
+            'optimizers': {
+                name: opt.state_dict() for name, opt in self._optimizers.items()
+            },
+            'schedulers': {
+                name: sched.state_dict() for name, sched in self._schedulers.items()
+            },
+            # 表本体单独存：默认分片时 rank0 保存全表；sharded_checkpoint
+            # 打开时改为每个 rank 各存各的 engram_shards。
+            'engram': engram_meta,
             'runner': self._runner.state_dict() if self._runner is not None else None,
         }
+        if engram_shards is not None:
+            payload['engram_shards'] = engram_shards
+            payload['engram_world_size'] = (
+                modules[0][1].world_size if modules else 1
+            )
+        return payload
 
     def load_state_payload(self, payload):
         '''base.load_checkpoint() 在 setup() 前调用，先缓存、setup 后真正恢复。'''
@@ -443,17 +602,147 @@ class PretrainPipeline(BasicPipeline):
             self._apply_payload(payload)
 
     def _apply_payload(self, payload):
+        engram_metas = {
+            item.get('name'): item.get('meta')
+            for item in (payload.get('engram') or [])
+        }
+        engram_shards = {
+            item.get('name'): item.get('shard')
+            for item in (payload.get('engram_shards') or [])
+        }
         if payload.get('model') is not None:
-            self._model.load_state_dict(payload['model'])
-        if self._optimizer is not None and payload.get('optimizer') is not None:
+            state = payload['model']
+            table_names = set(engram_metas) | set(engram_shards)
+            if table_names:
+                # 表的形状随分片（world_size）变化，不能直接 load_state_dict；
+                # 其余参数照常加载，表稍后从 engram metadata/shard 恢复。
+                prefixes = tuple(f'{name}.tables' for name in table_names)
+                state = {
+                    key: value for key, value in state.items()
+                    if not key.startswith(prefixes)
+                }
+            self._model.load_state_dict(state, strict=False)
+            self._restore_engram_tables(engram_metas, engram_shards)
+
+        optimizers = payload.get('optimizers')
+        if optimizers is not None:
+            for name, state in optimizers.items():
+                if name in self._optimizers:
+                    self._optimizers[name].load_state_dict(state)
+        elif payload.get('optimizer') is not None and self._optimizer is not None:
+            # 旧版 checkpoint（单优化器）。
             self._optimizer.load_state_dict(payload['optimizer'])
-        if self._scheduler is not None and payload.get('scheduler') is not None:
+
+        schedulers = payload.get('schedulers')
+        if schedulers is not None:
+            for name, state in schedulers.items():
+                if name in self._schedulers:
+                    self._schedulers[name].load_state_dict(state)
+        elif payload.get('scheduler') is not None and self._scheduler is not None:
             self._scheduler.load_state_dict(payload['scheduler'])
+
         if payload.get('runner') is not None:
             self._pending_runner_state = payload['runner']
             if self._runner is not None:
                 self._runner.load_state_dict(self._pending_runner_state)
                 self._pending_runner_state = None
+
+    def _restore_engram_tables(self, engram_metas: Dict[str, Optional[dict]],
+                              engram_shards: Optional[Dict[str, Optional[dict]]] = None):
+        '''从 checkpoint 恢复（分片）表。
+
+        单进程：metadata 里有 rank0 保存的全表，直接 ``import_tables``。
+        多进程分片：默认只有 rank0 的 metadata 带全表，rank0 把全表 broadcast，
+        各 rank 再切自己的分片，因此 checkpoint 与 world_size 无关。
+        ``sharded_checkpoint`` 打开时每个 rank 各自保存了本地分片，直接
+        ``load_checkpoint_shard``（要求 world size 一致）。
+        '''
+        modules = dict(self._engram_modules())
+        shards = engram_shards or {}
+        try:
+            import torch.distributed as dist
+        except ImportError:
+            dist = None
+        distributed = (
+            dist is not None and dist.is_available() and dist.is_initialized()
+            and dist.get_world_size() > 1
+        )
+        for name, module in modules.items():
+            shard = shards.get(name)
+            if shard is not None:
+                module.load_checkpoint_shard(shard)
+                continue
+            meta = engram_metas.get(name)
+            if distributed and module.is_sharded:
+                if dist.get_rank() == 0:
+                    if meta is None or meta.get('tables') is None:
+                        raise RuntimeError(
+                            f'engram {name!r}: rank0 checkpoint has no table metadata'
+                        )
+                    full = meta['tables'].to(module.tables.device)
+                else:
+                    full = torch.empty(
+                        (module.global_num_tables, module.config.table_size,
+                         module.config.head_dim),
+                        dtype=module.tables.dtype, device=module.tables.device,
+                    )
+                dist.broadcast(full, src=0)
+                module.import_tables(full)
+            elif meta is not None:
+                module.load_checkpoint_meta(meta)
+
+    def _sync_engram_tables(self):
+        '''为分片保存/加载做准备：让每个 rank 的表内容一致（无 dist 时不动）。
+
+        默认 checkpoint 由 rank0 写全表；若各 rank 的表在训练中被不同步地
+        加载/更新，这里用 rank0 的副本覆盖全组。单进程直接 export/import 一次，
+        用于验证取表路径可用。
+        '''
+        modules = self._engram_modules()
+        if not modules:
+            return
+        try:
+            import torch.distributed as dist
+        except ImportError:
+            dist = None
+        if not (dist is not None and dist.is_available() and dist.is_initialized()
+                and dist.get_world_size() > 1):
+            for _, module in modules:
+                if hasattr(module, 'export_tables'):
+                    module.import_tables(module.export_tables())
+            return
+        for _, module in modules:
+            if not hasattr(module, 'export_tables'):
+                continue
+            if dist.get_rank() == 0:
+                full = module.export_tables()
+            else:
+                full = torch.empty(
+                    (module.global_num_tables, module.config.table_size,
+                     module.config.head_dim),
+                    dtype=module.tables.dtype, device=module.tables.device,
+                )
+            dist.broadcast(full, src=0)
+            module.import_tables(full)
+
+    def save_checkpoint(self, path: str) -> None:
+        '''保存 checkpoint；分片时文件名追加 ``.rank{rank}`` 避免互相覆盖。
+
+        ``sharded_checkpoint`` 路径不做任何 gather：每个 rank 只序列化自己的
+        表分片；默认路径仍由 ``checkpoint_meta()`` 在 rank0 汇成全表。
+        '''
+        if self._config.sharded_checkpoint:
+            try:
+                import torch.distributed as dist
+                if dist.is_available() and dist.is_initialized():
+                    path = f'{path}.rank{dist.get_rank()}.pt'
+            except ImportError:
+                pass
+        super().save_checkpoint(path)
+
+    def load_checkpoint(self, path: str, strict: bool = True) -> None:
+        super().load_checkpoint(path, strict=strict)
+        self._sync_engram_tables()
 
     # ------------------------------------------------------------ train（自动续训）
     def train(

@@ -1,5 +1,6 @@
 from codon import *
 from codon.block.transformer import TransformerDenseDecoder
+from codon.block.engram import Engram, EngramConfig, share_engram_indices
 from codon.block.embedding   import RotaryEmbedding
 from codon.utils.tokens      import PackedTokenizer
 from codon.model.cache       import ModelCache, build_cache
@@ -33,7 +34,10 @@ class MotifA1(CausalLanguageModel):
         num_heads: int = 8,
         num_kv_heads: int = 2,
         dropout: float = 0.1,
-        tie_weights: bool = True
+        tie_weights: bool = True,
+        engram_layers: Optional[List[int]] = None,
+        engram_config: Optional[EngramConfig] = None,
+        engram_kwargs: Optional[dict] = None,
     ):
         super().__init__()
         self.vocab_size = vocab_size
@@ -62,8 +66,23 @@ class MotifA1(CausalLanguageModel):
 
         if tie_weights:
             self.proj_out.weight = self.token_emb.weight
-        
+
         self.apply(self._init_weights)
+
+        # Engram 在 backbone 初始化之后再建：避免 self.apply(_init_weights)
+        # 覆盖它的零初始化（W_V/conv）和自定义表初始化。
+        self.engram_layers = [int(i) for i in (engram_layers or [])]
+        self.engrams = nn.ModuleDict()
+        for index in self.engram_layers:
+            if not 0 <= index < num_layers:
+                raise ValueError(
+                    f'engram_layers index {index} out of range [0, {num_layers})'
+                )
+            config = engram_config or EngramConfig(
+                vocab_size=vocab_size, hidden_size=model_dim,
+                **(engram_kwargs or {}),
+            )
+            self.engrams[str(index)] = Engram(config)
     
     def _init_weights(self, module):
         std = 0.02
@@ -146,10 +165,35 @@ class MotifA1(CausalLanguageModel):
         mask: torch.Tensor = None,
         start_pos: Union[int, torch.Tensor] = 0,
         past_key_values: Optional[ModelCache] = None,
-        output_attentions: bool = False
+        output_attentions: bool = False,
+        document_ids: Optional[torch.Tensor] = None,
     ) -> CausalLanguageModelOutput:
         x = self.token_emb(input_ids)
         x = self.dropout(x)
+
+        # Layers with identically-configured Engrams share one hash pass.
+        shared_indices = None
+        if len(self.engrams) > 1:
+            try:
+                shared_indices = share_engram_indices(
+                    list(self.engrams.values()),
+                    input_ids,
+                    document_ids=document_ids,
+                )
+            except ValueError:
+                shared_indices = None
+
+        # Offloaded Engrams can start their CPU->GPU prefetch before the layer
+        # stack runs, overlapping the copies with earlier layers' compute.
+        prefetched = {}
+        for pos, engram in self.engrams.items():
+            if engram.is_offloaded and engram.config.auto_prefetch:
+                prefetch_ids = (
+                    shared_indices
+                    if shared_indices is not None
+                    else engram.prefetch_indices(input_ids, document_ids=document_ids)
+                )
+                prefetched[pos] = engram.prefetch_embeddings(prefetch_ids)
 
         all_attentions = [] if output_attentions else None
         aux_loss = None
@@ -171,7 +215,17 @@ class MotifA1(CausalLanguageModel):
             )
             
             x = out.output
-            
+
+            engram = self.engrams[str(i)] if str(i) in self.engrams else None
+            if engram is not None:
+                x = engram(
+                    hidden_states=x,
+                    input_ids=None if shared_indices is not None else input_ids,
+                    indices=shared_indices,
+                    document_ids=document_ids,
+                    memory=prefetched.get(str(i)),
+                ).hidden_states
+
             if output_attentions:
                 all_attentions.append(out.attention_weights)
             

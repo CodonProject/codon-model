@@ -7,15 +7,6 @@ from .math import angle_diff, solve_3x3, l2_hys_normalize
 
 from .attention import AttentionOutput, apply_attention
 from .value_residual import ValueResidualState
-# int8 kernel 已迁到 `codon.qat.int8`；保留这里的旧路径（`HAS_TRITON_INT8` 别名不变）。
-from codon.qat.int8 import (
-    HAS_TRITON as HAS_TRITON_INT8,
-    dequantize,
-    int8_gemm,
-    quantize_per_channel,
-    quantize_per_token,
-    w8a8_linear,
-)
 from .bio import (
     anti_hebbian_update,
     bcm_update,
@@ -60,6 +51,12 @@ from .clustering import (
     compute_kmeans,
     compute_peak_clustering,
 )
+from .engram import (
+    apply_token_compression,
+    build_ngram_indices,
+    lookup_ngram_embeddings,
+    make_ngram_salts,
+)
 
 __all__ = [
     # tensor_utils
@@ -85,13 +82,6 @@ __all__ = [
     'apply_attention',
     # value_residual
     'ValueResidualState',
-    # int8
-    'HAS_TRITON_INT8',
-    'quantize_per_token',
-    'quantize_per_channel',
-    'dequantize',
-    'int8_gemm',
-    'w8a8_linear',
     # bio
     'anti_hebbian_update',
     'bcm_update',
@@ -137,4 +127,9 @@ __all__ = [
     'compute_dbscan',
     'compute_kmeans',
     'compute_peak_clustering',
+    # engram
+    'apply_token_compression',
+    'build_ngram_indices',
+    'lookup_ngram_embeddings',
+    'make_ngram_salts',
 ]
