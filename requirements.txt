@@ -1,0 +1,17 @@
+# core
+torch
+torchvision
+transformers
+tokenizers
+
+# dataset
+pandas
+numpy
+pillow
+
+# service
+fastapi
+uvicorn
+
+# utils
+psutil

@@ -1,0 +1,662 @@
+from codon import *
+from codon.config import field, configclass
+from codon.pipeline.base import (
+    BasicPipeline, move_to_device, select_model_kwargs,
+    slice_batch_value, split_chunk_slices,
+)
+from codon.pipeline.callback import Callback
+from codon.pipeline.callbacks import AutoCheckpoint, ProgressBar
+from codon.model.types.language import CausalLanguageModel, CausalLanguageModelOutput
+from codon.optim import build_adamw
+from codon.utils.tokens import PackedTokenizer
+from codon.utils.media import modal_config
+
+from typing import Any, Dict, List, Optional, Union
+from tqdm import tqdm
+
+
+_LoraTarget = Union[str, type, List[Union[str, type]]]
+
+@configclass
+class LoRAConfig:
+    '''LoRA injection config internalised by SFTPipeline; when enabled, setup() injects it and freezes the backbone.'''
+    enabled: bool = field(default=True)
+    target: str = field(default='all-linear')                     # 'all-linear' | 'attn' | 'mlp' | 'expert' | 'qkv'
+    target_modules: Optional[_LoraTarget] = field(default=None)   # explicit target override: type / name / family (may be a list)
+    include: Optional[List[str]] = field(default=None)            # module path must contain one of these fragments to be injected
+    exclude: Optional[List[str]] = field(default_factory=lambda: ['proj_out', 'moe.gate'])  # skip when a fragment matches
+    module_exclude: Optional[List[Any]] = field(default=None)     # exclude whole modules by path substring / type / nn.Module instance
+    r: int = field(default=8)
+    lora_alpha: int = field(default=16)
+    lora_dropout: float = field(default=0.05)
+    gate: bool = field(default=False)
+    dora: bool = field(default=False)
+    gradient_checkpointing: bool = field(default=False)
+    lr_multiplier: float = field(default=1.0)        # LoRA parameter LR multiplier (>1 adapts faster, may be <1)
+    weight_decay: Optional[float] = field(default=None)  # None = inherit SFTConfig.weight_decay
+    save_merged: bool = field(default=False)         # additionally export merged full weights at stage/final (besides the adapter)
+
+
+@configclass
+class SFTConfig:
+    compiled: bool = field(default=False)           # the SFT reference script does not compile, so off by default
+    # Compile only "forward + shifted CE/aux loss + backward", the SFT twin of PretrainConfig.compile_step:
+    # A1 8L, B=2, L=1024, bf16: 93.2 ms -> 54.6 ms/step (~1.7x), first compile ~3 s.
+    compile_step: bool = field(default=False)
+    compile_mode: str = field(default='default')     # 'default' | 'reduce-overhead' | 'max-autotune'
+
+    # ---- optimizer ----
+    learning_rate: float = field(default=5e-5)
+    weight_decay: float = field(default=0.01)
+    # Fused AdamW (2.8x per step on CUDA); None = auto, falls back on failure.
+    optimizer_fused: Optional[bool] = field(default=None)
+    # Gradient accumulation: micro-batches along dim 0, step once after n backwards.
+    grad_accum_steps: int = field(default=1)
+    warmup_steps: int = field(default=100)
+    lr_min_ratio: float = field(default=0.1)        # cosine floor = lr_min_ratio * peak
+    grad_clip_norm: float = field(default=1.0)
+
+    # ---- checkpoints (internalised) ----
+    ckpt_dir: str = field(default='./sft_ckpt')
+    save_every_steps: int = field(default=2000)
+    keep_last: int = field(default=3)
+
+    # ---- progress bar ----
+    use_progress: bool = field(default=True)
+
+    # ---- chat probe (run_chat_turn) ----
+    probe_prompts: List[str] = field(default_factory=lambda: [
+        '用一句话解释什么是注意力机制。',
+        'Translate to English: 今天天气真好。',
+        'Write a haiku about the ocean.',
+    ])
+    probe_every_steps: int = field(default=2000)
+    probe_max_new_tokens: int = field(default=128)
+    probe_temperature: float = field(default=0.8)
+
+    # ---- LoRA adapters ----
+    # True = default LoRAConfig; False/None = plain full-parameter SFT; a LoRAConfig(...) customises it.
+    lora: Optional[Union[LoRAConfig, bool]] = field(default=None)
+    aux_weight: float = field(default=1.0)             # loss = CE + aux_weight * aux_loss (1.0 keeps the previous behaviour)
+
+    # ---- dataset declaration (stage internalisation): without stages the pipeline builds them via build_sft_stages ----
+    stage_specs: List[Dict[str, Any]] = field(default_factory=list)  # [{name, folder, epochs, ckpt}, ...]
+    pad_length: int = field(default=2048)
+    batch_size: int = field(default=8)
+    dataset_cls: Optional[type] = field(default=None)                # None = CodonSFT (default); pass MotifSFT explicitly for the old behaviour
+    dataset_kwargs: Dict[str, Any] = field(default_factory=dict)     # forwarded to the dataset class: two_turn_prob/three_turn_prob/system_prompts/pattern/recursive/seed
+
+
+def _coerce_lora_config(lora: Any) -> Optional[LoRAConfig]:
+    '''Normalise SFTConfig.lora (bool / LoRAConfig / None) into Optional[LoRAConfig].'''
+    if lora is None or lora is False:
+        return None
+    if lora is True:
+        return LoRAConfig()          # enabled defaults to True
+    if isinstance(lora, LoRAConfig):
+        return lora
+    raise TypeError(
+        f'SFTConfig.lora must be bool or a LoRAConfig instance, got {type(lora).__name__}')
+
+
+@dataclass
+class SFTStage:
+    name: str
+    dataset: Any                    # MotifSFT (__getitem__ returns a pre-batched dict)
+    epochs: int = 1
+    ckpt: Optional[str] = None      # save_pretrained to this path at stage end
+
+
+def build_sft_stages(stage_specs, tokenizer, pad_length, batch_size, dataset_cls=None,
+                     patch_size=None, audio_pool_stride=None, **ds_kwargs):
+    '''stage_specs: [{name, folder, epochs, ckpt}, ...] -> List[SFTStage]
+    dataset_cls: dataset class, defaults to codon.utils.data.sft.CodonSFT (auto-detects MotifSFT rows /
+    session / messages / parquet mixed formats); pass codon.motif.data.MotifSFT explicitly for the old behaviour.
+
+    patch_size / audio_pool_stride: expansion params for multimodal placeholders (usually derived by the pipeline,
+    16 / 8 for chord). Injected only when the dataset class declares both parameters; custom datasets are untouched.
+    '''
+    from codon.data.sft import CodonSFT
+    cls = dataset_cls or CodonSFT
+
+    optional = {}
+    if patch_size is not None:
+        optional['patch_size'] = patch_size
+    if audio_pool_stride is not None:
+        optional['audio_pool_stride'] = audio_pool_stride
+    if optional:
+        accepted = _accepted_init_params(cls)
+        for key, value in optional.items():
+            if accepted is None or key in accepted:
+                ds_kwargs.setdefault(key, value)
+
+    stages = []
+    for s in stage_specs:
+        ds = cls(
+            folder=s['folder'],
+            tokenizer=tokenizer,
+            pad_length=pad_length,
+            batch_size=batch_size,
+            **ds_kwargs,
+        )
+        stages.append(SFTStage(
+            name=s['name'],
+            dataset=ds,
+            epochs=s.get('epochs', 1),
+            ckpt=s.get('ckpt'),
+        ))
+    return stages
+
+
+def _accepted_init_params(cls) -> Optional[set]:
+    '''Parameter names the dataset ``__init__`` accepts; None when it takes ``**kwargs`` or is not inspectable.'''
+    import inspect
+    try:
+        params = inspect.signature(cls.__init__).parameters
+    except (TypeError, ValueError):
+        return None
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return None
+    return set(params)
+
+
+class _ProgressBar(ProgressBar):
+    '''SFT progress bar: shows the current stage name.'''
+
+    def __init__(self, pipeline):
+        super().__init__(pipeline, desc='SFT Training')
+
+    def _postfix(self, pipeline, metrics):
+        return {'Stage': getattr(pipeline.current_stage, 'name', '?')}
+
+
+class _AutoCheckpoint(AutoCheckpoint):
+    '''Periodic last.pt + save_pretrained at stage end + final on success + emergency save on interrupt/crash.'''
+
+    def __init__(self, pipeline, directory, every_steps, keep_last=3):
+        super().__init__(pipeline, directory, every_steps, keep_last=keep_last)
+        self._stage_epoch_count = 0
+
+    def _save_stage_ckpt(self, pipeline):
+        '''All epochs of a stage finished -> export that stage's weights (the reference script's save_pretrained).'''
+        stage = pipeline.current_stage
+        if stage is None or not stage.ckpt:
+            return
+        try:
+            pipeline.save_stage(stage)
+            tqdm.write(f'[*] Stage [{stage.name}] saved -> {stage.ckpt}')
+        except Exception as e:
+            tqdm.write(f'[!] Failed to save stage ckpt {stage.ckpt}: {e}')
+
+    def on_epoch_end(self, pipeline):
+        stage = pipeline.current_stage
+        if stage is None:
+            return
+        self._stage_epoch_count += 1
+        if self._stage_epoch_count >= stage.epochs:
+            self._save_stage_ckpt(pipeline)
+            self._stage_epoch_count = 0
+
+
+class _ChatProbe(Callback):
+    '''Run run_chat_turn for each entry of probe_prompts (the reference script's Chat Probe).'''
+
+    def __init__(self, pipeline, prompts, every_steps, max_new_tokens, temperature):
+        self.pipeline = pipeline
+        self.prompts = list(prompts) if prompts else []
+        self.every = every_steps
+        self.max_new_tokens = max_new_tokens
+        self.temperature = temperature
+
+    def _run(self):
+        if not self.prompts:
+            return
+        from codon.kit.train import run_chat_turn
+        step = self.pipeline.state.global_step
+        tqdm.write(f'\n===== [Chat Probe @ step {step}] =====')
+        for prompt in self.prompts:
+            try:
+                run_chat_turn(
+                    self.pipeline.model,
+                    self.pipeline._tokenizer,
+                    self.pipeline.device,
+                    step=step,
+                    user_prompt=prompt,
+                    max_new_tokens=self.max_new_tokens,
+                    temperature=self.temperature,
+                )
+            except Exception as e:
+                tqdm.write(f'[!] Chat probe failed for {prompt!r}: {e}')
+        tqdm.write('=' * 56)
+
+    def on_train_start(self, pipeline):
+        self._run()                                   # run once at start (including after resume)
+
+    def on_step_end(self, pipeline, metrics):
+        if self.every and pipeline.state.global_step % self.every == 0:
+            self._run()
+
+
+class SFTPipeline(BasicPipeline):
+    def __init__(
+        self,
+        model: CausalLanguageModel,
+        tokenizer: PackedTokenizer,
+        stages: Optional[List[SFTStage]] = None,
+        config: SFTConfig = None,
+        device=None,
+        callbacks=None,
+        seed=None,
+    ):
+        # stage internalisation: when stages are omitted, build them from SFTConfig.stage_specs/pad_length/batch_size,
+        # keeping explicit stages + config calls fully compatible.
+        if config is None:
+            raise ValueError('SFTPipeline requires config=SFTConfig(...).')
+        device = model.device if not device else device
+        super().__init__(device, callbacks, seed)
+        self.callbacks = list(self.callbacks)
+
+        self._model = model
+        self._model_compiled: Optional[CausalLanguageModel] = (
+            torch.compile(self._model, dynamic=True) if config.compiled else None
+        )
+        self._tokenizer = tokenizer
+        self._config = config
+        self._stages: List[SFTStage] = (
+            list(stages) if stages is not None else self._build_stages_from_config()
+        )
+        self._current_stage: Optional[SFTStage] = None
+
+        # ---- LoRA adapter state (lora accepts True/False/LoRAConfig, normalised) ----
+        self._lora_cfg: Optional[LoRAConfig] = _coerce_lora_config(config.lora)
+        self._lora_active: bool = bool(self._lora_cfg is not None and self._lora_cfg.enabled)
+        self._aux_weight: float = config.aux_weight if config is not None else 1.0
+
+        self._total_steps: int = 0
+        self._optimizer = None
+        self._scheduler = None
+        self._step_fn = None                            # lazy compile_step wrapper
+        self._trainable_params: List[Any] = []          # clip_grad_norm_ touches trainable params only
+
+        # resume: base load_checkpoint runs before setup(), so buffer the payload
+        self._pending_payload: Optional[Dict[str, Any]] = None
+
+        # ---- inject built-in callbacks ----
+        self._progress_cb = None
+        self._ckpt_cb = None
+        self._probe_cb = None
+        if config.use_progress:
+            self._progress_cb = _ProgressBar(pipeline=self)
+            self.callbacks.append(self._progress_cb)
+        if config.save_every_steps:
+            self._ckpt_cb = _AutoCheckpoint(
+                pipeline=self, directory=config.ckpt_dir,
+                every_steps=config.save_every_steps, keep_last=config.keep_last,
+            )
+            self.callbacks.append(self._ckpt_cb)
+        if config.probe_every_steps:
+            self._probe_cb = _ChatProbe(
+                pipeline=self, prompts=config.probe_prompts,
+                every_steps=config.probe_every_steps,
+                max_new_tokens=config.probe_max_new_tokens,
+                temperature=config.probe_temperature,
+            )
+            self.callbacks.append(self._probe_cb)
+
+    def _build_stages_from_config(self) -> List[SFTStage]:
+        '''Build dataset stages from SFTConfig.stage_specs / pad_length / batch_size / dataset_kwargs.'''
+        cfg = self._config
+        specs = list(cfg.stage_specs or [])
+        if not specs:
+            raise ValueError(
+                'SFTPipeline needs explicit stages=... or stage_specs in SFTConfig '
+                '(e.g. [{"name","folder","epochs","ckpt"}]) to build datasets automatically.')
+        ds_kwargs = dict(cfg.dataset_kwargs or {})
+        # multimodal placeholder params derived from the model (chord: patch 16 / audio pool 8); dataset_kwargs wins
+        patch_size, audio_pool_stride, _ = modal_config(self._model)
+        return build_sft_stages(
+            specs, self._tokenizer,
+            pad_length=cfg.pad_length, batch_size=cfg.batch_size,
+            dataset_cls=cfg.dataset_cls,
+            patch_size=patch_size, audio_pool_stride=audio_pool_stride,
+            **ds_kwargs,
+        )
+
+    @property
+    def model(self) -> CausalLanguageModel:
+        return self._model_compiled if self._model_compiled is not None else self._model
+
+    @property
+    def current_stage(self) -> Optional[SFTStage]:
+        return self._current_stage
+
+    @property
+    def total_steps(self) -> int:
+        return self._total_steps
+
+    @property
+    def current_lr(self) -> float:
+        return self._scheduler.get_last_lr()[0] if self._scheduler is not None else 0.0
+
+    def optimizers(self):
+        return {'main': self._optimizer} if self._optimizer is not None else {}
+
+    def _assemble_lora(self) -> None:
+        '''Inject LoRA per LoRAConfig and freeze the backbone. Idempotent: if already injected, only freeze + consistency note.'''
+        from codon.utils.lora import has_lora, count_lora
+        cfg = self._lora_cfg
+        if not has_lora(self._model):
+            # loading base weights is model-assembly work done outside the pipeline; this only injects
+            self._model = self._model.to(self.device)
+            tm = cfg.target_modules if cfg.target_modules is not None else cfg.target
+            self._model.inject_lora(
+                tm,
+                include=cfg.include,
+                exclude=cfg.exclude,
+                module_exclude=cfg.module_exclude,
+                r=cfg.r,
+                lora_alpha=cfg.lora_alpha,
+                lora_dropout=cfg.lora_dropout,
+                gate=cfg.gate,
+                dora=cfg.dora,
+                gradient_checkpointing=cfg.gradient_checkpointing,
+            )
+        self._model.freeze_backbone()   # idempotent: freeze the backbone, unfreeze lora_/dora_ params
+        stats = count_lora(self._model)
+        print(f'[*] LoRA assembly: {stats["injected_modules"]} modules, '
+              f'trainable {stats["trainable_params"]:,} params '
+              f'(lora {stats["lora_params"]:,}), rank={stats["ranks"]}')
+
+    def setup(self):
+        if self._lora_active:
+            self._assemble_lora()
+        self._model = self._model.to(self.device)
+        # total steps = sum over stages of len(dataset) * epochs (needed to build the scheduler)
+        self._total_steps = sum(len(s.dataset) * s.epochs for s in self._stages)
+        self._build_optimizer_and_scheduler()
+        self._trainable_params = [p for p in self._model.parameters() if p.requires_grad]
+
+        if self._pending_payload is not None:
+            self._apply_payload(self._pending_payload)
+            self._pending_payload = None
+
+        # process-level safety save (SIGTERM / kill / atexit after a crash)
+        try:
+            from codon.utils.lifecycle import exit_manager
+            exit_manager.register(self._exit_safety_save)
+        except Exception:
+            pass
+
+        # calling setup() then train() must not re-initialise (rebuild optimizers / re-register safety save)
+        self._setup_done = True
+
+    def _build_optimizer_and_scheduler(self):
+        cfg = self._config
+        total = self._total_steps
+        warmup = max(1, min(cfg.warmup_steps, total - 1)) if total > 1 else 1
+        eta_min = cfg.lr_min_ratio * cfg.learning_rate
+
+        # 1-D params such as bias / LayerNorm get no weight decay; LoRA params use their own lr_multiplier / weight_decay
+        lora_mult = self._lora_cfg.lr_multiplier if self._lora_active else 1.0
+        lora_wd = cfg.weight_decay
+        if self._lora_active and self._lora_cfg.weight_decay is not None:
+            lora_wd = self._lora_cfg.weight_decay
+
+        decay_main, decay_lora, no_decay_main, no_decay_lora = [], [], [], []
+        for name, param in self._model.named_parameters():
+            if not param.requires_grad:
+                continue
+            is_lora = ('lora_' in name or 'dora_' in name)
+            one_d = (param.ndim <= 1 or 'norm' in name.lower())
+            bucket = (no_decay_lora if is_lora else no_decay_main) if one_d else (decay_lora if is_lora else decay_main)
+            bucket.append(param)
+
+        param_groups = []
+        if decay_main:
+            param_groups.append({'params': decay_main, 'weight_decay': cfg.weight_decay, 'lr': cfg.learning_rate})
+        if decay_lora:
+            param_groups.append({'params': decay_lora, 'weight_decay': lora_wd, 'lr': cfg.learning_rate * lora_mult})
+        if no_decay_main:
+            param_groups.append({'params': no_decay_main, 'weight_decay': 0.0, 'lr': cfg.learning_rate})
+        if no_decay_lora:
+            param_groups.append({'params': no_decay_lora, 'weight_decay': 0.0, 'lr': cfg.learning_rate * lora_mult})
+        if not param_groups:
+            raise RuntimeError('No trainable parameters: the backbone is frozen and no LoRA was injected. Check LoRAConfig / freeze state.')
+
+        self._optimizer = build_adamw(
+            param_groups,
+            lr=cfg.learning_rate,
+            betas=(0.9, 0.999),
+            eps=1e-8,
+            weight_decay=cfg.weight_decay,
+            fused=getattr(cfg, 'optimizer_fused', None),
+        )
+
+        warmup_sched = torch.optim.lr_scheduler.LinearLR(
+            self._optimizer,
+            start_factor=1e-8 / cfg.learning_rate,
+            end_factor=1.0,
+            total_iters=warmup,
+        )
+        cosine_sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+            self._optimizer,
+            T_max=max(1, total - warmup),
+            eta_min=eta_min,
+        )
+        self._scheduler = torch.optim.lr_scheduler.SequentialLR(
+            self._optimizer,
+            schedulers=[warmup_sched, cosine_sched],
+            milestones=[warmup],
+        )
+
+    @staticmethod
+    def _epoch_to_stage_pos(epoch: int, stages: List[SFTStage]):
+        '''Global epoch index -> (stage_idx, epoch_idx), used to skip finished stages when resuming.'''
+        acc = 0
+        for si, stage in enumerate(stages):
+            for ei in range(stage.epochs):
+                if acc == epoch:
+                    return si, ei
+                acc += 1
+        return len(stages) - 1, stages[-1].epochs
+
+    def iterate_epochs(self, dataset):
+        '''Yield each stage's dataset one stage and one epoch at a time (each item is a batch).'''
+        start_si, start_ei = self._epoch_to_stage_pos(self.state.epoch, self._stages)
+        for si in range(start_si, len(self._stages)):
+            stage = self._stages[si]
+            start = start_ei if si == start_si else 0
+            for _ in range(start, stage.epochs):
+                self._current_stage = stage
+                yield stage.dataset
+        # if num_epochs exceeds the total stage epochs, start over (infinite loop)
+        while True:
+            for stage in self._stages:
+                for _ in range(stage.epochs):
+                    self._current_stage = stage
+                    yield stage.dataset
+
+    def _fwd_loss_bwd(self, model_kwargs, labels, loss_scale: float = 1.0):
+        '''Forward + shifted CE/aux loss + backward; the whole function is compiled when ``compile_step`` is on.
+
+        ``loss_scale`` serves gradient accumulation (backward scaled by this micro-batch's valid-token share),
+        the returned CE stays unscaled so logging can weight by token count.
+        '''
+        with torch.autocast(device_type=self.device.type, dtype=self._amp_dtype()):
+            output: CausalLanguageModelOutput = self.model(**model_kwargs)
+            # same as the reference script: cross-entropy after shifting
+            shift_logits = output.logits[:, :-1, :].reshape(-1, output.logits.size(-1))
+            shift_labels = labels[:, 1:].reshape(-1)
+            loss = F.cross_entropy(shift_logits, shift_labels)
+            if output.aux_loss is not None:
+                loss = loss + self._aux_weight * output.aux_loss
+            (loss * loss_scale).backward()
+        return loss
+
+    def _get_step_fn(self):
+        '''Lazily built (compiled on the first train_step so setup does not wait).'''
+        if self._step_fn is None:
+            if getattr(self._config, 'compile_step', False):
+                self._step_fn = torch.compile(
+                    self._fwd_loss_bwd, dynamic=False,
+                    mode=getattr(self._config, 'compile_mode', 'default'))
+            else:
+                self._step_fn = self._fwd_loss_bwd
+        return self._step_fn
+
+    def train_step(self, batch):
+        labels = batch['labels'].to(self.device)
+
+        # multimodal batch fields (images / audios / *_patch_indices / attention_mask) pass through by forward signature;
+        # text batches only yield input_ids (+ mask); custom models never see a TypeError from multimodal fields.
+        model_kwargs = {
+            key: move_to_device(value, self.device)
+            for key, value in select_model_kwargs(self.model, batch).items()
+        }
+
+        self._optimizer.zero_grad(set_to_none=True)
+
+        # ---- gradient accumulation: micro-batches along dim 0, one step after n backwards ----
+        # scale each micro-batch loss by valid tokens of the micro-batch / of the batch before backward (after the shift,
+        # the shifted labels are what CE counts; this matches one big batch).
+        accum = max(1, int(getattr(self._config, 'grad_accum_steps', 1) or 1))
+        batch_size = labels.shape[0]
+        total_valid = int((labels[:, 1:] != -100).sum().item())
+        total_loss, total_tokens = 0.0, 0
+        for chunk in split_chunk_slices(batch_size, accum):
+            chunk_kwargs = {k: slice_batch_value(v, chunk, batch_size)
+                            for k, v in model_kwargs.items()}
+            chunk_labels = labels[chunk]
+            n_tok = int((chunk_labels[:, 1:] != -100).sum().item())
+            scale = n_tok / total_valid if total_valid > 0 else 1.0
+            loss = self._get_step_fn()(chunk_kwargs, chunk_labels, scale)
+            total_loss += float(loss.detach().float()) * n_tok
+            total_tokens += n_tok
+
+        if self._config.grad_clip_norm and self._config.grad_clip_norm > 0:
+            trainable = self._trainable_params or [
+                p for p in self._model.parameters() if p.requires_grad]
+            if trainable:
+                torch.nn.utils.clip_grad_norm_(trainable, self._config.grad_clip_norm)
+        self._optimizer.step()
+        self._scheduler.step()
+
+        return {
+            'loss/train': total_loss / max(total_tokens, 1),
+            'lr': self.current_lr,
+        }
+
+    def _lora_spec(self) -> Dict[str, Any]:
+        '''Serialise the LoRA injection config, stored with the adapter for consistency checks.'''
+        cfg = self._lora_cfg if self._lora_active else None
+        if cfg is None:
+            return {}
+        tm = cfg.target_modules if cfg.target_modules is not None else cfg.target
+        items = tm if isinstance(tm, (list, tuple)) else [tm]
+        return {
+            'target': [t.__name__ if isinstance(t, type) else str(t) for t in items],
+            'include': list(cfg.include or []),
+            'exclude': list(cfg.exclude or []),
+            'module_exclude': [t.__name__ if isinstance(t, type) else str(t)
+                               for t in (cfg.module_exclude or [])],
+            'r': cfg.r, 'lora_alpha': cfg.lora_alpha,
+            'gate': cfg.gate, 'dora': cfg.dora,
+        }
+
+    def state_payload(self):
+        if self._lora_active:
+            from codon.utils.lora import get_lora_state_dict
+            return {
+                'adapter': get_lora_state_dict(self._model),
+                'lora_spec': self._lora_spec(),
+                'optimizer': self._optimizer.state_dict() if self._optimizer is not None else None,
+                'scheduler': self._scheduler.state_dict() if self._scheduler is not None else None,
+            }
+        return {
+            'model': self._model.state_dict(),
+            'optimizer': self._optimizer.state_dict() if self._optimizer is not None else None,
+            'scheduler': self._scheduler.state_dict() if self._scheduler is not None else None,
+        }
+
+    def load_state_payload(self, payload):
+        '''base.load_checkpoint() runs before setup(), so buffer here and restore after setup.'''
+        self._pending_payload = payload
+        if self._setup_done:
+            self._apply_payload(payload)
+
+    def _apply_payload(self, payload):
+        adapter = payload.get('adapter')
+        if adapter is not None:
+            from codon.utils.lora import has_lora
+            if not has_lora(self._model):
+                raise RuntimeError(
+                    'The checkpoint is a LoRA adapter but the model has no LoRA injected.'
+                    'Set lora=LoRAConfig(enabled=True, ...) to match the saved config.')
+            cur = self._model.state_dict()
+            missing = [k for k in adapter if k not in cur]
+            if missing:
+                raise RuntimeError(
+                    f'adapter does not match the current model, missing keys {missing[:6]}.'
+                    f'keep the LoRA injection config consistent; saved spec={payload.get("lora_spec")}')
+            self._model.load_state_dict(adapter, strict=False)
+        elif payload.get('model') is not None:
+            self._model.load_state_dict(payload['model'])
+        if self._optimizer is not None and payload.get('optimizer') is not None:
+            self._optimizer.load_state_dict(payload['optimizer'])
+        if self._scheduler is not None and payload.get('scheduler') is not None:
+            self._scheduler.load_state_dict(payload['scheduler'])
+
+    def train(
+        self,
+        dataset: Optional[List[Any]] = None,
+        num_epochs: Optional[int] = None,
+        steps_per_epoch: Optional[int] = None,
+        batch_fn: Optional[Callable[[List[Any]], Iterator[Any]]] = None,
+        use_amp: bool = False,
+        eval_every_epochs: Optional[int] = None,
+        eval_dataset: Optional[List[Any]] = None,
+        resume_from: Optional[str] = None,
+    ) -> Dict[str, float]:
+        # without num_epochs, default to the sum of all stage epochs
+        if num_epochs is None:
+            num_epochs = sum(s.epochs for s in self._stages)
+
+        # internalised checkpointing: auto-load last.pt when resume_from is absent
+        if resume_from is None:
+            auto = os.path.join(self._config.ckpt_dir, 'last.pt')
+            if os.path.exists(auto):
+                resume_from = auto
+                print(f'[*] Auto-resuming from {auto}')
+            else:
+                print(f'[*] No checkpoint at {auto}, starting from scratch.')
+
+        return super().train(
+            dataset if dataset is not None else self._stages,
+            num_epochs=num_epochs,
+            steps_per_epoch=steps_per_epoch,
+            batch_fn=batch_fn,
+            use_amp=use_amp,
+            eval_every_epochs=eval_every_epochs,
+            eval_dataset=eval_dataset,
+            resume_from=resume_from,
+        )
+
+    def save_stage(self, stage: SFTStage) -> None:
+        '''Export weights at stage completion.
+        LoRA mode is adapter-only by default (save_lora); with save_merged=True weights are merged and
+        exported in full to stage.ckpt, then unmerged immediately so training continues uninterrupted.'''
+        if self._lora_active:
+            if self._lora_cfg.save_merged:
+                self._model.merge_lora()
+                try:
+                    self._model.save_pretrained(stage.ckpt)
+                finally:
+                    self._model.unmerge_lora()
+            else:
+                self._model.save_lora(stage.ckpt)
+        else:
+            self._model.save_pretrained(stage.ckpt)
+
+    def teardown(self):
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()

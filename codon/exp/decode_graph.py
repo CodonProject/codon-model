@@ -1,0 +1,166 @@
+'''
+CUDA Graph wrapper for the decode (token-by-token) forward pass.
+
+Why it is needed: at L=1 an eager KDA sublayer takes ~1.56 ms, while the actual FLOPs are only a few microseconds
+-- over 93% is kernel launch / python dispatch. Measured: capturing the same sublayer as a CUDA Graph
+brings it to 0.10 ms per step (**15.5x**).
+
+Preconditions for entering a graph (all required):
+
+1. **Fixed-shape caches**: the KDA/GDN recurrent state (`state` + `conv_state`) is a fixed-size tensor to begin with;
+   the GQA/KV cache must first be cut into a fixed window with `KVLayerCache.enable_static_window()`
+   (`k/v` then return views of the whole capacity, with invalid positions masked by an additive mask);
+2. **No D2H sync and no data-dependent shapes inside the forward**: the MoE decode path now uses fixed-shape dispatch
+   (`MoE._routed_forward_single`, no `argsort`/`bincount`/`.tolist()`);
+3. **Inference only**: weights are frozen during capture; training should stay eager.
+
+Usage::
+
+    caches = model.alloc_cache()
+    graph = DecodeGraph(model, caches)
+    graph.prefill(prompt_hidden_states)              # eager, normal prefill
+    for pos in range(prompt_len, prompt_len + n):
+        ref = model(hidden_states=x_t, past_key_values=caches, embedding_start=pos)  # do not do this
+        out = graph.step(x_t, start_pos=pos)                                        # use this instead
+'''
+from copy import deepcopy
+from typing import Any, Dict, List, Optional, Tuple
+
+import torch
+
+
+def _tensor_slots(cache: Any):
+    '''List the tensor slots of a cache object that can be directly cloned/copy_'d (including list/tuple elements).'''
+    slots = []
+    for name, value in vars(cache).items():
+        if isinstance(value, torch.Tensor):
+            slots.append((cache, name, None, value))
+        elif isinstance(value, (list, tuple)):
+            for i, item in enumerate(value):
+                if isinstance(item, torch.Tensor):
+                    slots.append((cache, name, i, item))
+    return slots
+
+
+def _snapshot(caches) -> List[Tuple[Any, str, Optional[int], torch.Tensor]]:
+    snap = []
+    for block in caches:
+        for cache in block:
+            for owner, name, idx, tensor in _tensor_slots(cache):
+                snap.append((owner, name, idx, tensor.detach().clone()))
+    return snap
+
+
+def _restore(snap) -> None:
+    for owner, name, idx, saved in snap:
+        current = getattr(owner, name)
+        target = current if idx is None else current[idx]
+        if target.shape == saved.shape:
+            target.copy_(saved)
+
+
+class DecodeGraph:
+    '''
+    Single-token forward graph that is lazily captured per `(start position, input shape)`.
+
+    Args:
+        model: a model with a KV cache (`HyperStack` etc.); its signature must accept
+            `hidden_states` / `past_key_values` / `embedding_start`.
+        caches: cache list of the same shape as `model.alloc_cache()`; `KVLayerCache`
+            needs `enable_static_window()` first.
+        warmup: number of warm-up runs before capture (lets the allocator prepare its blocks).
+
+    Notes:
+        The warm-up runs before capture advance the cache state, so building the graph snapshots the cache and
+        restores it in place with `copy_` afterwards (keeping the tensor identities, because the graph references the same buffers).
+    '''
+
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        caches,
+        warmup: int = 2,
+        share_pool: bool = False,
+    ):
+        self.model = model
+        self.caches = caches
+        self.warmup = max(1, int(warmup))
+        self._graphs: Dict[Tuple[int, Tuple[int, ...]], torch.cuda.CUDAGraph] = {}
+        self._inputs: Dict[Tuple[int, Tuple[int, ...]], torch.Tensor] = {}
+        self._outputs: Dict[Tuple[int, Tuple[int, ...]], Any] = {}
+        # One graph per position; with a shared pool every graph reuses the same memory, so memory does not grow linearly with the number of graphs.
+        self._pool = torch.cuda.graph_pool_handle() if share_pool else None
+        self._prepare_static_buffers()
+
+    def _prepare_static_buffers(self) -> None:
+        '''Build lazy buffers such as the static mask before capture (allocations inside the graph go to the graph pool).'''
+        for block in self.caches:
+            for cache in block:
+                if getattr(cache, 'is_static', False):
+                    mask_fn = getattr(cache, 'attention_mask', None)
+                    if mask_fn is not None and int(getattr(cache, 'capacity', 0)) > 0:
+                        mask_fn()
+
+    # ---- cache position ----
+    def _set_position(self, start_pos: int) -> None:
+        for block in self.caches:
+            for cache in block:
+                setter = getattr(cache, 'set_length', None)
+                if setter is not None:
+                    setter(start_pos)
+
+    def _run(self, x: torch.Tensor, start_pos: int):
+        return self.model(
+            hidden_states=x,
+            past_key_values=self.caches,
+            embedding_start=start_pos,
+        )
+
+    # ---- graph construction ----
+    @torch.no_grad()
+    def _capture(self, key, hidden_states: torch.Tensor, start_pos: int) -> None:
+        self._set_position(start_pos)
+        x = hidden_states.detach().clone().contiguous()
+        snap = _snapshot(self.caches)
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(self.warmup):
+                self._run(x, start_pos)
+        torch.cuda.current_stream().wait_stream(stream)
+
+        # Warm-up advanced the cache by warmup steps; graph construction must start from the target state, otherwise the graph reads the
+        # after-warm-up state (and the hard-coded write offsets would be wrong too).
+        self._set_position(start_pos)
+        _restore(snap)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, pool=self._pool):
+            out = self._run(x, start_pos)
+
+        # Construction runs the forward once for real, and the new tensors it writes become new attributes of the cache; roll them back so
+        # that replay recomputes from the target state (the graph references the same buffer addresses).
+        _restore(snap)
+        self._set_position(start_pos)
+        graph.replay()
+
+        self._graphs[key] = graph
+        self._inputs[key] = x
+        self._outputs[key] = out
+
+    # ---- public API ----
+    @torch.no_grad()
+    def step(self, hidden_states: torch.Tensor, start_pos: int):
+        '''Run one decode step (captures the graph on first encounter of this position), returning this step's output.'''
+        key = (int(start_pos), tuple(hidden_states.shape))
+        self._set_position(start_pos)
+        if key not in self._graphs:
+            self._capture(key, hidden_states, start_pos)
+        x = self._inputs[key]
+        if x.data_ptr() != hidden_states.data_ptr():
+            x.copy_(hidden_states)
+        self._graphs[key].replay()
+        return self._outputs[key]
+
+    def __len__(self) -> int:
+        return len(self._graphs)
