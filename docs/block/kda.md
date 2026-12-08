@@ -92,7 +92,7 @@ P, S_final = linear_recurrence_scan(A, B, S0)
 bf16 输入同时测了：`L=512` 2.84、`L=1024` 2.93、`L=2048` 5.00、`L=4096` 9.83 ms，
 与 fp32 同量级（三角求解内部本就是 fp32，其余算术在 bf16 下省一半带宽）。
 
-端到端（`scratch_layer_latency.py`，`BasicBlock` 的一个 KDA 子层，bf16, `B=1`）：
+端到端（`dev/scratch_layer_latency.py`，`BasicBlock` 的一个 KDA 子层，bf16, `B=1`）：
 
 | | 分段版 | 二分 matmul + 自动 C |
 | --- | --- | --- |

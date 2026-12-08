@@ -48,7 +48,7 @@ pipe = PretrainPipeline(model, tokenizer=tokenizer, config=cfg)
 ```
 
 数据侧：`ChunkedTokenStream` 只产出纯文本 `(inputs, labels)`，多模态需要自带 stream
-（参考 `demo_vlm_pretrain.py` 的 `ToyVLMStream` + `VLMPretrainPipeline` 写法）。
+（自定义 stream 并组装进 `PretrainPipeline`；pipeline 本身不假设输入形态）。
 
 ---
 
@@ -204,7 +204,7 @@ fp32 缓冲（`Index put requires the source and destination dtypes match`），
    `LoRAConfig(target='all-linear', module_exclude=['vision', 'audio'])`。
 2. **`compiled=True`**：两个模态塔已经用 `@torch.compiler.disable` 留在图外；占位符注入
    本身是数据相关的 in-place scatter，`dynamic=True` 下按 batch 形状反复编译不划算，
-   多模态训练建议 `compiled=False`（与 `demo_vlm_pretrain.py` 一致）。
+   多模态训练建议 `compiled=False`。
 3. **多模态 SFT 数据**：`CodonSFT` / `MotifSFT` 目前只把文本 turn（`input` / `content` /
    `cot`）拼进 `Session`，不会解析媒体列；要真正喂图，需要数据集把媒体项写成
    `{'type': 'image', 'image': tensor}` / `{'type': 'audio', 'audio': mel}` 的内容列表

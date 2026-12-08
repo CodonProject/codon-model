@@ -55,7 +55,7 @@ for pos in range(prompt_len, prompt_len + max_new_tokens):
 | 16 | 694.4M | 50.277 | **8.386** | **6.00×** | 2651.1 MB |
 | 20 | 877.5M | 58.077 | **12.234** | **4.75×** | 3349.5 MB |
 
-复现：`python -X utf8 scratch_graph_bench.py --blocks 5 --steps 8 --iters 3`
+复现：`python -X utf8 dev/scratch_graph_bench.py --blocks 5 --steps 8 --iters 3`
 （`--mode eager|graph|all` 可只测一侧）。
 
 ## 限制
