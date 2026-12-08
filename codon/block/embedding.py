@@ -1,4 +1,5 @@
 from codon import *
+from typing import Dict, Tuple
 from codon.utils.theta import validate_rope_config
 from codon.block.mlp   import MLP
 
@@ -289,6 +290,10 @@ class RotaryEmbedding(BasicRotaryEmbedding):
             base (int, optional): Base for computing frequencies. Defaults to 500000.
         '''
         super().__init__(model_dim, max_len, base)
+        # Prefill reuse: for the same (start, seq_len, dtype, device) cos/sin does not depend on the input,
+        # so every attention layer shares the same already-sliced tensor and the per-layer gather + dtype cast is skipped.
+        # Keep only a few entries (multi-length / multi-device cases) so a long run cannot grow it without bound.
+        self._cos_sin_cache: Dict[Tuple[int, int, torch.dtype, str], Tuple[torch.Tensor, torch.Tensor]] = {}
 
     def forward(self, x: torch.Tensor, positions: torch.Tensor = None, start_pos: Union[int, torch.Tensor] = 0, *args, **kwargs) -> torch.Tensor:
         '''
@@ -321,14 +326,32 @@ class RotaryEmbedding(BasicRotaryEmbedding):
                 cos = cos.unsqueeze(1)
                 sin = sin.unsqueeze(1)
         else:
-            if not isinstance(start_pos, torch.Tensor):
-                start_pos_tensor = torch.tensor(start_pos, device=x.device, dtype=torch.long)
+            if isinstance(start_pos, torch.Tensor):
+                start = start_pos.to(device=x.device, dtype=torch.long)
+                positions_idx = torch.arange(seq_len, device=x.device, dtype=torch.long) + start
+                cos = self.cos_cached[positions_idx]
+                sin = self.sin_cached[positions_idx]
             else:
-                start_pos_tensor = start_pos.to(device=x.device, dtype=torch.long)
-            
-            positions_idx = torch.arange(seq_len, device=x.device, dtype=torch.long) + start_pos_tensor
-            cos = self.cos_cached[positions_idx]
-            sin = self.sin_cached[positions_idx]
+                start = int(start_pos)
+                if seq_len == 1:
+                    # Token-by-token decode: start_pos is a scalar and the slice itself is a view,
+                    # which avoids the torch.tensor / arange / gather allocations on every layer and every step.
+                    cos = self.cos_cached[start:start + 1]
+                    sin = self.sin_cached[start:start + 1]
+                else:
+                    cache_key = (start, seq_len, x.dtype, str(x.device))
+                    cached = self._cos_sin_cache.get(cache_key)
+                    if cached is None:
+                        positions_idx = torch.arange(seq_len, device=x.device, dtype=torch.long) + start
+                        cos = self.cos_cached[positions_idx].to(x.dtype)
+                        sin = self.sin_cached[positions_idx].to(x.dtype)
+                        cos = cos.view(seq_len, -1)
+                        sin = sin.view(seq_len, -1)
+                        if len(self._cos_sin_cache) >= 8:
+                            self._cos_sin_cache.pop(next(iter(self._cos_sin_cache)))
+                        self._cos_sin_cache[cache_key] = (cos, sin)
+                    else:
+                        cos, sin = cached
             
             shape = [1] * (ndim - 2) + [seq_len, -1]
             cos = cos.view(*shape)
@@ -342,7 +365,8 @@ class RotaryEmbedding(BasicRotaryEmbedding):
 
         # Cast cos/sin to match input dtype to keep mixed-precision graphs (e.g. ONNX FP16
         # exports) type-consistent. cos_cached/sin_cached are non-persistent buffers and
-        # therefore not affected by `model.half()`.
+        # therefore not affected by `model.half()`. The prefill cache already holds x.dtype, so the
+        # `.to` here is a zero-copy no-op.
         cos = cos.to(x.dtype)
         sin = sin.to(x.dtype)
 

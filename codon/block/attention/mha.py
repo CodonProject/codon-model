@@ -1,4 +1,5 @@
 from codon import *
+from codon.block.norm import NativeRMSNorm
 from codon.block.embedding import BasicEmbedding
 from codon.ops import (
     AttentionOutput,
@@ -104,12 +105,12 @@ class MultiHeadAttention(BasicAttention):
                                  pass `force_int8` on those layers explicitly if
                                  you want them quantized anyway.
                                  Defaults to `'none'`.
-            qat_bits (int, optional): 权重位宽 — `8`（`Int8Linear`，W8A8，默认）
-                                 或 `4`（`Int4Linear`，W4A8：权重 4-bit、
-                                 激活仍 8-bit）。4-bit 需要 `in_features`
-                                 为偶数才能打包。Defaults to 8.
+            qat_bits (int, optional): weight bit width -- `8` (`Int8Linear`, W8A8, default)
+                                  or `4` (`Int4Linear`, W4A8: 4-bit weights,
+                                 activations still 8-bit). 4-bit requires `in_features`
+                                 to be even for packing. Defaults to 8.
         '''
-        # 几何推导（head_dim/kv_dim/num_kv_queries 及整除断言）由 BasicAttention 完成
+        # The geometry (head_dim/kv_dim/num_kv_queries and the divisibility asserts) is derived by BasicAttention
         super().__init__(
             hidden_size=hidden_size,
             num_heads=num_heads,
@@ -131,8 +132,8 @@ class MultiHeadAttention(BasicAttention):
 
         # 2. QK normalization (per head)
         if use_qk_norm:
-            self.q_norm = nn.RMSNorm(self.head_dim)
-            self.k_norm = nn.RMSNorm(self.head_dim)
+            self.q_norm = NativeRMSNorm(self.head_dim)
+            self.k_norm = NativeRMSNorm(self.head_dim)
 
         # 3. Optional output gate
         if use_gate:
@@ -141,12 +142,12 @@ class MultiHeadAttention(BasicAttention):
         # 4. Output projection
         self.o_proj = nn.Linear(hidden_size, hidden_size, bias=bias)
 
-        # 5. Value Residual（ResFormer，arXiv:2410.17897）：V' = λ1·V_1 + λ2·V
+        # 5. Value Residual(ResFormer,arXiv:2410.17897):V' = λ1·V_1 + λ2·V
         self.v_res = (ValueResidualGate(value_residual, init=value_residual_init,
                                         constant=value_residual_lambda)
                       if value_residual != 'none' else None)
 
-        # 6. QAT：把选中的投影换成 Int8Linear / Int4Linear（权重仍是 bf16 master）
+        # 6. QAT: replace the selected projections with Int8Linear / Int4Linear (weights stay a bf16 master copy)
         self.qat = qat
         self.qat_bits = int(qat_bits)
         self.int8_projections = ()
@@ -155,14 +156,14 @@ class MultiHeadAttention(BasicAttention):
 
     def _apply_qat(self, mode: str) -> Tuple[str, ...]:
         '''
-        按模式把投影层替换成量化线性层（in-place，幂等）。
+        Replaces the projection layers with quantised linear layers according to the mode (in-place, idempotent).
 
         Args:
-            mode (str): `'attn'`（q/k/v/o 全部）、`'qkv'`（q/k/v，保留 o_proj）、
-                `'output'`（只量化 o_proj，对 softmax 输出分布零扰动）。
+            mode (str): `'attn'` (all of q/k/v/o), `'qkv'` (q/k/v, o_proj kept),
+                `'output'` (quantise o_proj only, zero perturbation to the softmax output distribution).
 
         Returns:
-            tuple: 被替换的属性名。
+            tuple: names of the replaced attributes.
         '''
         from codon.qat import Int4Linear, Int8Linear
 
@@ -184,14 +185,14 @@ class MultiHeadAttention(BasicAttention):
         return tuple(names)
 
     def qat_summary(self) -> dict:
-        '''量化覆盖情况；`:attr:qat == 'none'` 时为全零。'''
+        '''Quantisation coverage; all zeros when `:attr:qat == 'none'`.'''
         from codon.qat import qat_summary
 
         return qat_summary(self)
 
     @classmethod
     def cache_type(cls) -> type:
-        '''标准 MHA/GQA 使用 KV 缓存。'''
+        '''Standard MHA/GQA uses a KV cache.'''
         return KVLayerCache
 
     def forward(
@@ -219,8 +220,8 @@ class MultiHeadAttention(BasicAttention):
             embedding_start (int, optional): Starting position index.
             embedding_pos (torch.Tensor, optional): Explicit position indices.
             past_key_value (BasicLayerCache, optional): KV cache (KVLayerCache).
-            value_residual_state (ValueResidualState, optional): ResFormer 的跨层
-                value 载体；None 时不做混合。
+            value_residual_state (ValueResidualState, optional): the cross-layer
+                value carrier of ResFormer; None disables the mixing.
 
         Returns:
             AttentionOutput: Output tensor, optional weights, and updated cache.
@@ -256,7 +257,7 @@ class MultiHeadAttention(BasicAttention):
 
         # ---- 2. Key / Value (standard MHA / GQA) ----
         use_cache = isinstance(past_key_value, KVLayerCache)
-        # 固定窗口 decode 时掩码由 cache 给出，本身已是加法掩码（无需再判别 0/1）。
+        # With a fixed-window decode the mask comes from the cache and is already additive (no 0/1 detection needed).
         additive_mask = False
         k = self.reshape_kv(self.k_proj(kv_states), kv_len_input, batch_size)
         v = self.reshape_kv(self.v_proj(kv_states), kv_len_input, batch_size)
@@ -281,8 +282,8 @@ class MultiHeadAttention(BasicAttention):
             k, v = past_key_value.update(k, v, dim=2)
             current_key_value = past_key_value
             if attention_mask is None and past_key_value.is_static:
-                # 固定窗口 decode：k/v 是整段容量（形状静态），无效位置靠加法掩码屏蔽，
-                # 这样整条 decode 路径可以进 CUDA Graph。
+                # Fixed-window decode: k/v covers the whole capacity (static shape) and invalid positions are masked by the additive mask,
+                # so the whole decode path can go into a CUDA Graph.
                 attention_mask = past_key_value.attention_mask()
                 additive_mask = True
 
@@ -299,10 +300,10 @@ class MultiHeadAttention(BasicAttention):
                 pass
 
         # ---- 3. GQA heads ----
-        # 默认显式把 K/V 复制到 query 头数：这样 SDPA 能用 mem-efficient / flash 融合核。
-        # 实测（RTX 5070 Laptop, torch 2.13, bf16, [2,8,2048,96]）：expand + is_causal 1.13 ms /
-        # 58 MB，而 enable_gqa=True 因为后端没有 GQA 融合核、静默退回 math 路径要 11.47 ms /
-        # 683 MB。所以「原生 GQA」只在确认后端支持时才值得开（native_gqa=True）。
+        # By default K/V is explicitly copied to the query head count so SDPA can use the mem-efficient / flash fused kernels.
+        # Measured (RTX 5070 Laptop, torch 2.13, bf16, [2,8,2048,96]): expand + is_causal 1.13 ms /
+        # 58 MB, whereas enable_gqa=True takes 11.47 ms /
+        # 683 MB because the backend has no fused GQA kernel and silently falls back to the math path. So "native GQA" is only worth enabling once the backend is known to support it (native_gqa=True).
         native_gqa = self.native_gqa and self.num_kv_queries > 1 and not output_attentions
         if self.num_kv_queries > 1 and not native_gqa:
             kv_seq_len_total = k.shape[2]

@@ -1,10 +1,13 @@
 from codon import *
 from codon.config import field, configclass
 from codon.pipeline.base import (
-    BasicPipeline, PipelinePhase, move_to_device, select_model_kwargs,
+    BasicPipeline, move_to_device, select_model_kwargs,
+    slice_batch_value, split_chunk_slices,
 )
 from codon.pipeline.callback import Callback
+from codon.pipeline.callbacks import AutoCheckpoint, ProgressBar
 from codon.model.types.language import CausalLanguageModel, CausalLanguageModelOutput
+from codon.optim import build_adamw
 from codon.utils.tokens import PackedTokenizer
 from codon.utils.media import modal_config
 
@@ -16,44 +19,52 @@ _LoraTarget = Union[str, type, List[Union[str, type]]]
 
 @configclass
 class LoRAConfig:
-    '''SFTPipeline 内化的 LoRA 注入配置。enabled 时由 setup() 自动注入并冻结主干。'''
+    '''LoRA injection config internalised by SFTPipeline; when enabled, setup() injects it and freezes the backbone.'''
     enabled: bool = field(default=True)
     target: str = field(default='all-linear')                     # 'all-linear' | 'attn' | 'mlp' | 'expert' | 'qkv'
-    target_modules: Optional[_LoraTarget] = field(default=None)   # 显式覆盖 target：类型/名字/族名（可 list）
-    include: Optional[List[str]] = field(default=None)            # 模块路径须含任一片段才注入
-    exclude: Optional[List[str]] = field(default_factory=lambda: ['proj_out', 'moe.gate'])  # 命中片段则跳过
-    module_exclude: Optional[List[Any]] = field(default=None)     # 按路径子串 / 类型 / nn.Module 实例排除整模块
+    target_modules: Optional[_LoraTarget] = field(default=None)   # explicit target override: type / name / family (may be a list)
+    include: Optional[List[str]] = field(default=None)            # module path must contain one of these fragments to be injected
+    exclude: Optional[List[str]] = field(default_factory=lambda: ['proj_out', 'moe.gate'])  # skip when a fragment matches
+    module_exclude: Optional[List[Any]] = field(default=None)     # exclude whole modules by path substring / type / nn.Module instance
     r: int = field(default=8)
     lora_alpha: int = field(default=16)
     lora_dropout: float = field(default=0.05)
     gate: bool = field(default=False)
     dora: bool = field(default=False)
     gradient_checkpointing: bool = field(default=False)
-    lr_multiplier: float = field(default=1.0)        # LoRA 参数学习率倍率（>1 加速适配，可 <1）
-    weight_decay: Optional[float] = field(default=None)  # None=沿用 SFTConfig.weight_decay
-    save_merged: bool = field(default=False)         # stage/final 额外导出 merged 全量（adapter 之外）
+    lr_multiplier: float = field(default=1.0)        # LoRA parameter LR multiplier (>1 adapts faster, may be <1)
+    weight_decay: Optional[float] = field(default=None)  # None = inherit SFTConfig.weight_decay
+    save_merged: bool = field(default=False)         # additionally export merged full weights at stage/final (besides the adapter)
 
 
 @configclass
 class SFTConfig:
-    compiled: bool = field(default=False)           # SFT 参考脚本未 compile，默认关
+    compiled: bool = field(default=False)           # the SFT reference script does not compile, so off by default
+    # Compile only "forward + shifted CE/aux loss + backward", the SFT twin of PretrainConfig.compile_step:
+    # A1 8L, B=2, L=1024, bf16: 93.2 ms -> 54.6 ms/step (~1.7x), first compile ~3 s.
+    compile_step: bool = field(default=False)
+    compile_mode: str = field(default='default')     # 'default' | 'reduce-overhead' | 'max-autotune'
 
-    # ---- 优化器 ----
+    # ---- optimizer ----
     learning_rate: float = field(default=5e-5)
     weight_decay: float = field(default=0.01)
+    # Fused AdamW (2.8x per step on CUDA); None = auto, falls back on failure.
+    optimizer_fused: Optional[bool] = field(default=None)
+    # Gradient accumulation: micro-batches along dim 0, step once after n backwards.
+    grad_accum_steps: int = field(default=1)
     warmup_steps: int = field(default=100)
-    lr_min_ratio: float = field(default=0.1)        # 余弦终点 = lr_min_ratio * peak
+    lr_min_ratio: float = field(default=0.1)        # cosine floor = lr_min_ratio * peak
     grad_clip_norm: float = field(default=1.0)
 
-    # ---- checkpoint（内化）----
+    # ---- checkpoints (internalised) ----
     ckpt_dir: str = field(default='./sft_ckpt')
     save_every_steps: int = field(default=2000)
     keep_last: int = field(default=3)
 
-    # ---- 进度条 ----
+    # ---- progress bar ----
     use_progress: bool = field(default=True)
 
-    # ---- 聊天探针（run_chat_turn）----
+    # ---- chat probe (run_chat_turn) ----
     probe_prompts: List[str] = field(default_factory=lambda: [
         '用一句话解释什么是注意力机制。',
         'Translate to English: 今天天气真好。',
@@ -63,47 +74,47 @@ class SFTConfig:
     probe_max_new_tokens: int = field(default=128)
     probe_temperature: float = field(default=0.8)
 
-    # ---- LoRA 增强适配 ----
-    # True=启用默认 LoRAConfig；False/None=普通全参 SFT；亦可传 LoRAConfig(...) 自定义。
+    # ---- LoRA adapters ----
+    # True = default LoRAConfig; False/None = plain full-parameter SFT; a LoRAConfig(...) customises it.
     lora: Optional[Union[LoRAConfig, bool]] = field(default=None)
-    aux_weight: float = field(default=1.0)             # loss = CE + aux_weight * aux_loss（1.0 保持原行为）
+    aux_weight: float = field(default=1.0)             # loss = CE + aux_weight * aux_loss (1.0 keeps the previous behaviour)
 
-    # ---- 数据集声明（stage 内化）：不传 stages 时 pipeline 据此自动 build_sft_stages ----
+    # ---- dataset declaration (stage internalisation): without stages the pipeline builds them via build_sft_stages ----
     stage_specs: List[Dict[str, Any]] = field(default_factory=list)  # [{name, folder, epochs, ckpt}, ...]
     pad_length: int = field(default=2048)
     batch_size: int = field(default=8)
-    dataset_cls: Optional[type] = field(default=None)                # None=CodonSFT（默认）；显式传 MotifSFT 回旧行为
-    dataset_kwargs: Dict[str, Any] = field(default_factory=dict)     # 透传数据集类：two_turn_prob/three_turn_prob/system_prompts/pattern/recursive/seed
+    dataset_cls: Optional[type] = field(default=None)                # None = CodonSFT (default); pass MotifSFT explicitly for the old behaviour
+    dataset_kwargs: Dict[str, Any] = field(default_factory=dict)     # forwarded to the dataset class: two_turn_prob/three_turn_prob/system_prompts/pattern/recursive/seed
 
 
 def _coerce_lora_config(lora: Any) -> Optional[LoRAConfig]:
-    '''把 SFTConfig.lora（bool / LoRAConfig / None）归一化为 Optional[LoRAConfig]。'''
+    '''Normalise SFTConfig.lora (bool / LoRAConfig / None) into Optional[LoRAConfig].'''
     if lora is None or lora is False:
         return None
     if lora is True:
-        return LoRAConfig()          # enabled 默认 True
+        return LoRAConfig()          # enabled defaults to True
     if isinstance(lora, LoRAConfig):
         return lora
     raise TypeError(
-        f'SFTConfig.lora 需为 bool 或 LoRAConfig 实例，got {type(lora).__name__}')
+        f'SFTConfig.lora must be bool or a LoRAConfig instance, got {type(lora).__name__}')
 
 
 @dataclass
 class SFTStage:
     name: str
-    dataset: Any                    # MotifSFT（__getitem__ 返回预批处理 dict）
+    dataset: Any                    # MotifSFT (__getitem__ returns a pre-batched dict)
     epochs: int = 1
-    ckpt: Optional[str] = None      # 阶段结束 save_pretrained 到该路径
+    ckpt: Optional[str] = None      # save_pretrained to this path at stage end
 
 
 def build_sft_stages(stage_specs, tokenizer, pad_length, batch_size, dataset_cls=None,
                      patch_size=None, audio_pool_stride=None, **ds_kwargs):
     '''stage_specs: [{name, folder, epochs, ckpt}, ...] -> List[SFTStage]
-    dataset_cls: 数据集类，默认 codon.utils.data.sft.CodonSFT（自动识别 MotifSFT 行 /
-    session / messages / parquet 等混合格式）；显式传 codon.motif.data.MotifSFT 回到旧行为。
+    dataset_cls: dataset class, defaults to codon.utils.data.sft.CodonSFT (auto-detects MotifSFT rows /
+    session / messages / parquet mixed formats); pass codon.motif.data.MotifSFT explicitly for the old behaviour.
 
-    patch_size / audio_pool_stride: 多模态占位符的展开参数（一般由 pipeline 按模型推导，
-    chord 是 16 / 8）。只有数据集类显式声明了这两个形参时才会注入，自定义数据集不受影响。
+    patch_size / audio_pool_stride: expansion params for multimodal placeholders (usually derived by the pipeline,
+    16 / 8 for chord). Injected only when the dataset class declares both parameters; custom datasets are untouched.
     '''
     from codon.data.sft import CodonSFT
     cls = dataset_cls or CodonSFT
@@ -138,7 +149,7 @@ def build_sft_stages(stage_specs, tokenizer, pad_length, batch_size, dataset_cls
 
 
 def _accepted_init_params(cls) -> Optional[set]:
-    '''数据集 `__init__` 接受的形参名；收 `**kwargs` 或不可检视时返回 None（照单全收）。'''
+    '''Parameter names the dataset ``__init__`` accepts; None when it takes ``**kwargs`` or is not inspectable.'''
     import inspect
     try:
         params = inspect.signature(cls.__init__).parameters
@@ -149,62 +160,25 @@ def _accepted_init_params(cls) -> Optional[set]:
     return set(params)
 
 
-class _ProgressBar(Callback):
+class _ProgressBar(ProgressBar):
+    '''SFT progress bar: shows the current stage name.'''
+
     def __init__(self, pipeline):
-        self.pipeline = pipeline
-        self.pbar = None
+        super().__init__(pipeline, desc='SFT Training')
 
-    def on_train_start(self, pipeline):
-        self.pbar = tqdm(
-            total=pipeline.total_steps,              # 总优化步数
-            initial=pipeline.state.global_step,      # 续训后从恢复步数继续
-            desc='SFT Training',
-            dynamic_ncols=True,
-        )
-
-    def on_step_end(self, pipeline, metrics):
-        if self.pbar is None:
-            return
-        self.pbar.set_postfix({
-            'Stage': getattr(pipeline.current_stage, 'name', '?'),
-            'Loss':  f"{metrics.get('loss/train', 0.0):.4f}",
-            'LR':    f"{metrics.get('lr', 0.0):.2e}",
-        })
-        self.pbar.update(1)
-
-    def on_train_end(self, pipeline):
-        if self.pbar is not None:
-            self.pbar.close()
-            self.pbar = None
+    def _postfix(self, pipeline, metrics):
+        return {'Stage': getattr(pipeline.current_stage, 'name', '?')}
 
 
-class _AutoCheckpoint(Callback):
-    '''周期 last.pt + 阶段结束 save_pretrained + 正常 final + 中断/异常紧急保存。'''
+class _AutoCheckpoint(AutoCheckpoint):
+    '''Periodic last.pt + save_pretrained at stage end + final on success + emergency save on interrupt/crash.'''
 
     def __init__(self, pipeline, directory, every_steps, keep_last=3):
-        self.pipeline = pipeline
-        self.dir = directory
-        self.every = every_steps
-        self.keep = keep_last
-        self._ckpts: List[str] = []
+        super().__init__(pipeline, directory, every_steps, keep_last=keep_last)
         self._stage_epoch_count = 0
-        os.makedirs(directory, exist_ok=True)
-
-    def _save(self, tag):
-        path = os.path.join(self.dir, f'{tag}.pt')
-        self.pipeline.save_checkpoint(path)          # 基类原子写，含全部可续训状态
-        tqdm.write(f'[*] Checkpoint saved to {path}')
-        if tag not in ('last', 'interrupted', 'emergency'):
-            self._ckpts.append(path)
-            while len(self._ckpts) > self.keep:
-                victim = self._ckpts.pop(0)
-                try:
-                    os.remove(victim)
-                except OSError:
-                    pass
 
     def _save_stage_ckpt(self, pipeline):
-        '''阶段全部 epoch 跑完 -> 输出该阶段权重（对应参考脚本的 save_pretrained）。'''
+        '''All epochs of a stage finished -> export that stage's weights (the reference script's save_pretrained).'''
         stage = pipeline.current_stage
         if stage is None or not stage.ckpt:
             return
@@ -223,26 +197,9 @@ class _AutoCheckpoint(Callback):
             self._save_stage_ckpt(pipeline)
             self._stage_epoch_count = 0
 
-    def on_step_end(self, pipeline, metrics):
-        if self.every and pipeline.state.global_step % self.every == 0:
-            self._save('last')
-
-    def on_interrupt(self, pipeline):                # Ctrl+C / SIGINT
-        self._save('interrupted')
-        self._save('last')
-
-    def on_train_end(self, pipeline):
-        if pipeline.state.phase == PipelinePhase.FINISHED:
-            self._save('final')
-            self._save('last')
-        else:
-            tqdm.write('[!] Training ended abnormally — saving emergency checkpoint')
-            self._save('emergency')
-            self._save('last')
-
 
 class _ChatProbe(Callback):
-    '''按 probe_prompts 逐个跑 run_chat_turn（对应参考脚本的 Chat Probe）。'''
+    '''Run run_chat_turn for each entry of probe_prompts (the reference script's Chat Probe).'''
 
     def __init__(self, pipeline, prompts, every_steps, max_new_tokens, temperature):
         self.pipeline = pipeline
@@ -273,7 +230,7 @@ class _ChatProbe(Callback):
         tqdm.write('=' * 56)
 
     def on_train_start(self, pipeline):
-        self._run()                                   # 训练开始（含续训后）先跑一轮
+        self._run()                                   # run once at start (including after resume)
 
     def on_step_end(self, pipeline, metrics):
         if self.every and pipeline.state.global_step % self.every == 0:
@@ -291,10 +248,10 @@ class SFTPipeline(BasicPipeline):
         callbacks=None,
         seed=None,
     ):
-        # stage 内化：config 缺省时可从 SFTConfig.stage_specs/pad_length/batch_size 声明构建，
-        # 保持旧调用（显式传 stages + config）完全兼容。
+        # stage internalisation: when stages are omitted, build them from SFTConfig.stage_specs/pad_length/batch_size,
+        # keeping explicit stages + config calls fully compatible.
         if config is None:
-            raise ValueError('SFTPipeline 需要 config=SFTConfig(...)。')
+            raise ValueError('SFTPipeline requires config=SFTConfig(...).')
         device = model.device if not device else device
         super().__init__(device, callbacks, seed)
         self.callbacks = list(self.callbacks)
@@ -310,7 +267,7 @@ class SFTPipeline(BasicPipeline):
         )
         self._current_stage: Optional[SFTStage] = None
 
-        # ---- LoRA 适配状态（lora 支持 True/False/LoRAConfig 归一化）----
+        # ---- LoRA adapter state (lora accepts True/False/LoRAConfig, normalised) ----
         self._lora_cfg: Optional[LoRAConfig] = _coerce_lora_config(config.lora)
         self._lora_active: bool = bool(self._lora_cfg is not None and self._lora_cfg.enabled)
         self._aux_weight: float = config.aux_weight if config is not None else 1.0
@@ -318,11 +275,13 @@ class SFTPipeline(BasicPipeline):
         self._total_steps: int = 0
         self._optimizer = None
         self._scheduler = None
+        self._step_fn = None                            # lazy compile_step wrapper
+        self._trainable_params: List[Any] = []          # clip_grad_norm_ touches trainable params only
 
-        # 续训：base 的 load_checkpoint 在 setup() 之前调用，先缓存载荷
+        # resume: base load_checkpoint runs before setup(), so buffer the payload
         self._pending_payload: Optional[Dict[str, Any]] = None
 
-        # ---- 注入内置回调 ----
+        # ---- inject built-in callbacks ----
         self._progress_cb = None
         self._ckpt_cb = None
         self._probe_cb = None
@@ -345,15 +304,15 @@ class SFTPipeline(BasicPipeline):
             self.callbacks.append(self._probe_cb)
 
     def _build_stages_from_config(self) -> List[SFTStage]:
-        '''按 SFTConfig.stage_specs / pad_length / batch_size / dataset_kwargs 自动构建数据集阶段。'''
+        '''Build dataset stages from SFTConfig.stage_specs / pad_length / batch_size / dataset_kwargs.'''
         cfg = self._config
         specs = list(cfg.stage_specs or [])
         if not specs:
             raise ValueError(
-                'SFTPipeline 需要显式 stages=... 或在 SFTConfig 声明 stage_specs '
-                '（形如 [{"name","folder","epochs","ckpt"}]）以自动构建数据集。')
+                'SFTPipeline needs explicit stages=... or stage_specs in SFTConfig '
+                '(e.g. [{"name","folder","epochs","ckpt"}]) to build datasets automatically.')
         ds_kwargs = dict(cfg.dataset_kwargs or {})
-        # 多模态占位符参数按模型推导（chord: patch 16 / 音频池化 8）；dataset_kwargs 显式值优先
+        # multimodal placeholder params derived from the model (chord: patch 16 / audio pool 8); dataset_kwargs wins
         patch_size, audio_pool_stride, _ = modal_config(self._model)
         return build_sft_stages(
             specs, self._tokenizer,
@@ -383,11 +342,11 @@ class SFTPipeline(BasicPipeline):
         return {'main': self._optimizer} if self._optimizer is not None else {}
 
     def _assemble_lora(self) -> None:
-        '''按 LoRAConfig 注入 LoRA 并冻结主干。幂等：已注入（外部手配）则只补 freeze + 一致性提示。'''
+        '''Inject LoRA per LoRAConfig and freeze the backbone. Idempotent: if already injected, only freeze + consistency note.'''
         from codon.utils.lora import has_lora, count_lora
         cfg = self._lora_cfg
         if not has_lora(self._model):
-            # 基础权重加载属模型装配职责（脚本在 pipeline 外完成），这里只负责注入
+            # loading base weights is model-assembly work done outside the pipeline; this only injects
             self._model = self._model.to(self.device)
             tm = cfg.target_modules if cfg.target_modules is not None else cfg.target
             self._model.inject_lora(
@@ -402,9 +361,9 @@ class SFTPipeline(BasicPipeline):
                 dora=cfg.dora,
                 gradient_checkpointing=cfg.gradient_checkpointing,
             )
-        self._model.freeze_backbone()   # 幂等：冻结主干、放开 lora_/dora_ 参数
+        self._model.freeze_backbone()   # idempotent: freeze the backbone, unfreeze lora_/dora_ params
         stats = count_lora(self._model)
-        print(f'[*] LoRA 装配: {stats["injected_modules"]} 层, '
+        print(f'[*] LoRA assembly: {stats["injected_modules"]} modules, '
               f'trainable {stats["trainable_params"]:,} params '
               f'(lora {stats["lora_params"]:,}), rank={stats["ranks"]}')
 
@@ -412,20 +371,24 @@ class SFTPipeline(BasicPipeline):
         if self._lora_active:
             self._assemble_lora()
         self._model = self._model.to(self.device)
-        # 总步数 = 各阶段 len(dataset) * epochs（构建调度器需要）
+        # total steps = sum over stages of len(dataset) * epochs (needed to build the scheduler)
         self._total_steps = sum(len(s.dataset) * s.epochs for s in self._stages)
         self._build_optimizer_and_scheduler()
+        self._trainable_params = [p for p in self._model.parameters() if p.requires_grad]
 
         if self._pending_payload is not None:
             self._apply_payload(self._pending_payload)
             self._pending_payload = None
 
-        # 进程级兜底保存（SIGTERM / kill / 崩溃后的 atexit）
+        # process-level safety save (SIGTERM / kill / atexit after a crash)
         try:
             from codon.utils.lifecycle import exit_manager
             exit_manager.register(self._exit_safety_save)
         except Exception:
             pass
+
+        # calling setup() then train() must not re-initialise (rebuild optimizers / re-register safety save)
+        self._setup_done = True
 
     def _build_optimizer_and_scheduler(self):
         cfg = self._config
@@ -433,7 +396,7 @@ class SFTPipeline(BasicPipeline):
         warmup = max(1, min(cfg.warmup_steps, total - 1)) if total > 1 else 1
         eta_min = cfg.lr_min_ratio * cfg.learning_rate
 
-        # bias / LayerNorm 等 1 维参数不 weight decay；LoRA 参数独立 lr_multiplier / weight_decay
+        # 1-D params such as bias / LayerNorm get no weight decay; LoRA params use their own lr_multiplier / weight_decay
         lora_mult = self._lora_cfg.lr_multiplier if self._lora_active else 1.0
         lora_wd = cfg.weight_decay
         if self._lora_active and self._lora_cfg.weight_decay is not None:
@@ -458,9 +421,16 @@ class SFTPipeline(BasicPipeline):
         if no_decay_lora:
             param_groups.append({'params': no_decay_lora, 'weight_decay': 0.0, 'lr': cfg.learning_rate * lora_mult})
         if not param_groups:
-            raise RuntimeError('没有任何可训练参数：主干被冻结且未注入 LoRA。请检查 LoRAConfig / 模型冻结状态。')
+            raise RuntimeError('No trainable parameters: the backbone is frozen and no LoRA was injected. Check LoRAConfig / freeze state.')
 
-        self._optimizer = torch.optim.AdamW(param_groups, lr=cfg.learning_rate)
+        self._optimizer = build_adamw(
+            param_groups,
+            lr=cfg.learning_rate,
+            betas=(0.9, 0.999),
+            eps=1e-8,
+            weight_decay=cfg.weight_decay,
+            fused=getattr(cfg, 'optimizer_fused', None),
+        )
 
         warmup_sched = torch.optim.lr_scheduler.LinearLR(
             self._optimizer,
@@ -481,7 +451,7 @@ class SFTPipeline(BasicPipeline):
 
     @staticmethod
     def _epoch_to_stage_pos(epoch: int, stages: List[SFTStage]):
-        '''全局 epoch 序号 -> (stage_idx, epoch_idx)。用于断点续训后跳过已跑阶段。'''
+        '''Global epoch index -> (stage_idx, epoch_idx), used to skip finished stages when resuming.'''
         acc = 0
         for si, stage in enumerate(stages):
             for ei in range(stage.epochs):
@@ -491,7 +461,7 @@ class SFTPipeline(BasicPipeline):
         return len(stages) - 1, stages[-1].epochs
 
     def iterate_epochs(self, dataset):
-        '''逐个 stage、逐个 epoch 地 yield 该 stage 的 dataset（每 item 即一个 batch）。'''
+        '''Yield each stage's dataset one stage and one epoch at a time (each item is a batch).'''
         start_si, start_ei = self._epoch_to_stage_pos(self.state.epoch, self._stages)
         for si in range(start_si, len(self._stages)):
             stage = self._stages[si]
@@ -499,18 +469,46 @@ class SFTPipeline(BasicPipeline):
             for _ in range(start, stage.epochs):
                 self._current_stage = stage
                 yield stage.dataset
-        # 若 num_epochs 超过总阶段 epoch 数，从头再来（无限循环）
+        # if num_epochs exceeds the total stage epochs, start over (infinite loop)
         while True:
             for stage in self._stages:
                 for _ in range(stage.epochs):
                     self._current_stage = stage
                     yield stage.dataset
 
+    def _fwd_loss_bwd(self, model_kwargs, labels, loss_scale: float = 1.0):
+        '''Forward + shifted CE/aux loss + backward; the whole function is compiled when ``compile_step`` is on.
+
+        ``loss_scale`` serves gradient accumulation (backward scaled by this micro-batch's valid-token share),
+        the returned CE stays unscaled so logging can weight by token count.
+        '''
+        with torch.autocast(device_type=self.device.type, dtype=self._amp_dtype()):
+            output: CausalLanguageModelOutput = self.model(**model_kwargs)
+            # same as the reference script: cross-entropy after shifting
+            shift_logits = output.logits[:, :-1, :].reshape(-1, output.logits.size(-1))
+            shift_labels = labels[:, 1:].reshape(-1)
+            loss = F.cross_entropy(shift_logits, shift_labels)
+            if output.aux_loss is not None:
+                loss = loss + self._aux_weight * output.aux_loss
+            (loss * loss_scale).backward()
+        return loss
+
+    def _get_step_fn(self):
+        '''Lazily built (compiled on the first train_step so setup does not wait).'''
+        if self._step_fn is None:
+            if getattr(self._config, 'compile_step', False):
+                self._step_fn = torch.compile(
+                    self._fwd_loss_bwd, dynamic=False,
+                    mode=getattr(self._config, 'compile_mode', 'default'))
+            else:
+                self._step_fn = self._fwd_loss_bwd
+        return self._step_fn
+
     def train_step(self, batch):
         labels = batch['labels'].to(self.device)
 
-        # 多模态 batch（images / audios / *_patch_indices / attention_mask）按 forward 签名透传；
-        # 纯文本 batch 只会挑到 input_ids（+ mask），自定义模型也不会被多模态字段弄出 TypeError。
+        # multimodal batch fields (images / audios / *_patch_indices / attention_mask) pass through by forward signature;
+        # text batches only yield input_ids (+ mask); custom models never see a TypeError from multimodal fields.
         model_kwargs = {
             key: move_to_device(value, self.device)
             for key, value in select_model_kwargs(self.model, batch).items()
@@ -518,31 +516,38 @@ class SFTPipeline(BasicPipeline):
 
         self._optimizer.zero_grad(set_to_none=True)
 
-        with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16):
-            output: CausalLanguageModelOutput = self.model(**model_kwargs)
-            # 与参考脚本一致：shift 后做交叉熵
-            shift_logits = output.logits[:, :-1, :].contiguous()
-            shift_labels = labels[:, 1:].contiguous()
-            loss = F.cross_entropy(
-                shift_logits.view(-1, shift_logits.size(-1)),
-                shift_labels.view(-1),
-            )
-            if output.aux_loss is not None:
-                loss = loss + self._aux_weight * output.aux_loss
+        # ---- gradient accumulation: micro-batches along dim 0, one step after n backwards ----
+        # scale each micro-batch loss by valid tokens of the micro-batch / of the batch before backward (after the shift,
+        # the shifted labels are what CE counts; this matches one big batch).
+        accum = max(1, int(getattr(self._config, 'grad_accum_steps', 1) or 1))
+        batch_size = labels.shape[0]
+        total_valid = int((labels[:, 1:] != -100).sum().item())
+        total_loss, total_tokens = 0.0, 0
+        for chunk in split_chunk_slices(batch_size, accum):
+            chunk_kwargs = {k: slice_batch_value(v, chunk, batch_size)
+                            for k, v in model_kwargs.items()}
+            chunk_labels = labels[chunk]
+            n_tok = int((chunk_labels[:, 1:] != -100).sum().item())
+            scale = n_tok / total_valid if total_valid > 0 else 1.0
+            loss = self._get_step_fn()(chunk_kwargs, chunk_labels, scale)
+            total_loss += float(loss.detach().float()) * n_tok
+            total_tokens += n_tok
 
-        loss.backward()
         if self._config.grad_clip_norm and self._config.grad_clip_norm > 0:
-            torch.nn.utils.clip_grad_norm_(self._model.parameters(), self._config.grad_clip_norm)
+            trainable = self._trainable_params or [
+                p for p in self._model.parameters() if p.requires_grad]
+            if trainable:
+                torch.nn.utils.clip_grad_norm_(trainable, self._config.grad_clip_norm)
         self._optimizer.step()
         self._scheduler.step()
 
         return {
-            'loss/train': float(loss.detach().float()),
+            'loss/train': total_loss / max(total_tokens, 1),
             'lr': self.current_lr,
         }
 
     def _lora_spec(self) -> Dict[str, Any]:
-        '''序列化 LoRA 注入配置，随 adapter 存档用于一致性提示。'''
+        '''Serialise the LoRA injection config, stored with the adapter for consistency checks.'''
         cfg = self._lora_cfg if self._lora_active else None
         if cfg is None:
             return {}
@@ -574,7 +579,7 @@ class SFTPipeline(BasicPipeline):
         }
 
     def load_state_payload(self, payload):
-        '''base.load_checkpoint() 在 setup() 前调用，先缓存、setup 后真正恢复。'''
+        '''base.load_checkpoint() runs before setup(), so buffer here and restore after setup.'''
         self._pending_payload = payload
         if self._setup_done:
             self._apply_payload(payload)
@@ -585,14 +590,14 @@ class SFTPipeline(BasicPipeline):
             from codon.utils.lora import has_lora
             if not has_lora(self._model):
                 raise RuntimeError(
-                    'checkpoint 为 LoRA adapter，但模型未注入 LoRA。'
-                    '请设置与存档一致的 lora=LoRAConfig(enabled=True, ...)。')
+                    'The checkpoint is a LoRA adapter but the model has no LoRA injected.'
+                    'Set lora=LoRAConfig(enabled=True, ...) to match the saved config.')
             cur = self._model.state_dict()
             missing = [k for k in adapter if k not in cur]
             if missing:
                 raise RuntimeError(
-                    f'adapter 与当前模型结构不匹配，缺失 key {missing[:6]}。'
-                    f'请保持 LoRA 注入配置一致；存档 spec={payload.get("lora_spec")}')
+                    f'adapter does not match the current model, missing keys {missing[:6]}.'
+                    f'keep the LoRA injection config consistent; saved spec={payload.get("lora_spec")}')
             self._model.load_state_dict(adapter, strict=False)
         elif payload.get('model') is not None:
             self._model.load_state_dict(payload['model'])
@@ -607,18 +612,16 @@ class SFTPipeline(BasicPipeline):
         num_epochs: Optional[int] = None,
         steps_per_epoch: Optional[int] = None,
         batch_fn: Optional[Callable[[List[Any]], Iterator[Any]]] = None,
-        grad_accum_steps: int = 1,
         use_amp: bool = False,
-        max_grad_norm: Optional[float] = None,
         eval_every_epochs: Optional[int] = None,
         eval_dataset: Optional[List[Any]] = None,
         resume_from: Optional[str] = None,
     ) -> Dict[str, float]:
-        # 不传 num_epochs 时自动 = 所有阶段 epochs 之和
+        # without num_epochs, default to the sum of all stage epochs
         if num_epochs is None:
             num_epochs = sum(s.epochs for s in self._stages)
 
-        # checkpoint 内化：不传 resume_from 时自动加载 last.pt
+        # internalised checkpointing: auto-load last.pt when resume_from is absent
         if resume_from is None:
             auto = os.path.join(self._config.ckpt_dir, 'last.pt')
             if os.path.exists(auto):
@@ -632,18 +635,16 @@ class SFTPipeline(BasicPipeline):
             num_epochs=num_epochs,
             steps_per_epoch=steps_per_epoch,
             batch_fn=batch_fn,
-            grad_accum_steps=grad_accum_steps,
             use_amp=use_amp,
-            max_grad_norm=max_grad_norm,
             eval_every_epochs=eval_every_epochs,
             eval_dataset=eval_dataset,
             resume_from=resume_from,
         )
 
     def save_stage(self, stage: SFTStage) -> None:
-        '''阶段完成权重导出。
-        LoRA 模式默认 adapter-only（save_lora 为主）；save_merged=True 时额外 merge 后
-        导出全量到 stage.ckpt 并立即 unmerge，保持训练态不中断。'''
+        '''Export weights at stage completion.
+        LoRA mode is adapter-only by default (save_lora); with save_merged=True weights are merged and
+        exported in full to stage.ckpt, then unmerged immediately so training continues uninterrupted.'''
         if self._lora_active:
             if self._lora_cfg.save_merged:
                 self._model.merge_lora()
@@ -655,16 +656,6 @@ class SFTPipeline(BasicPipeline):
                 self._model.save_lora(stage.ckpt)
         else:
             self._model.save_pretrained(stage.ckpt)
-
-    def _exit_safety_save(self):
-        '''exit_manager 兜底：进程退出（含 SIGTERM/崩溃）时再存一次 last.pt。'''
-        try:
-            if self._optimizer is not None:
-                path = os.path.join(self._config.ckpt_dir, 'last.pt')
-                self.save_checkpoint(path)
-                print(f'[*] Exit safety checkpoint saved to {path}')
-        except Exception as e:
-            print(f'[!] Exit safety save failed: {e}')
 
     def teardown(self):
         if torch.cuda.is_available():

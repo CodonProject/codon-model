@@ -45,19 +45,19 @@ class EpisodicAssociativeBlock(BasicModel):
         self.key_dim = key_dim
         self.capacity = capacity
         
-        # 钥匙矩阵 K [Capacity, D_key] (冻结)
+        # Key matrix K [Capacity, D_key] (frozen)
         keys = torch.randn(capacity, key_dim)
         threshold = torch.quantile(keys, 1.0 - sparsity, dim=1, keepdim=True)
         keys = torch.where(keys >= threshold, keys, torch.zeros_like(keys))
 
-        # L2 归一化保证多次内积重构时的尺度稳定
+        # L2 normalisation keeps the scale stable across repeated inner-product reconstruction
         keys = keys / (torch.norm(keys, dim=1, keepdim=True) + 1e-8) 
         self.register_buffer('K', keys)
         
-        # 记忆矩阵 W [D_val, D_key]
+        # Memory matrix W [D_val, D_key]
         self.register_buffer('W', torch.zeros(value_dim, key_dim))
         
-        # 槽位使用统计器 C [Capacity]
+        # Slot usage counter C [Capacity]
         self.register_buffer('usage_counts', torch.zeros(capacity, dtype=torch.long))
 
     @property
@@ -91,22 +91,22 @@ class EpisodicAssociativeBlock(BasicModel):
         ids: torch.Tensor,
         gammas: torch.Tensor
     ):
-        '''使用矩阵乘法进行 O(1) 复杂度的批量外积叠加'''
+        '''O(1) batched outer-product accumulation via matrix multiplication'''
         keys = self.K[ids]      # [B, D_key]
         
-        # 广播缩放因子：[B, D_val] * [B, 1]
+        # Broadcast scaling factor: [B, D_val] * [B, 1]
         scaled_values = values * gammas.unsqueeze(-1)
         
-        # 数学魔法：批量外积之和 == 转置矩阵相乘
+        # The trick: the sum of batched outer products == a transposed matrix multiply
         # W += V^T @ K
         self.W += torch.matmul(scaled_values.t(), keys)
         
-        # 批量更新 usage_counts (使用 scatter_add 避免相同 id 被覆盖)
+        # Batch-update usage_counts (scatter_add so duplicate ids are not overwritten)
         ones = torch.ones_like(ids, dtype=self.usage_counts.dtype)
         self.usage_counts.scatter_add_(0, ids, ones)
     
     def recall(self, id: int) -> Episode:
-        '''正交解耦读取'''
+        '''Orthogonal decoupled read'''
         if self.usage_counts[id] == 0:
             raise ValueError(f'Slot {id} is empty.')
             
@@ -118,7 +118,7 @@ class EpisodicAssociativeBlock(BasicModel):
         return Episode(id=id, key=key, value=value_hat)
     
     def associate(self, value: torch.Tensor, topk: int = 1) -> Association:
-        '''联想碰撞，用于前向寻找最相似的记忆槽位'''
+        '''Associative matching: finds the most similar memory slots in the forward pass'''
         projected = torch.matmul(self.W.t(), value)
         scores = torch.matmul(self.K, projected)
         mask = (self.usage_counts > 0).float()
@@ -145,8 +145,8 @@ class EpisodicAssociativeBlock(BasicModel):
         gamma: float = 1.0
     ) -> Episode:
         '''
-        自动聚类与记忆路由机制
-        自行推断新颖性阈值，并自动调度 consolidate 机制进行记忆碎片整理
+        Automatic clustering and memory routing mechanism
+        Infers the novelty threshold on its own and schedules the consolidate mechanism to defragment memory
         '''
         slots_per_class = self.capacity // total_class
         start_id = class_index * slots_per_class
@@ -209,7 +209,7 @@ class EpisodicAssociativeBlock(BasicModel):
         values: torch.Tensor,
         base_gamma: float = 1.0
     ):
-        '''适应 Batch Size 的自动聚类与记忆路由机制'''
+        '''Automatic clustering and memory routing that adapt to the batch size'''
         batch_size = values.size(0)
 
         if isinstance(class_indices, int):
@@ -323,14 +323,14 @@ class EpisodicAssociativeBlock(BasicModel):
                 self.usage_counts[empty_slots[0]] += num_c_samples
                 continue
 
-            # 2. 向量化 Recall
+            # 2. Vectorised recall
             used_keys = self.K[used_slots] 
             stored_values = torch.matmul(self.W, used_keys.t()).t()
             
             counts = self.usage_counts[used_slots].unsqueeze(1).float()
             stored_values = stored_values / counts
 
-            # 3. 向量化相似度计算
+            # 3. Vectorised similarity computation
             val_norm = torch.nn.functional.normalize(c_values, p=2, dim=1)
             stored_norm = torch.nn.functional.normalize(stored_values, p=2, dim=1)
             sim = torch.matmul(val_norm, stored_norm.t()) 
@@ -338,7 +338,7 @@ class EpisodicAssociativeBlock(BasicModel):
             best_sims, best_local_indices = torch.max(sim, dim=1)
             best_slot_ids = used_slots[best_local_indices]
 
-            # 4. 向量化动态阈值
+            # 4. Vectorised dynamic threshold
             if len(used_slots) >= 2:
                 internal_sim = torch.matmul(stored_norm, stored_norm.t())
                 mask_off_diag = ~torch.eye(len(used_slots), dtype=torch.bool, device=device)
@@ -369,8 +369,8 @@ class EpisodicAssociativeBlock(BasicModel):
 
     def consolidate(self, class_index: int, total_class: int, threshold: float) -> bool:
         '''
-        离线记忆压缩
-        寻找该类中最相似的两个槽位，若其相似度达到 threshold，则融合并腾出空位。
+        Offline memory compression
+        Finds the two most similar slots in the class and, if their similarity reaches threshold, merges them and frees a slot.
         '''
         slots_per_class = self.capacity // total_class
         start_id = class_index * slots_per_class
@@ -420,9 +420,9 @@ class EpisodicAssociativeBlock(BasicModel):
         repeat: int
     ) -> CodonDataset:
         '''
-        生成睡眠阶段的重放数据集
-        遍历所有已使用的记忆槽位，根据槽位索引推断类别标签，
-        通过 recall 提纯特征，并按照 repeat 次数重复扩充数据集。
+        Builds the replay dataset for the sleep phase
+        Walks over every used memory slot, infers the class label from the slot index,
+        refines the features through recall, and repeats them `repeat` times to grow the dataset.
         '''
         replayed_data = []
         slots_per_class = self.capacity // total_class
@@ -446,14 +446,14 @@ class EpisodicAssociativeBlock(BasicModel):
         seen: set = None
     ) -> Union[int, str]:
         '''
-        重写参数统计方法。
-        由于 EAB 的核心“权重” (W, K) 被注册为无梯度的 Buffer 以执行外积叠加，
-        常规的参数统计会忽略它们。此方法将其正确计入，并支持动态的 active_only 计算。
+        Overrides the parameter counting method.
+        Since EAB's core "weights" (W, K) are registered as gradient-free buffers to perform the outer-product accumulation,
+        the regular parameter count ignores them. This method counts them correctly and supports dynamic active_only computation.
         '''
         if seen is None:
             seen = set()
 
-        # 1. 先调用父类方法，获取可能的标准 Parameter 计数（以防未来在块内添加了归一化层等）
+        # 1. Call the parent first to get the standard Parameter count (in case normalisation layers etc. are added to the block later)
         total = super().count_params(
             trainable_only=trainable_only, 
             active_only=active_only, 

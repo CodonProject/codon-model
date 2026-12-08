@@ -1,53 +1,53 @@
 '''
-INT4 权重 + INT8 激活（W4A8）的 GEMM 实现与量化辅助。
+INT4 weights + INT8 activations (W4A8) GEMM and quantisation helpers.
 
-## 为什么是 W4A8 而不是 W4A4
+## Why W4A8 rather than W4A4
 
-- 权重是**静态**的，可以用 per-channel 的对称 int4（`[-7, 7]`）把显存/带宽压到
-  int8 的一半、bf16 的四分之一，误差还能靠训练吸收；
-- 激活是**动态**的（每个 batch 的 `amax` 都可能变），int4 只有 15 个电平，
-  per-token 再切成 per-group 也难保住精度；而 int8 激活已经能把量化误差压到
-  ~1%，付出的带宽可以接受。
-- 硬件上 int4 也没有独立的 tensor core mma：本模块的做法是**在 kernel 内把
-  int4 解包成 int8，再走 int8 tensor core**（`tl.dot(int8, int8) -> int32`）。
-  所以真正的收益是「权重带宽减半 + 解包在寄存器里免费完成」，FLOPs 与 int8 相同。
+- Weights are **static**, so per-channel symmetric int4 (`[-7, 7]`) cuts memory/bandwidth to
+  half of int8 and a quarter of bf16, and training can absorb the error;
+- Activations are **dynamic** (every batch can change `amax`); int4 has only 15 levels,
+  so per-token plus per-group splitting still struggles to keep precision, whereas int8 activations
+  already push quantisation error to ~1% at acceptable bandwidth cost.
+- Int4 has no dedicated tensor-core mma either: this module **unpacks int4 to int8 inside the kernel
+  and uses the int8 tensor core** (`tl.dot(int8, int8) -> int32`).
+  The real win is "half the weight bandwidth + unpacking for free in registers"; FLOPs match int8.
 
-## 量化口径
+## Quantisation scheme
 
-- **激活：per-token 动态 int8**（复用 `codon.qat.int8.quantize_per_token`）；
-- **权重：对称 int4**（`scale = amax / 7`），存储为 `uint8 [N, K // 2]`，
-  两个 nibble 打包相邻两个 K 下标：`nibble = q + 8`（offset-binary，`0` 是空闲码点），
-  低 nibble 管偶数 K、高 nibble 管奇数 K；
-- **scale 的粒度**：默认 per-channel（`[N, 1]`）；给 `group_size=G` 时沿 K 每 G 个
-  元素一个 scale（`[N, K // G]`）。`G` 越小误差越小、scale 流量越大，32–128 是常见档位
-  （本机实测 64 是精度/速度的折中，见文档）；
-- 因为用 int8 tensor core，**K 必须 16 对齐**（int4 打包还额外要求 K 是偶数，
-  group-wise 还要求 `K % G == 0` 且 `G % 16 == 0`）；
-- 输出 bf16（可选 fused bias）。
+- **Activations: per-token dynamic int8** (reuses `codon.qat.int8.quantize_per_token`);
+- **Weights: symmetric int4** (`scale = amax / 7`), stored as `uint8 [N, K // 2]`,
+  two nibbles pack adjacent K indices: `nibble = q + 8` (offset-binary, `0` is a free code point),
+  low nibble holds even K, high nibble holds odd K;
+- **Scale granularity**: per-channel (`[N, 1]`) by default; with `group_size=G` one scale per G
+  elements along K (`[N, K // G]`). Smaller G means less error and more scale traffic; 32-128 are
+  common choices (measured here, 64 was the precision/speed compromise; see the docs);
+- Because it uses the int8 tensor core, **K must be 16-aligned** (int4 packing also requires an even K,
+  and group-wise requires `K % G == 0` and `G % 16 == 0`);
+- Output is bf16 (optional fused bias).
 
-## 数值预期
+## Expected numerics
 
-W4A8 的权重相对误差量级是 `1 / 7 / 2 ≈ 7%`（每个权重独立舍入），比 int8 的
-`~0.4%` 大一个数量级以上，所以：
+The relative weight error of W4A8 is `1 / 7 / 2 ~= 7%` (each weight rounds independently), an order of
+magnitude above int8's `~0.4%`, so:
 
-- 训练时（QAT）让网络适应这种误差，最后几层/路由器这类敏感层应保持 bf16；
-- 推理时若要更小的误差，用 **group-wise** 量化（`group_size=32/64/128`，每 G 个 K
-  一个 scale）。per-channel 的误差来自「一行里最大的那个权重决定整行步长」，
-  group-wise 把这个 amax 摊到 G 个元素上，随机高斯权重下实测（K=768，`mean|Δ|/mean|w|`）
-  权重相对误差 15.05%（per-channel）→ 12.57%（G=128）→ 11.45%（G=64）→
-  10.19%（G=32）→ 8.73%（G=16），W4A8 输出误差 13.89% → 11.75 / 10.78 / 9.73 / 8.56%。
-  代价是 scale 流量变为 `K/G` 倍、GEMM 里按 K 块做 float32 累加，本机实测
-  `M=4096,K=768,N=3072`：per-channel 0.30 ms、G=128 0.26、G=64 0.26、G=32 0.44
-  （G≈128/64 基本免费，G=32 起变慢；`G < 32` 时 `tl.dot` 收缩维不够，只能走 torch 退路）。
+- During training (QAT) let the network adapt; sensitive layers such as the last layers / routers should stay bf16;
+- At inference, use **group-wise** quantisation (`group_size=32/64/128`, one scale per G K
+  elements) for lower error. Per-channel error comes from "the single largest weight in a row sets that row's step",
+  group-wise spreads that amax over G elements; with random Gaussian weights (K=768, `mean|d|/mean|w|`)
+  the relative weight error is 15.05% (per-channel) -> 12.57% (G=128) -> 11.45% (G=64) ->
+  10.19% (G=32) -> 8.73% (G=16), and W4A8 output error 13.89% -> 11.75 / 10.78 / 9.73 / 8.56%.
+  The cost is `K/G` times the scale traffic and float32 accumulation per K block in the GEMM; measured here at
+  `M=4096,K=768,N=3072`:per-channel 0.30 ms,G=128 0.26,G=64 0.26,G=32 0.44
+  (G~=128/64 is essentially free, slower from G=32; for `G < 32` `tl.dot` has too small a reduction dim and the torch fallback is used).
 
-## 约束与坑
+## Constraints and pitfalls
 
-- `K % 2 == 0` 才能打包，`K % 16 == 0` 才走 tensor core，否则自动退回
-  「解包 + bf16 matmul」（数值等价，只是慢）；
-- uint8 的 `>> 4` 是逻辑右移（高位补 0），正好对应 offset-binary 的高 nibble；
-- `tl.interleave(lo, hi)` 在最后一维交替拼接，正好把 `[BLOCK_N, BLOCK_K//2]`
-  还原成 `[BLOCK_N, BLOCK_K]` 的 K 顺序（偶数位在前）；
-- 解包后是 int8 的 `[-7, 7]`（不是 `[-8, 7]`），`±7² × K` 的 int32 累加余量很大。
+- `K % 2 == 0` to pack, `K % 16 == 0` for tensor cores, otherwise it falls back automatically
+  to "unpack + bf16 matmul" (numerically equivalent, just slower);
+- uint8 `>> 4` is a logical shift (zero fill), exactly what the offset-binary high nibble needs;
+- `tl.interleave(lo, hi)` interleaves along the last dim, turning `[BLOCK_N, BLOCK_K//2]` back
+  into `[BLOCK_N, BLOCK_K]` in K order (even indices first);
+- Unpacked values are int8 `[-7, 7]` (not `[-8, 7]`), leaving plenty of int32 headroom for `7^2 * K`.
 '''
 
 import torch
@@ -68,15 +68,15 @@ __all__ = [
     'w4a8_linear',
 ]
 
-# 对称 int4 的正向最大值；负向取 -7（不用 -8，保持严格对称，误差不偏置）。
+# Symmetric int4 positive max; the negative side uses -7 (not -8) to stay strictly symmetric with unbiased error.
 INT4_MAX = 7
 
 _MIN_K_ALIGN = 16
 _EPS = 1e-5
-# group-wise scale 的默认建议值（`Int4Linear` 的默认仍是 per-channel）。
+# Suggested default for group-wise scales (`Int4Linear` still defaults to per-channel).
 DEFAULT_GROUP_SIZE = 64
-# 小张量（如单层权重 < 64K 元素）用 torch 版更划算：融合 kernel 的 launch 固定开销
-# 和 5 个 elementwise 差不多，不值得多一次编译。
+# For small tensors (e.g. a single weight layer < 64K elements) the torch version is cheaper: the fused kernel's fixed
+# launch cost is about the same as 5 elementwise ops, so an extra compile is not worth it.
 _UNPACK_MIN_NUMEL = 1 << 16
 
 
@@ -85,10 +85,10 @@ if HAS_TRITON:
     @triton.jit
     def _unpack_int4_kernel(packed_ptr, out_ptr, N, BLOCK: tl.constexpr):
         '''
-        一次 kernel 完成解包：读 uint8，写 int8（`[-8, 7]`）。
+        Unpack in a single kernel: read uint8, write int8 (`[-8, 7]`).
 
-        写出时用 `tl.join` 把 (lo, hi) 拼成连续的 `[BLOCK, 2]` 再 store ——
-        **不要**分别写 `2*offs` / `2*offs+1`，那是非合并写，实测慢 10 倍。
+        Store via `tl.join` packing (lo, hi) into contiguous `[BLOCK, 2]` -
+        **never** write `2*offs` / `2*offs+1` separately: that is an uncoalesced store, measured 10x slower.
         '''
         pid = tl.program_id(0)
         offs = pid * BLOCK + tl.arange(0, BLOCK)
@@ -116,21 +116,21 @@ def _unpack_int4_triton(packed: torch.Tensor, dtype: torch.dtype = torch.int8) -
 
 def pack_int4(q: torch.Tensor) -> torch.Tensor:
     '''
-    把取值在 `[-8, 7]` 的 int8 张量沿最后一维两两打包成 uint8。
+    Pack an int8 tensor valued in `[-8, 7]` into uint8 two at a time along the last dim.
 
-    布局：`packed[..., i] = (q[..., 2i] + 8) | ((q[..., 2i+1] + 8) << 4)`。
+    Layout: `packed[..., i] = (q[..., 2i] + 8) | ((q[..., 2i+1] + 8) << 4)`.
 
     Args:
-        q: int8 张量，最后一维必须是偶数。
+        q: int8 tensor whose last dim must be even.
 
     Returns:
-        uint8 张量，最后一维是 `q.shape[-1] // 2`。
+        uint8 tensor whose last dim is `q.shape[-1] // 2`.
     '''
     if q.dtype != torch.int8:
         q = q.to(torch.int8)
     K = q.shape[-1]
     if K % 2 != 0:
-        raise ValueError(f'pack_int4 需要最后一维为偶数，得到 {K}')
+        raise ValueError(f'pack_int4 requires an even last dim, got {K}')
     u = (q.to(torch.int16) + 8).clamp_(0, 15).to(torch.uint8)
     lo = u[..., 0::2]
     hi = u[..., 1::2]
@@ -139,14 +139,14 @@ def pack_int4(q: torch.Tensor) -> torch.Tensor:
 
 def unpack_int4(packed: torch.Tensor, dtype: torch.dtype = torch.int8) -> torch.Tensor:
     '''
-    `pack_int4` 的逆运算。
+    Inverse of `pack_int4`.
 
     Args:
-        packed: uint8 张量，最后一维是打包后的字节数。
-        dtype: 输出类型；`torch.int8` 给出 `[-8, 7]` 的整数值，浮点类型则给出反量化前的整数值。
+        packed: uint8 tensor whose last dim is the packed byte count.
+        dtype: output type; `torch.int8` yields integers in `[-8, 7]`, float types yield the pre-dequant integers.
 
     Returns:
-        形状 `packed.shape[:-1] + (2 * packed.shape[-1],)`。
+        Shape `packed.shape[:-1] + (2 * packed.shape[-1],)`.
     '''
     if packed.dtype != torch.uint8:
         packed = packed.to(torch.uint8)
@@ -162,24 +162,24 @@ def unpack_int4(packed: torch.Tensor, dtype: torch.dtype = torch.int8) -> torch.
 def quantize_weight_int4(w: torch.Tensor, eps: float = _EPS,
                          group_size: int = None):
     '''
-    对称量化到 int4 并打包。
+    Symmetrically quantise to int4 and pack.
 
     Args:
-        w: `[N, K]` 浮点权重（任意 dtype，内部用 fp32 计算）。
-        eps: scale 下限，避免全零行除零。
-        group_size: `None` 为 per-channel（每个输出通道一个 scale，`[N, 1]`）；
-            给 `G` 时沿 K 轴每 G 个元素一个 scale（`[N, K // G]`），要求
-            `K % G == 0`、`G % 2 == 0`（打包按相邻两个 K 拼字节）。
+        w: `[N, K]` float weight (any dtype; computed in fp32 internally).
+        eps: scale floor, avoiding division by zero on all-zero rows.
+        group_size: `None` = per-channel (one scale per output channel, `[N, 1]`);
+            with `G`, one scale per G elements along K (`[N, K // G]`); requires
+            `K % G == 0` and `G % 2 == 0` (packing pairs adjacent K).
 
     Returns:
-        (packed, scale)：`packed` 为 uint8 `[N, K // 2]`；`scale` 为 float32
-        `[N, 1]`（per-channel）或 `[N, K // G]`（group-wise）。
+        (packed, scale): `packed` is uint8 `[N, K // 2]`; `scale` is float32
+        `[N, 1]` (per-channel) or `[N, K // G]` (group-wise).
     '''
     if w.dim() != 2:
-        raise ValueError(f'quantize_weight_int4 只接受二维权重，得到 {tuple(w.shape)}')
+        raise ValueError(f'quantize_weight_int4 only accepts 2-D weights, got {tuple(w.shape)}')
     K = w.shape[1]
     if K % 2 != 0:
-        raise ValueError(f'INT4 打包要求 in_features 为偶数，得到 {K}')
+        raise ValueError(f'INT4 packing requires an even in_features, got {K}')
     wf = w.float()
     if group_size is None:
         amax = wf.abs().amax(dim=-1, keepdim=True)
@@ -189,10 +189,10 @@ def quantize_weight_int4(w: torch.Tensor, eps: float = _EPS,
 
     group_size = int(group_size)
     if group_size <= 0 or group_size % 2 != 0:
-        raise ValueError(f'group_size 必须是正偶数，得到 {group_size}')
+        raise ValueError(f'group_size must be a positive even number, got {group_size}')
     if K % group_size != 0:
-        raise ValueError(f'group-wise 量化要求 K % group_size == 0，'
-                         f'得到 K={K}, group_size={group_size}')
+        raise ValueError(f'group-wise quantisation requires K % group_size == 0, '
+                         f'got K={K}, group_size={group_size}')
     wg = wf.reshape(wf.shape[0], K // group_size, group_size)
     amax = wg.abs().amax(dim=-1)                              # [N, K // G]
     scale = (amax / float(INT4_MAX)).clamp_min(eps)
@@ -204,7 +204,7 @@ def quantize_weight_int4(w: torch.Tensor, eps: float = _EPS,
 def _apply_int4_scale(w: torch.Tensor, scale: torch.Tensor,
                       dtype: torch.dtype = torch.bfloat16,
                       group_size: int = None) -> torch.Tensor:
-    '''把（已解包的）int4 整数值按 per-channel / group-wise scale 反量化。'''
+    '''Dequantise (already unpacked) int4 integer values with per-channel / group-wise scales.'''
     scale = scale.float()
     if scale.dim() == 2 and scale.shape[1] > 1:
         K = w.shape[1]
@@ -219,10 +219,10 @@ def dequantize_int4(packed: torch.Tensor, scale: torch.Tensor,
                     dtype: torch.dtype = torch.bfloat16,
                     group_size: int = None) -> torch.Tensor:
     '''
-    `unpack_int4(packed) * scale`。
+    `unpack_int4(packed) * scale`.
 
-    `scale` 为 `[N, 1]` 时按行广播（per-channel）；为 `[N, K // G]` 时按 K 轴分组
-    广播（group-wise，`group_size` 可省，缺省从形状反推）。
+    With `scale` shaped `[N, 1]` it broadcasts per row (per-channel); with `[N, K // G]` it groups along K
+    (group-wise; `group_size` may be omitted and is inferred from the shape).
     '''
     w = unpack_int4(packed, dtype=torch.float32)
     return _apply_int4_scale(w, scale, dtype, group_size)
@@ -231,7 +231,7 @@ def dequantize_int4(packed: torch.Tensor, scale: torch.Tensor,
 def _int4_gemm_torch(a: torch.Tensor, b_packed: torch.Tensor,
                      sa: torch.Tensor, sb: torch.Tensor,
                      group_size: int = None):
-    '''退路：解包成 int8，再反量化成 bf16 matmul（与 kernel 数学等价）。'''
+    '''Fallback: unpack to int8, then dequantise into a bf16 matmul (mathematically equal to the kernel).'''
     b = unpack_int4(b_packed, dtype=torch.int8)
     x = dequantize(a, sa)
     if group_size is None and sb.dim() == 2 and sb.shape[1] > 1:
@@ -250,7 +250,7 @@ if HAS_TRITON:
         HAS_BIAS: tl.constexpr,
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
     ):
-        '''与 `_int8_gemm_kernel` 相同，只是 B 是打包的 uint8，块内解包成 int8。'''
+        '''Same as `_int8_gemm_kernel` except B is packed uint8, unpacked to int8 inside each block.'''
         pid_m = tl.program_id(0)
         pid_n = tl.program_id(1)
         rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -259,7 +259,7 @@ if HAS_TRITON:
         rk2 = tl.arange(0, BLOCK_K // 2)
 
         a_ptrs = a_ptr + rm[:, None] * K + rk[None, :]
-        # B: [N, K//2] 的 uint8 行主序
+        # B: [N, K//2] uint8, row-major
         b_ptrs = b_ptr + rn[:, None] * (K // 2) + rk2[None, :]
 
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.int32)
@@ -295,11 +295,11 @@ if HAS_TRITON:
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
     ):
         '''
-        group-wise 的「解包后再算」版本：`b` 已是 int8 `[N, K]`，`sb` 是
-        `[N, K // GROUP]`。
+        Group-wise "unpack then compute" version: `b` is already int8 `[N, K]`, `sb` is
+        `[N, K // GROUP]`.
 
-        比在 K 循环里现场解包快一倍（tile 内 `tl.interleave` 的布局转换很贵），
-        代价是多一次解包 kernel 的读写（`K=768, N=3072` 时约 30 µs）。
+        Twice as fast as unpacking inside the K loop (the in-tile `tl.interleave` layout conversion is expensive),
+        at the cost of one extra unpack kernel read/write (~30 us at `K=768, N=3072`).
         '''
         pid_m = tl.program_id(0)
         pid_n = tl.program_id(1)
@@ -349,7 +349,7 @@ def _triton_launch(a, b_packed, sa, sb, bias=None, block_m=64, block_n=64, block
 
 def _triton_launch_grouped_int8(a, b_i8, sa, sb, group_size, bias=None,
                                 block_m=64, block_n=64):
-    '''group-wise GEMM 的「先解包、再算」版本：`b_i8` 是 int8 `[N, K]`。'''
+    '''Group-wise GEMM in "unpack first, then compute" form: `b_i8` is int8 `[N, K]`.'''
     M, K = a.shape
     N = b_i8.shape[0]
     group = int(group_size)
@@ -376,35 +376,35 @@ def int4_gemm(
     group_size: int = None,
 ):
     '''
-    `out = (a_i8 @ unpack(b_u4)ᵀ) × sa × sb (+ bias)`，输出 bf16 `[M, N]`。
+    `out = (a_i8 @ unpack(b_u4).T) * sa * sb (+ bias)`, output bf16 `[M, N]`.
 
-    三条 CUDA 快路径（数学等价）：
+    Three CUDA fast paths (mathematically equivalent):
 
-    - **per-channel**（`sb` 形如 `[N, 1]`）、`fused=False`（默认）：先用一次
-      `_unpack_int4_kernel` 把权重解包成 int8，再走 `codon.qat.int8.int8_gemm`。
-      本机实测比融合版快 —— int8 dot 的 operand 布局不用在 kernel 内重排，
-      解包的 2.4 MB 写回远便宜于在 tile 里 `tl.interleave` 的开销；
-    - **per-channel**、`fused=True`：`_int4_gemm_kernel` 在 GEMM 的 K 循环里现场解包，
-      省掉一次权重读写，但多出寄存器/SMEM 布局转换（本机更慢，仅作对照）；
-    - **group-wise**（`sb` 形如 `[N, K // G]`）：先 `unpack_int4` 解包一次，再走
-      `_int8_group_scale_kernel`（K 循环按 G 分块，每块乘本组 scale 累加 float32）。
-      比在 tile 里现场解包的版本快约一倍（`M=4096,K=768,N=3072`：0.52 → 0.26 ms）；
-      `G < 32` 时 `tl.dot` 的收缩维不够，退回 torch 解包 + bf16 matmul（慢但正确）。
-      `group_size` 可省，缺省从 `sb` 形状反推。
+    - **per-channel** (`sb` shaped `[N, 1]`), `fused=False` (default): first unpack the weights to int8 with
+      one `_unpack_int4_kernel` pass, then go through `codon.qat.int8.int8_gemm`.
+      Measured faster than the fused version here: the int8 dot operands need no in-kernel reshuffle, and
+      the 2.4 MB unpack write-back is far cheaper than `tl.interleave` inside a tile;
+    - **per-channel**, `fused=True`: `_int4_gemm_kernel` unpacks on the fly inside the GEMM K loop,
+      saving one weight read/write but adding register/SMEM layout conversions (slower here; kept for comparison);
+    - **group-wise** (`sb` shaped `[N, K // G]`): unpack once with `unpack_int4`, then run
+      `_int8_group_scale_kernel` (the K loop walks G-sized blocks, multiplying each group's scale into the float32 sum).
+      About twice as fast as the in-tile unpack version (`M=4096,K=768,N=3072`: 0.52 -> 0.26 ms);
+      for `G < 32` `tl.dot`'s reduction dim is too small, falling back to torch unpack + bf16 matmul (slow but correct).
+      `group_size` may be omitted and is inferred from `sb`'s shape.
 
     Args:
-        a: int8 `[M, K]`，由 `quantize_per_token` 产生。
-        b_packed: uint8 `[N, K // 2]`，由 `quantize_weight_int4` 产生。
-        sa: `[M, 1]` 激活 scale。
-        sb: `[N, 1]` 权重 scale（per-channel）或 `[N, K // G]`（group-wise）。
-        bias: 可选 `[N]`（kernel 内 fp32 相加）。
-        fused: 是否用「GEMM 内解包」的融合 kernel（只影响 per-channel）。
-        group_size: group-wise 的分组大小；不给则按 `sb` 反推。
+        a: int8 `[M, K]` produced by `quantize_per_token`.
+        b_packed: uint8 `[N, K // 2]` produced by `quantize_weight_int4`.
+        sa: `[M, 1]` activation scale.
+        sb: `[N, 1]` weight scale (per-channel) or `[N, K // G]` (group-wise).
+        bias: optional `[N]` (added in fp32 inside the kernel).
+        fused: use the "unpack inside GEMM" kernel (affects per-channel only).
+        group_size: group-wise group size; inferred from `sb` when omitted.
 
     Returns:
-        bf16 `[M, N]`。
+        bf16 `[M, N]`.
     '''
-    assert a.dim() == 2 and b_packed.dim() == 2, 'int4_gemm 只接受二维输入'
+    assert a.dim() == 2 and b_packed.dim() == 2, 'int4_gemm only accepts 2-D inputs'
     K = a.shape[1]
     grouped = sb.dim() == 2 and sb.shape[1] > 1
     fast = (
@@ -416,11 +416,11 @@ def int4_gemm(
     )
     if grouped:
         group_size = int(group_size) if group_size else K // sb.shape[1]
-        # int8 tensor core 的收缩维至少 32：GROUP=16 只能走 torch 退路（慢但正确）。
+        # the int8 tensor core needs a reduction dim >= 32: GROUP=16 must use the torch fallback (slow but correct).
         if fast and group_size >= 32:
-            # 先把权重解包成 int8（join kernel，`K=768, N=3072` 约 30 µs），再走
-            # 「int8 dot + 每组 scale」。比在 K 循环里现场解包快约一倍：tile 内的
-            # `tl.interleave` 布局转换贵，解包的一次读写便宜。
+            # unpack the weights to int8 first (join kernel, ~30 us at `K=768, N=3072`), then run
+            # "int8 dot + per-group scale". About twice as fast as unpacking inside the K loop: the in-tile
+            # `tl.interleave` layout conversion is expensive, one unpack read/write is cheap.
             b_i8 = unpack_int4(b_packed, torch.int8).contiguous()
             return _triton_launch_grouped_int8(a.contiguous(), b_i8,
                                                sa.reshape(-1), sb.float().contiguous(),
@@ -447,10 +447,10 @@ def w4a8_linear(
     group_size: int = None,
 ):
     '''
-    带动态量化的 W4A8 线性层（fake-quant 前向）：`x` 任意 `[..., in]`，`weight` 为 `[out, in]`。
+    W4A8 linear layer with dynamic quantisation (fake-quant forward): `x` any `[..., in]`, `weight` `[out, in]`.
 
-    激活在本次调用内量化到 int8、权重在本次调用内量化到 int4 并打包，输出 bf16。
-    梯度不经过本函数——需要反向时用 `codon.qat.Int4Linear`。
+    Activations quantise to int8 and weights to packed int4 inside this call; output is bf16.
+    Gradients do not flow through this function - use `codon.qat.Int4Linear` when you need backward.
     '''
     shape = x.shape
     x2 = x.reshape(-1, shape[-1])

@@ -1,6 +1,6 @@
-# 注意力机制包：从单体 codon/block/attention.py 机制级拆分而来。
-# 本轮只拆出纯 MHA（mha.py）；MLA/HCA/CSA/KEV 暂留在 _legacy.py，
-# 保持 from codon.block.attention import X 的对外兼容。
+# Attention package: split at mechanism granularity out of the monolithic codon/block/attention.py.
+# This round only pure MHA (mha.py) was extracted; MLA/HCA/CSA/KEV stay in _legacy.py for now,
+# keeping `from codon.block.attention import X` backwards compatible.
 from codon.block.attention.mha import MultiHeadAttention
 from codon.block.attention.base import BasicAttention, BasicLinearAttention
 from codon.block.attention.gdn import GatedDeltaAttention

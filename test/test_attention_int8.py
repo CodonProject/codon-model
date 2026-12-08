@@ -1,9 +1,9 @@
 '''
-GQA / MHA 的 INT8（W8A8 QAT）投影：接线、数值、梯度、缓存、冻结、策略。
+INT8 (W8A8 QAT) projections of GQA / MHA: wiring, numerics, gradients, cache, freezing, policy.
 
-注意 `Int8Linear` 的形状启发式：`out_features < 256`（GQA 的 k/v 投影就是这种）
-或 `in_features % 16 != 0` 时自动走 bf16 快路径，因为量化开销大于 GEMM 收益
-（见 `codon/qat/int8_linear.py::int8_fast_path_enabled` 里的实测）。
+Note `Int8Linear`'s shape heuristic: with `out_features < 256` (exactly GQA's k/v projections)
+or `in_features % 16 != 0` it takes the bf16 fast path automatically, because quantisation costs more than the GEMM saves
+(see the measurements in `codon/qat/int8_linear.py::int8_fast_path_enabled`).
 '''
 
 import sys, os, unittest
@@ -54,7 +54,7 @@ class TestWiring(unittest.TestCase):
         for name in ('q_proj', 'k_proj', 'v_proj', 'o_proj'):
             self.assertIsInstance(getattr(model, name), Int8Linear, name)
         self.assertEqual(model.int8_projections, ('q_proj', 'k_proj', 'v_proj', 'o_proj'))
-        self.assertNotIsInstance(model.g_proj, Int8Linear)   # sigmoid 门保持高精度
+        self.assertNotIsInstance(model.g_proj, Int8Linear)   # sigmoid gate stays high precision
         self.assertIsInstance(model.q_norm, torch.nn.RMSNorm)
         self.assertIsInstance(model.k_norm, torch.nn.RMSNorm)
 
@@ -87,7 +87,7 @@ class TestWiring(unittest.TestCase):
         plain, quant = _layer('none'), _layer('attn')
         plain_keys = set(plain.state_dict().keys())
         quant_keys = set(quant.state_dict().keys())
-        self.assertEqual(plain_keys, quant_keys)          # int8 buffer 不持久化
+        self.assertEqual(plain_keys, quant_keys)          # int8 buffers are not persisted
         quant.load_state_dict(plain.state_dict(), strict=True)
 
 
@@ -95,8 +95,8 @@ class TestFastPathHeuristic(unittest.TestCase):
     def test_thresholds(self):
         self.assertTrue(int8_fast_path_enabled(768, 768))
         self.assertTrue(int8_fast_path_enabled(768, 3072))
-        self.assertFalse(int8_fast_path_enabled(768, 192))   # GQA k/v 投影：量化不划算
-        self.assertFalse(int8_fast_path_enabled(100, 768))   # K 不对齐 → kernel 不可用
+        self.assertFalse(int8_fast_path_enabled(768, 192))   # GQA k/v projections: quantisation does not pay
+        self.assertFalse(int8_fast_path_enabled(100, 768))   # K not aligned -> kernel unavailable
 
     def test_narrow_layer_falls_back_to_full_precision(self):
         layer = Int8Linear(96, 24, bias=False).to(device=DEV, dtype=DT)
@@ -154,7 +154,7 @@ class TestNumerics(unittest.TestCase):
             self.assertIsNotNone(gq, name)
             self.assertTrue(torch.isfinite(gq).all(), name)
             self.assertGreater(_cos(gb, gq), 0.99, name)
-        self.assertGreater(_cos(xb.grad, xq.grad), 0.99)      # STE 的 dx 依旧正确
+        self.assertGreater(_cos(xb.grad, xq.grad), 0.99)      # STE's dx is still correct
 
     def test_gate_and_norm_have_gradients(self):
         model = self._quantised('attn')
@@ -205,7 +205,7 @@ class TestCacheAndFreeze(unittest.TestCase):
         before = model(x).output.float()
         for module in model.modules():
             if isinstance(module, Int8Linear):
-                module.force_int8 = True      # 小 M 默认退 bf16，这里比对 int8 路径
+                module.force_int8 = True      # small M falls back to bf16 by default; compare the int8 path here
                 module.freeze()
         after = model(x).output.float()
         self.assertLess(float((before - after).abs().max()), 1e-6)
@@ -240,7 +240,7 @@ class TestPolicy(unittest.TestCase):
         self.assertFalse(policy.should_quantize('blocks.0.ffn.moe.gate'))
 
     def test_apply_policy_to_existing_layer(self):
-        # 路径里要出现 `attn`，这也是 decoder 里实际的布局（`...decoder.0.attn.q_proj`）
+        # The path must contain `attn`, which is the real decoder layout (`...decoder.0.attn.q_proj`)
         class Wrapper(torch.nn.Module):
             def __init__(self, attn):
                 super().__init__()
@@ -249,10 +249,10 @@ class TestPolicy(unittest.TestCase):
         model = Wrapper(_layer('none'))
         replaced = apply_int8_qat_by_name(model, QATPolicy.attention())
         self.assertEqual(replaced, 4)
-        self.assertEqual(apply_int8_qat_by_name(model, QATPolicy.attention()), 0)  # 幂等
+        self.assertEqual(apply_int8_qat_by_name(model, QATPolicy.attention()), 0)  # idempotent
 
     def test_bare_attention_needs_the_constructor_flag(self):
-        # 单独一个 MultiHeadAttention 时路径里没有 `attn`，策略匹配不到——用 ctor 的 qat=
+        # A standalone MultiHeadAttention has no `attn` in its path, so the policy misses it - use the ctor's qat=
         bare = _layer('none')
         self.assertEqual(apply_int8_qat_by_name(bare, QATPolicy.attention()), 0)
         self.assertEqual(len(_layer('attn').int8_projections), 4)
@@ -260,15 +260,15 @@ class TestPolicy(unittest.TestCase):
 
 class TestNarrowGqaProjections(unittest.TestCase):
     def test_small_kv_projections_stay_accurate(self):
-        # num_kv_heads=1, head_dim=64 → kv_dim=64 < 256，k/v 走 bf16 快路径。
+        # num_kv_heads=1, head_dim=64 -> kv_dim=64 < 256, so k/v take the bf16 fast path.
         base = _layer('none', num_kv_heads=1)
         model = _layer('attn', num_kv_heads=1)
         model.load_state_dict(base.state_dict(), strict=True)
-        self.assertIsInstance(model.k_proj, Int8Linear)          # 模块类型仍是 int8
+        self.assertIsInstance(model.k_proj, Int8Linear)          # module type is still int8
         x = torch.randn(2, 16, 256, device=DEV, dtype=DT)
         expected = base(x).output.float()
         got = model(x).output.float()
-        # q/o 仍是 int8，所以不是逐位相等，但 k/v 不引入额外误差
+        # q/o stay int8, so not bit-exact, but k/v add no extra error
         self.assertGreater(_cos(got, expected), 0.995)
 
 

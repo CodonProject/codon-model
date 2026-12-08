@@ -1,52 +1,52 @@
 '''
-强制 JSON 采样（grammar / constrained decoding）。
+Forced JSON sampling (grammar / constrained decoding).
 
-思路：把「合法 JSON」写成一个字符级增量状态机 `JSONGrammar`，再用 `TokenVocab`
-（tokenizer 词表 + 预分类索引）在每一步算出「哪些 token 走完仍然落在合法 JSON 前缀上」，
-由 `Sampler` 把这些 token 以外的 logits 全部置为 -inf。于是就算 logits 是随机的，
-输出也一定可以被 `json.loads` 解析；给定 JSON Schema 时还会进一步约束键名、必填项、
-类型与 enum 取值。
+Idea: model "valid JSON" as a character-level incremental state machine ``JSONGrammar``, then use ``TokenVocab``
+(tokenizer vocabulary + pre-classified indexes) at each step to compute which tokens still leave a valid JSON prefix;
+``Sampler`` then sets every other logit to -inf. Even with random logits the output can always be parsed by
+``json.loads``; given a JSON Schema it further constrains key names, required entries,
+types and enum values.
 
-代价控制：词表被预分成「纯文字 token」（在字符串/自由键名状态下无条件合法）与
-「含 `"` / `\\` / 控制字符的 token」（只校验特殊后缀），因此长字符串这种最常见的
-情形是 O(1) 判定的；其余状态按首字符分桶，只对可能通过的那几桶做完整校验。
+Cost control: the vocabulary is pre-split into "plain text tokens" (always valid inside strings / free key names) and
+"tokens containing `"` / `\\` / control characters" (only their special suffix is validated), so the common case of a
+long string is O(1); other states bucket by first character and only fully validate buckets that can pass.
 
     from codon.model.grammar import build_json_constraint
 
-    # 只保证是合法 JSON 对象
+    # only guarantees a valid JSON object
     c = build_json_constraint(tokenizer, mode='object', eos_token_id=im_end_id)
 
-    # 保证是符合 schema 的 JSON
+    # guarantees JSON that conforms to the schema
     c = build_json_constraint(tokenizer, schema={'type': 'object', 'properties': {...}},
                               eos_token_id=im_end_id)
 
-    model.generate(ids, constraint=c, eos_token_id=im_end_id)          # 模型层
+    model.generate(ids, constraint=c, eos_token_id=im_end_id)          # model level
     for chunk in chat(..., response_format={'type': 'json_object'}):   # utils/generate + service
         ...
 
-## 约束范围（JSON Schema 子集）
+## Constraint scope (JSON Schema subset)
 
-支持：
-    type（object / array / string / number / integer / boolean / null）、properties、
-    required、additionalProperties（bool 或子 schema）、enum、const、items、
-    minItems / maxItems、minLength / maxLength，以及任意深度嵌套。
-忽略（纯注解，不影响取值）：
+Supported:
+    type(object / array / string / number / integer / boolean / null),properties,
+    required, additionalProperties (bool or sub-schema), enum, const, items,
+    minItems / maxItems, minLength / maxLength, and arbitrary nesting depth.
+Ignored (pure annotations, no effect on values):
     title / description / default / examples / $schema / $id / $comment / definitions /
-    $defs / deprecated / readOnly / writeOnly / format / contentMediaType / contentEncoding。
-显式报错（`UnsupportedSchemaError`，绝不静默降级）：
+    $defs / deprecated / readOnly / writeOnly / format / contentMediaType / contentEncoding.
+Explicit errors (``UnsupportedSchemaError`` - never a silent downgrade):
     anyOf / oneOf / allOf / not / $ref / pattern / patternProperties / propertyNames /
     if-then-else / minimum / maximum / exclusiveMinimum / exclusiveMaximum / multipleOf /
-    uniqueItems / minProperties / maxProperties / 联合类型（type 数组）/ items 列表。
+    uniqueItems / minProperties / maxProperties / union types (type arrays) / item lists.
 
-## 语义细节
+## Semantics
 
-* 只有在当前值「已经完整」时才允许结束：`eos` 在 JSON 完整之前被屏蔽，完整之后被强制，
-  因此不会出现被 max_new_tokens 截断的半截 JSON（除非预算真的不够）。
-* 字符串里拒绝裸控制字符（< 0x20），与 `json.loads` 的严格模式一致。
-* `minLength` / `maxLength` 按解码后的字符数计算（一个转义序列算 1 个字符）。
-* enum / const 只接受 `json.dumps(..., ensure_ascii=False)` 生成的规范文本
-  （例如对象会带 `", "` / `": "` 分隔符）。
-* 已经完整的文档只允许再输出空白字符。
+* Ending is only allowed once the current value is complete: ``eos`` is masked before the JSON is complete and forced after,
+  so max_new_tokens cannot truncate the document mid-way (unless the budget genuinely runs out).
+* Bare control characters (< 0x20) are rejected inside strings, matching ``json.loads`` strict mode.
+* ``minLength`` / ``maxLength`` count decoded characters (an escape sequence counts as one character).
+* enum / const only accept canonical text produced by ``json.dumps(..., ensure_ascii=False)``
+  (e.g. objects carry `", "` / `": "` separators).
+* A completed document only allows trailing whitespace.
 '''
 
 from codon import *
@@ -70,25 +70,25 @@ __all__ = [
 
 
 class UnsupportedSchemaError(ValueError):
-    '''JSON Schema 中出现了本实现不支持的关键字（不静默忽略，直接报错）。'''
+    '''A JSON Schema keyword unsupported by this implementation (raise, never silently ignore).'''
 
 
 class JSONConstraintError(RuntimeError):
-    '''约束解码被喂进了当前语法不允许的 token（正常解码路径下不会发生）。'''
+    '''Constrained decoding was fed a token the current grammar does not allow (never on the normal path).'''
 
 
 # ============================================================================
-# JSON Schema（子集）校验与规范化
+# JSON Schema (subset) validation and normalisation
 # ============================================================================
 
-#: 纯注解关键字：对取值没有约束力，直接忽略。
+#: Pure annotation keywords: no effect on values, ignored outright.
 _METADATA_KEYWORDS = frozenset({
     'title', 'description', 'default', 'examples', 'example', '$schema', '$id', '$comment',
     'definitions', '$defs', 'deprecated', 'readOnly', 'writeOnly', 'format',
     'contentMediaType', 'contentEncoding',
 })
 
-#: 本实现真正支持的约束关键字。
+#: Constraint keywords actually supported by this implementation.
 _SUPPORTED_KEYWORDS = frozenset({
     'type', 'properties', 'required', 'additionalProperties', 'enum', 'const',
     'items', 'minItems', 'maxItems', 'minLength', 'maxLength',
@@ -108,7 +108,7 @@ def _require_int(value: Any, path: str, minimum: int = 0) -> int:
 
 
 def _json_literal(value: Any) -> str:
-    '''把 enum / const 的取值转成规范 JSON 文本（也是 FSM 唯一接受的写法）。'''
+    '''Convert an enum / const value into canonical JSON text (the only form the FSM accepts).'''
     try:
         return json.dumps(value, ensure_ascii=False, allow_nan=False)
     except (TypeError, ValueError) as exc:
@@ -116,11 +116,11 @@ def _json_literal(value: Any) -> str:
 
 
 def normalize_schema(schema: Optional[Dict[str, Any]], path: str = '$') -> Optional[Dict[str, Any]]:
-    '''校验并规范化 JSON Schema（本实现支持的子集）。
+    '''Validate and normalise a JSON Schema (the subset supported here).
 
-    不支持的约束关键字抛 `UnsupportedSchemaError`，类型/取值非法抛 `TypeError` /
-    `ValueError`（例如「required 的键没写在 properties 里且 additionalProperties=false」
-    这种永远无法满足的 schema）。
+    Unsupported constraint keywords raise ``UnsupportedSchemaError``; invalid types/values raise ``TypeError`` /
+    ``ValueError`` (e.g. "a required key is absent from properties while additionalProperties=false",
+    a schema that can never be satisfied).
     '''
     if schema is None:
         return None
@@ -165,7 +165,7 @@ def normalize_schema(schema: Optional[Dict[str, Any]], path: str = '$') -> Optio
     if 'const' in schema:
         out['const'] = schema['const']
     for value in ([out['const']] if 'const' in out else out.get('enum', [])):
-        _json_literal(value)          # 提前暴露不可序列化的取值
+        _json_literal(value)          # surface unserialisable values early
 
     if 'properties' in schema:
         props = schema['properties']
@@ -223,7 +223,7 @@ def normalize_schema(schema: Optional[Dict[str, Any]], path: str = '$') -> Optio
 
 
 def _literal_candidates(schema: Dict[str, Any]) -> Optional[Tuple[str, ...]]:
-    '''enum / const 对应的规范 JSON 文本集合（None 表示没有 enum/const 约束）。'''
+    '''Canonical JSON text set for enum / const (None means no enum/const constraint).'''
     if 'const' in schema:
         return (_json_literal(schema['const']),)
     if 'enum' in schema:
@@ -235,7 +235,7 @@ def _resolve_schema(
     schema: Optional[Dict[str, Any]] = None,
     mode: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    '''把 (schema, mode) 合成为一个规范化后的根 schema。'''
+    '''Combine (schema, mode) into a normalised root schema.'''
     if mode is not None and mode not in _MODES:
         raise ValueError(f'unknown JSON mode {mode!r}; expected one of {_MODES}')
     if schema is None:
@@ -253,7 +253,7 @@ def _resolve_schema(
 
 
 # ============================================================================
-# 字符级 JSON 状态机
+# Character-level JSON state machine
 # ============================================================================
 
 _WS = frozenset(' \t\n\r')
@@ -261,17 +261,17 @@ _DIGITS = frozenset('0123456789')
 _HEX = frozenset('0123456789abcdefABCDEF')
 _ESCAPES = frozenset('"\\/bfnrt')
 
-#: JSON 简单转义 -> 解码后的字符（键名匹配按解码结果进行）。
+#: JSON simple escapes -> decoded characters (key matching uses decoded text).
 _ESCAPE_CHARS = {'"': '"', '\\': '\\', '/': '/', 'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t'}
 
-# _feed 的返回值：ok = 吃掉这个字符；retry = 状态已切换，重新喂同一个字符；
-# complete = 当前值刚好结束（字符不属于它），先收尾再重喂；fail = 非法。
+# _feed return values: ok = character consumed; retry = state switched, feed the same character again;
+# complete = the current value just ended (the character does not belong to it), finish then re-feed; fail = invalid.
 _OK, _RETRY, _COMPLETE, _FAIL = 'ok', 'retry', 'complete', 'fail'
 
 _ST_VALUE = 'value'
 _ST_DONE = 'done'
 _ST_OBJ_KEY_OR_END = 'obj_key_or_end'
-_ST_OBJ_KEY = 'obj_key'                    # 逗号之后：只允许键，不允许 '}'
+_ST_OBJ_KEY = 'obj_key'                    # after a comma: keys only, no '}'
 _ST_KEY = 'key'
 _ST_KEY_ESC = 'key_esc'
 _ST_KEY_U = 'key_u'
@@ -279,7 +279,7 @@ _ST_OBJ_COLON = 'obj_colon'
 _ST_OBJ_VALUE = 'obj_value'
 _ST_OBJ_COMMA_OR_END = 'obj_comma_or_end'
 _ST_ARR_VALUE_OR_END = 'arr_value_or_end'
-_ST_ARR_VALUE = 'arr_value'                # 逗号之后：只允许值，不允许 ']'
+_ST_ARR_VALUE = 'arr_value'                # after a comma: values only, no ']'
 _ST_ARR_COMMA_OR_END = 'arr_comma_or_end'
 _ST_STR = 'str'
 _ST_STR_ESC = 'str_esc'
@@ -295,17 +295,17 @@ _ST_NUM_EXP = 'num_exp'
 _ST_NUM_EXP_SIGN = 'num_exp_sign'
 _ST_NUM_EXP_DIGITS = 'num_exp_digits'
 
-#: 这些数字状态下数字已经是完整值，可以直接结束。
+#: In these number states the value is already complete and may end.
 _TERMINABLE_NUM = frozenset({_ST_NUM_ZERO, _ST_NUM_INT, _ST_NUM_FRAC, _ST_NUM_EXP_DIGITS})
 
-#: 值开始位置（等待一个新值）。
+#: Value-start position (waiting for a new value).
 _VALUE_SLOTS = frozenset({_ST_VALUE, _ST_OBJ_VALUE, _ST_ARR_VALUE_OR_END, _ST_ARR_VALUE})
 
 
 class JSONGrammar:
-    '''增量式 JSON 字符状态机（可选 JSON Schema 约束）。
+    '''Incremental JSON character state machine (with optional JSON Schema constraints).
 
-    典型用法（由 `JSONConstraint` 内部驱动，一般不需要直接用）::
+    Typical usage (driven by ``JSONConstraint``; rarely used directly)::
 
         g = JSONGrammar({'type': 'object'})
         g.step('{')                 # True
@@ -314,9 +314,9 @@ class JSONGrammar:
         g.is_complete               # True
         g.document                  # '{"a": 1}'
 
-    `step` 返回 False 表示该字符会让文本不再是「某个合法 JSON 文档的前缀」，
-    此时状态会回滚到进入该字符之前（可以换一个字符继续）。
-    `is_complete` 为 True 表示当前文本本身就是一个完整的合法 JSON 文档。
+    ``step`` returning False means the character makes the text no longer a prefix of some valid JSON document;
+    the state is rolled back to before that character, so a different character can be tried.
+    ``is_complete`` being True means the current text is itself a complete valid JSON document.
     '''
 
     def __init__(self, schema: Optional[Dict[str, Any]] = None, normalized: bool = False) -> None:
@@ -325,19 +325,19 @@ class JSONGrammar:
         )
         self.reset()
 
-    # ---- 状态 ----
+    # ---- state ----
     def reset(self) -> 'JSONGrammar':
-        '''回到文档开头。'''
+        '''Reset to the start of the document.'''
         self.state: str = _ST_VALUE
         self.stack: List[Tuple] = []
         self.text: Optional[List[str]] = []
         self.failed: bool = False
 
-        self.slot: str = 'top'                  # 'top' / 'obj' / 'arr'：当前值所在槽位
-        self.schema: Optional[Dict[str, Any]] = self.root_schema   # 当前值的 schema
-        self.pending_key: Optional[str] = None  # 对象里正在取值的那把键
+        self.slot: str = 'top'                  # 'top' / 'obj' / 'arr': slot holding the current value
+        self.schema: Optional[Dict[str, Any]] = self.root_schema   # schema for the current value
+        self.pending_key: Optional[str] = None  # key whose value is being read in an object
 
-        self.key_decoded: str = ''                # 键名「解码后」的文本（\uXXXX 等按解码结果参与匹配）
+        self.key_decoded: str = ''                # decoded key text (\uXXXX etc. match by decoded value)
         self.key_candidates: Optional[Tuple[str, ...]] = None
         self.hex_digits: str = ''
 
@@ -358,40 +358,40 @@ class JSONGrammar:
         return self
 
     def clone(self, probe: bool = False) -> 'JSONGrammar':
-        '''复制当前状态；`probe=True` 时不记录文本（只用于试探某个 token 是否合法）。'''
+        '''Copy the current state; with ``probe=True`` no text is recorded (used to test whether a token is legal).'''
         grammar = object.__new__(JSONGrammar)
         grammar.__dict__.update(self.__dict__)
         grammar.stack = list(self.stack)
         grammar.text = None if probe else list(self.text)
         return grammar
 
-    # ---- 查询 ----
+    # ---- queries ----
     @property
     def document(self) -> str:
-        '''当前已生成的文本（probe 状态下为空串）。'''
+        '''Text generated so far (empty string in probe mode).'''
         return '' if self.text is None else ''.join(self.text)
 
     @property
     def is_complete(self) -> bool:
-        '''当前文本是否已经是一个完整的合法 JSON 文档。'''
+        '''Whether the current text is already a complete valid JSON document.'''
         if self.failed:
             return False
         if self.state == _ST_DONE:
             return True
         if self.stack:
-            return False                     # 还有没闭合的容器
+            return False                     # unclosed containers remain
         if self.state in _TERMINABLE_NUM:
-            return True                      # 顶层数字可以就地结束
+            return True                      # a top-level number may end in place
         if self.state == _ST_ENUM and self._enum_complete():
             return True
         return False
 
     def absorbs_plain_text(self) -> bool:
-        '''当前状态是否「吃掉任意纯文字字符后仍停留在同一状态」。
+        '''Whether the current state stays in the same state after absorbing any plain-text character.
 
-        只有两种状态成立：没有长度限制的字符串内容、键名自由的键内容。
-        这是词表快速筛选的前提：此时纯文字 token 一定合法，只需真正校验含
-        `"` / `\\` / 控制字符的 token（且可以跳过它们前面的纯文字部分）。
+        Only two states qualify: string contents without a length limit, and free-form key contents.
+        This is the premise of the fast vocabulary filter: plain text tokens are always valid here, so only tokens containing
+        `"` / `\\` / control characters need validation (and their leading plain text can be skipped).
         '''
         if self.state == _ST_STR:
             return self.str_min == 0 and self.str_max is None
@@ -399,9 +399,9 @@ class JSONGrammar:
             return self.key_candidates is None
         return False
 
-    # ---- 推进 ----
+    # ---- advance ----
     def step(self, ch: str) -> bool:
-        '''吃掉一个字符；返回 False 表示它破坏了 JSON 前缀（此时状态回滚，可换字符重试）。'''
+        '''Consume one character; returning False means it breaks the JSON prefix (state rolled back, retry another character).'''
         if self.failed:
             return False
 
@@ -416,7 +416,7 @@ class JSONGrammar:
                     self.text.append(ch)
                 return True
             if action == _COMPLETE:
-                # 字符不属于正在结束的那个值（例如数字后面的 '}'）：先收尾再重喂
+                # character does not belong to the value being closed (e.g. '}' after a number): finish, then re-feed
                 self._value_done()
                 continue
             if action == _RETRY:
@@ -427,13 +427,13 @@ class JSONGrammar:
         return False
 
     def feed_text(self, text: str) -> bool:
-        '''依次吃掉一串字符；任意一个字符非法即返回 False。'''
+        '''Consume characters in order; return False as soon as any character is invalid.'''
         for ch in text:
             if not self.step(ch):
                 return False
         return True
 
-    # ---- 各状态的转移 ----
+    # ---- per-state transitions ----
     def _feed(self, ch: str) -> str:
         state = self.state
 
@@ -484,8 +484,8 @@ class JSONGrammar:
             if ch == ',':
                 frame = self.stack[-1]
                 if not frame[6] and not any(key not in frame[4] for key in frame[2]):
-                    return _FAIL                # 已经没有可写的键名了，只能 '}'
-                self.state = _ST_OBJ_KEY          # 逗号之后必须还有键，避免出现 {"a":1,}
+                    return _FAIL                # no key names left to write, only '}'
+                self.state = _ST_OBJ_KEY          # a comma must be followed by a key, avoiding {"a":1,}
                 return _OK
             if ch == '}':
                 return self._close('obj') if self._required_ok() else _FAIL
@@ -497,10 +497,10 @@ class JSONGrammar:
             frame = self.stack[-1]
             if ch == ',':
                 if frame[5] is not None and frame[3] >= frame[5]:
-                    return _FAIL                # 已到 maxItems，只能 ']'
+                    return _FAIL                # maxItems reached, only ']'
                 self.schema = frame[2]
                 self.slot = 'arr'
-                self.state = _ST_ARR_VALUE        # 逗号之后必须还有元素，避免出现 [1,]
+                self.state = _ST_ARR_VALUE        # a comma must be followed by an element, avoiding [1,]
                 return _OK
             if ch == ']':
                 if frame[3] < frame[4]:
@@ -517,7 +517,7 @@ class JSONGrammar:
         return _FAIL
 
     def _start_value(self, ch: str) -> str:
-        '''值开始位置：按 schema 决定允许的开头。'''
+        '''Value-start position: the allowed beginnings depend on the schema.'''
         if ch in _WS:
             return _OK
 
@@ -614,7 +614,7 @@ class JSONGrammar:
         return frame[3] <= frame[4]
 
     def _close(self, kind: str) -> str:
-        '''闭合最内层容器，并把它当作一个「已完成的值」交回外层。'''
+        '''Close the innermost container and hand it back to the outer level as a completed value.'''
         if not self.stack:
             return _FAIL
         frame = self.stack.pop()
@@ -626,7 +626,7 @@ class JSONGrammar:
         return _OK
 
     def _value_done(self) -> None:
-        '''当前值结束：按它所在的槽位回到外层的结构状态。'''
+        '''Current value ends: return to the outer structural state based on its slot.'''
         slot = self.slot
         self.pending_key = None
         self.schema = None
@@ -649,7 +649,7 @@ class JSONGrammar:
         self.state = _ST_STR
 
     def _add_str_char(self) -> bool:
-        '''字符串里又吃掉一个「字符」（转义序列整体算一个）。'''
+        '''Consume one more "character" inside a string (an escape sequence counts as one).'''
         if self.str_max is not None and self.str_len >= self.str_max:
             return False
         self.str_len += 1
@@ -674,20 +674,20 @@ class JSONGrammar:
 
     def _begin_key(self) -> str:
         frame = self.stack[-1]
-        if frame[6]:                          # allow_extra：键名自由
+        if frame[6]:                          # allow_extra: free-form key names
             self.key_candidates = None
         else:
             props, seen = frame[2], frame[4]
             candidates = tuple(key for key in props if key not in seen)
             if not candidates:
-                return _FAIL                    # 没有可用键名了，只能 '}'
+                    return _FAIL                    # no usable key names left, only '}'
             self.key_candidates = candidates
         self.key_decoded = ''
         self.state = _ST_KEY
         return _OK
 
     def _push_key_char(self, ch: str) -> str:
-        '''把一个「解码后的键名字符」并入当前键名，并按候选键名做前缀剪枝。'''
+        '''Append a decoded key character to the current key and prune by candidate-key prefixes.'''
         if self.key_candidates is not None:
             prefix = self.key_decoded + ch
             if not any(name.startswith(prefix) for name in self.key_candidates):
@@ -702,8 +702,8 @@ class JSONGrammar:
             return self._end_key()
         if ch == '\\':
             if self.key_candidates is not None:
-                # 严格对象的键名必须字面量书写：转义序列会让「原始文本 -> 键名」不再可控，
-                # 而且中途无法判断它是否还能落到某个候选键名上（会走进死胡同）。
+                # keys of strict objects must be literal: escape sequences make "raw text -> key" uncontrollable,
+                # and mid-way we cannot tell whether it can still reach a candidate key (dead end).
                 return _FAIL
             self.state = _ST_KEY_ESC
             return _OK
@@ -773,7 +773,7 @@ class JSONGrammar:
             self.enum_pos = pos + 1
             return _OK
         if self._enum_complete():
-            return _COMPLETE                 # 由 step() 负责 _value_done()
+            return _COMPLETE                 # step() handles _value_done()
         return _FAIL
 
     def _feed_number(self, ch: str) -> str:
@@ -835,16 +835,16 @@ class JSONGrammar:
 
 
 # ============================================================================
-# 词表索引
+# vocabulary index
 # ============================================================================
 
 def _is_plain(ch: str) -> bool:
-    '''「纯文字」字符：JSON 字符串里可以随便出现的字符。'''
+    '''"Plain text" characters: characters that may appear freely inside a JSON string.'''
     return ord(ch) >= 0x20 and ch != '"' and ch != '\\'
 
 
 def _restricted_index(text: str) -> int:
-    '''文本里第一个受限字符（`"` / `\\` / 控制字符）的下标；全是纯文字时返回 -1。'''
+    '''Index of the first restricted character (`"` / `\\` / control character); -1 when all plain.'''
     for index, ch in enumerate(text):
         if not _is_plain(ch):
             return index
@@ -852,18 +852,18 @@ def _restricted_index(text: str) -> int:
 
 
 class TokenVocab:
-    '''tokenizer 词表的「token -> 文本」表 + 逐 token 校验所需的索引。
+    '''``token -> text`` table for the tokenizer vocabulary plus the indexes needed for per-token validation.
 
-    只保留能安全参与文本拼接的 token：特殊 token、safe_escape、解码出替换字符
-    （`\\ufffd`，说明该 token 是多字节字符的碎片）以及空文本 token 都会被剔除。
+    Only tokens that can safely join text are kept: special tokens, safe_escape, tokens decoding to the replacement
+    character (``\\ufffd``, a fragment of a multi-byte character) and empty-text tokens are dropped.
 
-    为了让「每一步筛出合法 token」足够快，这里预先把词表分成两类：
+    To make per-step legal-token filtering fast, the vocabulary is pre-split into two classes:
 
-    * 纯文字 token（所有字符都不是 `"` / `\\` / 控制字符）：在「吸收纯文字」的语法状态下
-      一定合法，无需校验；
-    * 其余 token：记下第一个受限字符的位置，在前一种状态下只需校验它的后缀。
+    * plain text tokens (no character is `"` / `\\` / a control character): always valid in grammar states that
+      absorb plain text, so no validation is needed;
+    * all others: record the position of the first restricted character; in the former state only the suffix is validated.
 
-    其它状态下按首字符分桶校验，配合首字符探测把候选量压到很小。
+    Other states validate in first-character buckets, and first-character probing keeps candidates tiny.
     '''
 
     def __init__(self, texts: Dict[int, str], vocab_size: Optional[int] = None) -> None:
@@ -890,9 +890,9 @@ class TokenVocab:
             else:
                 restricted.append((token_id, start))
 
-        #: 纯文字 token（可被「吸收纯文字」的状态无条件接受）。
+        #: Plain text tokens (unconditionally accepted by states that absorb plain text).
         self.plain_ids: Tuple[int, ...] = tuple(plain)
-        #: (token_id, 首个受限字符下标)：校验时可以从该下标开始喂给语法。
+        #: (token_id, index of first restricted character): validation can feed the grammar from that index.
         self.restricted: Tuple[Tuple[int, int], ...] = tuple(restricted)
         self.first_chars: Tuple[str, ...] = tuple(by_first_char)
         self.by_first_char: Dict[str, Tuple[int, ...]] = {
@@ -901,7 +901,7 @@ class TokenVocab:
 
     @classmethod
     def from_tokenizer(cls, tokenizer: Any) -> 'TokenVocab':
-        '''从 `PackedTokenizer`（或任何提供 vocab_size / decode / token_to_id 的对象）建表。'''
+        '''Build from ``PackedTokenizer`` (or anything exposing vocab_size / decode / token_to_id).'''
         size = int(tokenizer.vocab_size)
         banned = set()
 
@@ -941,7 +941,7 @@ class TokenVocab:
         return cls(texts, vocab_size=size)
 
     def allowed_ids(self, grammar: JSONGrammar) -> List[int]:
-        '''当前语法状态下所有「走完仍是合法 JSON 前缀」的 token id。'''
+        '''All token ids that still leave a valid JSON prefix in the current grammar state.'''
         if grammar.failed:
             return []
 
@@ -957,7 +957,7 @@ class TokenVocab:
         for ch in self.first_chars:
             probe = grammar.clone(probe=True)
             if not probe.step(ch):
-                continue                       # 该首字符不被接受：整桶跳过
+                continue                       # first character not accepted: skip the whole bucket
             for token_id in self.by_first_char[ch]:
                 text = self.texts[token_id]
                 if len(text) == 1:
@@ -970,17 +970,17 @@ class TokenVocab:
 
 
 # ============================================================================
-# 约束对象
+# constraint object
 # ============================================================================
 
 class JSONConstraint:
-    '''把 `JSONGrammar` 与 `TokenVocab` 绑定，供 `Sampler` 逐步调用。
+    '''Bind ``JSONGrammar`` to ``TokenVocab`` for per-step use by ``Sampler``.
 
-    每个 batch 行维护一份独立的语法状态。接口：
+    Each batch row keeps an independent grammar state. Interface:
 
-        mask_logits(logits)    -> 把不允许的 token 置为 -inf 后返回
-        apply_forcing(tokens)  -> 文档已完整时把该行 token 强制换成 eos
-        advance(tokens)        -> 记录本步采样的 token，推进语法状态
+        mask_logits(logits)    -> return logits with disallowed tokens set to -inf
+        apply_forcing(tokens)  -> force eos for rows whose document is complete
+        advance(tokens)        -> record the sampled tokens and advance the grammar
     '''
 
     def __init__(
@@ -998,9 +998,9 @@ class JSONConstraint:
         self._grammars: List[JSONGrammar] = []
         self.reset(batch_size)
 
-    # ---- 状态 ----
+    # ---- state ----
     def reset(self, batch_size: Optional[int] = None) -> 'JSONConstraint':
-        '''重置语法状态（每个 batch 行一份）。'''
+        '''Reset grammar state (one per batch row).'''
         size = int(batch_size) if batch_size else (len(self._grammars) or 1)
         self._grammars = [JSONGrammar(self.root_schema, normalized=True) for _ in range(size)]
         return self
@@ -1015,26 +1015,26 @@ class JSONConstraint:
 
     @property
     def is_complete(self) -> bool:
-        '''所有行是否都已经生成出完整 JSON。'''
+        '''Whether every row has produced a complete JSON document.'''
         return all(grammar.is_complete for grammar in self._grammars)
 
     def document(self, row: int = 0) -> str:
-        '''第 row 行已生成的 JSON 文本。'''
+        '''JSON text generated for row ``row``.'''
         return self._grammars[row].document
 
     def allowed_token_ids(self, row: int = 0) -> List[int]:
-        '''第 row 行当前允许的 token id（文档已完整时只剩空白字符 token）。'''
+        '''Token ids currently allowed in row ``row`` (only whitespace tokens once complete).'''
         return self.vocab.allowed_ids(self._grammars[row])
 
-    # ---- 采样钩子 ----
+    # ---- sampling hooks ----
     def mask_logits(self, logits: torch.Tensor) -> torch.Tensor:
-        '''把不合法 token 的 logits 置为 -inf（不修改入参）。'''
+        '''Set logits of disallowed tokens to -inf (does not modify the input).'''
         self._sync(logits.shape[0])
         mask = torch.full(logits.shape, float('-inf'), dtype=logits.dtype, device=logits.device)
 
         for row, grammar in enumerate(self._grammars):
             if grammar.failed:
-                mask[row].fill_(0.0)          # 状态已坏：不再约束该行（advance 会先抛错）
+                mask[row].fill_(0.0)          # state corrupted: stop constraining this row (advance raises first)
                 continue
 
             ids = self.allowed_token_ids(row)
@@ -1052,7 +1052,7 @@ class JSONConstraint:
             index = torch.tensor(ids, dtype=torch.long, device=logits.device)
             index = index[index < logits.shape[-1]]
             if index.numel() == 0:
-                # 词表和模型输出维度对不上（或全部越界）：不约束这一行，避免全 -inf
+                # vocabulary and model output size disagree (or all out of range): leave this row unconstrained to avoid all -inf
                 mask[row].fill_(0.0)
                 continue
             mask[row, index] = 0.0
@@ -1060,7 +1060,7 @@ class JSONConstraint:
         return logits + mask
 
     def apply_forcing(self, next_token: torch.Tensor) -> torch.Tensor:
-        '''文档已完整的行，强制输出 eos（没有配 eos 时保持原样）。'''
+        '''Force eos on rows whose document is complete (unchanged when no eos is configured).'''
         if self.eos_token_id is None:
             return next_token
         self._sync(next_token.shape[0])
@@ -1070,7 +1070,7 @@ class JSONConstraint:
         return next_token
 
     def advance(self, next_token: torch.Tensor) -> None:
-        '''记录本步采样的 token 并推进状态（eos / 非文本 token 直接忽略）。'''
+        '''Record the sampled tokens and advance the state (eos / non-text tokens are ignored).'''
         ids = next_token.detach().reshape(-1).tolist() if hasattr(next_token, 'detach') else list(next_token)
         self._sync(len(ids))
         for row, token_id in enumerate(ids):
@@ -1086,23 +1086,23 @@ class JSONConstraint:
                     f'row {row}: token {token_id} ({text!r}) is not allowed by the current JSON grammar'
                 )
 
-    # ---- 便捷调试 ----
+    # ---- debugging helpers ----
     def commit_text(self, text: str, row: int = 0) -> None:
-        '''手工把一段文本喂进某一行（测试/回放用）。'''
+        '''Feed a text fragment into one row by hand (tests / replay).'''
         if not self._grammars[row].feed_text(text):
             raise JSONConstraintError(f'row {row}: text {text!r} is not valid JSON prefix')
 
 
 # ============================================================================
-# 工厂 / response_format 解析
+# factory / response_format parsing
 # ============================================================================
 
-#: 词表缓存的属性名（挂在 tokenizer 实例上，避免每次请求重建索引）。
+#: Attribute name for the cached vocabulary (stored on the tokenizer to avoid rebuilding per request).
 _VOCAB_CACHE_ATTR = '_codon_json_vocab'
 
 
 def build_token_vocab(tokenizer: Any) -> TokenVocab:
-    '''建（并缓存）tokenizer 的词表索引。'''
+    '''Build (and cache) the tokenizer vocabulary index.'''
     cached = getattr(tokenizer, _VOCAB_CACHE_ATTR, None)
     if isinstance(cached, TokenVocab):
         return cached
@@ -1121,16 +1121,16 @@ def build_json_constraint(
     eos_token_id: Optional[int] = None,
 ) -> JSONConstraint:
     '''
-    构建强制 JSON 采样的约束对象。
+    Build the constraint object for forced JSON sampling.
 
     Args:
-        tokenizer: `PackedTokenizer`（或等价对象），用于取词表。
-        schema (dict, optional): JSON Schema（本实现支持的子集），None 表示只要求是合法 JSON。
-        mode (str, optional): 'json' / 'object' / 'array'，限定顶层取值类型。
-        eos_token_id (int, optional): JSON 完整后强制输出的结束 token（一般为 [im_end]）。
+        tokenizer: ``PackedTokenizer`` (or equivalent), used to read the vocabulary.
+        schema (dict, optional): JSON Schema (supported subset); None means only require valid JSON.
+        mode (str, optional): 'json' / 'object' / 'array', restricting the top-level value type.
+        eos_token_id (int, optional): end token forced once the JSON is complete (usually [im_end]).
 
     Returns:
-        JSONConstraint: 可直接传给 `Sampler(constraint=...)` 或 `model.generate(constraint=...)`。
+        JSONConstraint: pass directly to ``Sampler(constraint=...)`` or ``model.generate(constraint=...)``.
     '''
     return JSONConstraint(
         build_token_vocab(tokenizer),
@@ -1143,11 +1143,11 @@ def build_json_constraint(
 @dataclass
 class JSONSpec:
     '''
-    response_format 解析结果。
+    Parsed response_format result.
 
     Attributes:
-        schema (dict, optional): 规范化后的 JSON Schema；None 表示不约束结构。
-        mode (str, optional): 'json' / 'object' / 'array'；None 表示由 schema 决定。
+        schema (dict, optional): normalised JSON Schema; None means no structural constraint.
+        mode (str, optional): 'json' / 'object' / 'array'; None means the schema decides.
     '''
     schema: Optional[Dict[str, Any]] = None
     mode: Optional[str] = None
@@ -1155,11 +1155,11 @@ class JSONSpec:
 
 def parse_response_format(response_format: Any) -> Optional[JSONSpec]:
     '''
-    解析 OpenAI 风格的 `response_format`；返回 None 表示不做 JSON 约束。
+    Parse an OpenAI-style ``response_format``; None means no JSON constraint.
 
-    支持 `{'type': 'text'}`、`{'type': 'json'}`、`{'type': 'json_object'}`、
-    `{'type': 'json_array'}`、`{'type': 'json_schema', 'json_schema': {'schema': {...}}}`，
-    以及直接给字符串（等价于 `{'type': ...}`）和 `{'type': 'json_object', 'schema': {...}}`。
+    Supports ``{'type': 'text'}``, ``{'type': 'json'}``, ``{'type': 'json_object'}``,
+    `{'type': 'json_array'}`,`{'type': 'json_schema', 'json_schema': {'schema': {...}}}`,
+    plus a bare string (equivalent to ``{'type': ...}``) and ``{'type': 'json_object', 'schema': {...}}``.
     '''
     if response_format is None:
         return None
@@ -1204,7 +1204,7 @@ def constraint_from_response_format(
     response_format: Any,
     eos_token_id: Optional[int] = None,
 ) -> Optional[JSONConstraint]:
-    '''`parse_response_format` + `build_json_constraint` 的组合；None 表示不约束。'''
+    '''Combination of ``parse_response_format`` + ``build_json_constraint``; None means no constraint.'''
     spec = parse_response_format(response_format)
     if spec is None:
         return None

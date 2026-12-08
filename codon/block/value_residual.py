@@ -4,19 +4,19 @@ from codon.ops.value_residual import ValueResidualState
 
 class ValueResidualGate(BasicModel):
     '''
-    ResFormer（arXiv:2410.17897）的 λ 门：把第 1 层的 value 混进当前层。
+    The lambda gate of ResFormer (arXiv:2410.17897): mixes the first layer's value into the current layer.
 
         V' = λ1 · V_1 + λ2 · V
 
-    mode 语义：
-        'identity'  —— λ1 = λ2 = 0.5，固定（buffer，无梯度）
-        'constant'  —— λ1 = λ2 = constant（buffer，无梯度；论文 82M/8 层最优 λ = 2）
-        'learnable' —— λ1、λ2 可学，初始化 init（默认 0.5）
+    mode semantics:
+        'identity'  -- lambda1 = lambda2 = 0.5, fixed (buffer, no gradient)
+        'constant'  -- lambda1 = lambda2 = constant (buffer, no gradient; the paper's optimum for 82M/8 layers is lambda = 2)
+        'learnable' -- lambda1, lambda2 are learnable, initialised to init (0.5 by default)
 
-    `forward` 只接受 `[B, num_heads, L, head_dim]` 布局（三种 attention 在混合点
-    都已 reshape 成这一布局）。族首层（state 里还没登记 V_1）原样返回 value
-    —— 等价于该层 λ1 = 0，因此单层 / 每种 value 几何的第一层与「关闭 value
-    residual」逐位一致。
+    `forward` only accepts the `[B, num_heads, L, head_dim]` layout (all three attention types are reshaped
+    into it at the mixing point). The first layer of a family (V_1 not yet registered in the state) returns value unchanged
+    -- equivalent to lambda1 = 0 for that layer, so a single layer / the first layer of every value geometry is bit-identical to
+    "value residual disabled".
     '''
     MODES = ('identity', 'constant', 'learnable')
 
@@ -38,11 +38,11 @@ class ValueResidualGate(BasicModel):
     def forward(self, value: torch.Tensor, state: ValueResidualState = None) -> torch.Tensor:
         '''
         Args:
-            value: 当前层 value，`[B, num_heads, L, head_dim]`。
-            state: `ValueResidualState`；None 时退化为恒等（不做混合）。
+            value: the current layer's value, `[B, num_heads, L, head_dim]`.
+            state: `ValueResidualState`; None degrades to identity (no mixing).
 
         Returns:
-            混合后的 value，形状与 `value` 相同。
+             the mixed value, same shape as `value`.
         '''
         if state is None:
             return value

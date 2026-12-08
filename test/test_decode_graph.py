@@ -1,9 +1,9 @@
 '''
-decode 优化：KV 缓存的固定窗口 + CUDA Graph 逐 token 前向。
+Decode optimisations: a fixed KV-cache window plus CUDA Graph token-by-token forwards.
 
-覆盖：
-1. `KVLayerCache` 固定窗口（整段容量视图 + 加法掩码）与普通增长视图逐步 decode 等价；
-2. `DecodeGraph` 重放与 eager 逐步 decode 等价（CUDA 不可用时跳过）。
+Covered:
+1. `KVLayerCache`'s fixed window (full-capacity view + additive mask) decodes token by token identically to the plain growing view;
+2. `DecodeGraph` replay matches eager token-by-token decode (skipped when CUDA is unavailable).
 '''
 import copy
 import os
@@ -62,15 +62,15 @@ class TestStaticKVWindow(unittest.TestCase):
 
         static.enable_static_window(capacity=16)
         self.assertTrue(static.is_static)
-        self.assertEqual(static.k.shape[2], static.capacity, '固定窗口应返回整段容量')
+        self.assertEqual(static.k.shape[2], static.capacity, 'the fixed window should return the full capacity')
 
         steps = [torch.randn(1, 1, 64) for _ in range(4)]
         with torch.no_grad():
             for t, tok in enumerate(steps):
                 a = attn(hidden_states=tok, past_key_value=growing, embedding_start=3 + t).output
                 b = attn(hidden_states=tok, past_key_value=static, embedding_start=3 + t).output
-                # 两条路径的 KV 长度不同（4 vs 16），SDPA 可能选到不同后端，
-                # 归约顺序差异在 fp32 下也会到 1e-5 量级，故按相对误差比。
+                # The two paths use different KV lengths (4 vs 16) and SDPA may pick different backends,
+                # so reduction-order differences reach 1e-5 even in fp32; compare relative error.
                 scale = max(a.abs().max().item(), 1e-6)
                 self.assertLessEqual((a - b).abs().max().item() / scale, 1e-5,
                                      f'step {t}')
@@ -104,7 +104,7 @@ class TestStaticKVWindow(unittest.TestCase):
         self.assertTrue(torch.isinf(mask[..., 2:]).all())
 
 
-@unittest.skipUnless(CUDA, 'CUDA Graph 需要 CUDA')
+@unittest.skipUnless(CUDA, 'CUDA Graph requires CUDA')
 class TestDecodeGraph(unittest.TestCase):
     def test_graph_replay_matches_eager(self):
         torch.manual_seed(0)
@@ -134,12 +134,12 @@ class TestDecodeGraph(unittest.TestCase):
             self.assertLessEqual(
                 (got.float() - eager.float()).abs().max().item(), 2e-3, f'step {t}'
             )
-        self.assertEqual(len(graph), 4, '每个位置一张图')
+        self.assertEqual(len(graph), 4, 'one graph per position')
 
     def test_graph_replay_with_int8_qat(self):
-        '''int8 QAT 层（triton 量化 + int8 GEMM）也必须能被 capture。
+        '''int8 QAT layers (triton quantisation + int8 GEMM) must also be capturable.
 
-        维度要够大（每层 `out_features >= 256`）才会真正走 int8 快路径。
+        Dimensions must be large enough (`out_features >= 256` per layer) to really hit the int8 fast path.
         '''
         torch.manual_seed(0)
         dtype = torch.bfloat16

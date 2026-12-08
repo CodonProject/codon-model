@@ -48,11 +48,11 @@ def _rel_err(a, b):
 
 
 def _force_int8(module):
-    '''强制所有 `Int8Linear` 走 int8 GEMM。
+    '''Force every `Int8Linear` onto the int8 GEMM.
 
-    `dim=32` 的小栈里没有一层满足 `int8_fast_path_enabled`（`out_features >= 256`），
-    默认全部回落到 bf16 直算；此时「冻结前后」当然不同，要验证冻结的数值口径必须
-    强制走 int8 路径。
+    In a `dim=32` stack no layer satisfies `int8_fast_path_enabled` (`out_features >= 256`),
+    so everything falls back to plain bf16; then before/after freeze naturally differ, and verifying freeze numerics requires
+    forcing the int8 path.
     '''
     for m in module.modules():
         if isinstance(m, Int8Linear):
@@ -64,7 +64,7 @@ class TestQATPolicy(unittest.TestCase):
         p = QATPolicy()
         self.assertTrue(p.should_quantize('blocks.0.layers.0.inner.ffn.moe.experts.0.fc1'))
         self.assertTrue(p.should_quantize('blocks.2.layers.2.inner.ffn.mlp.gate_up_proj'))
-        self.assertFalse(p.should_quantize('blocks.0.layers.0.inner.ffn.moe.gate'), 'router 必须 bf16')
+        self.assertFalse(p.should_quantize('blocks.0.layers.0.inner.ffn.moe.gate'), 'router must stay bf16')
         self.assertFalse(p.should_quantize('blocks.0.layers.0.inner.attn.q_proj'))
         self.assertFalse(p.should_quantize('blocks.0.hc_attn.norm.weight'))
         self.assertFalse(p.should_quantize('blocks.0.layers.0.inner.v_res.none'))
@@ -81,11 +81,11 @@ class TestQATWiring(unittest.TestCase):
         cell = stack.blocks[0].layers[0].inner
         self.assertIsInstance(cell.ffn.moe.experts[0].fc1, Int8Linear)
         self.assertIsInstance(cell.ffn.moe.experts[0].fc2, Int8Linear)
-        # 重要部分保持 bf16/fp32
+        # Important parts stay bf16/fp32
         self.assertIsInstance(cell.ffn.moe.gate, nn.Linear)
         self.assertIsInstance(cell.attn.q_proj, nn.Linear)
         self.assertIsInstance(cell.attn_norm, nn.RMSNorm)
-        # int8 层的 master 权重仍是浮点（QAT 不减少参数）
+        # Int8 layers keep float master weights (QAT does not shrink parameters)
         self.assertEqual(cell.ffn.moe.experts[0].fc1.weight.dtype, torch.float32)
 
     def test_coda_dense_ffn_quantized(self):
@@ -108,8 +108,8 @@ class TestQATWiring(unittest.TestCase):
             self.assertIsInstance(cell.attn.q_proj, Int8Linear)
             self.assertIsInstance(cell.attn.o_proj, Int8Linear)
             self.assertIsInstance(cell.ffn.moe.experts[0].fc1, nn.Linear)
-        self.assertIsInstance(gqa_cell.attn.g_proj, nn.Linear)   # sigmoid 门保持高精度
-        self.assertNotIsInstance(kda_cell.attn.o_norm, Int8Linear)  # KDA 用 GatedRMSNorm
+        self.assertIsInstance(gqa_cell.attn.g_proj, nn.Linear)   # sigmoid gate stays high precision
+        self.assertNotIsInstance(kda_cell.attn.o_norm, Int8Linear)  # KDA uses GatedRMSNorm
 
     def test_ffn_and_attn_mode_covers_both(self):
         stack = _stack(qat='ffn+attn')
@@ -134,7 +134,7 @@ class TestQATWiring(unittest.TestCase):
         self.assertGreater(s['int8_layers'], 0)
         self.assertGreater(s['int8_params'], 0)
         self.assertLess(s['ratio'], 1.0)
-        self.assertGreater(s['ratio'], 0.5, 'FFN 应占参数大头')
+        self.assertGreater(s['ratio'], 0.5, 'the FFN should hold most parameters')
 
     def test_no_hc_or_vres_linear_inside_int8(self):
         stack = _stack(qat='ffn')
@@ -162,7 +162,7 @@ class TestQATNumerics(unittest.TestCase):
         self.assertTrue(torch.isfinite(out.aux_loss))
 
     def test_gradients_reach_int8_and_bf16_parts(self):
-        # top_k = num_experts ⇒ 每个专家都一定被路由到，梯度才有定义
+        # top_k = num_experts means every expert is routed to, so gradients are defined
         stack = _stack(qat='ffn', moe_top_k=4)
         out = stack(torch.randn(2, 4, 32))
         (out.output.pow(2).mean() + (out.aux_loss or 0.0)).backward()
@@ -175,7 +175,7 @@ class TestQATNumerics(unittest.TestCase):
             if p.requires_grad:
                 self.assertIsNotNone(p.grad)
                 self.assertTrue(torch.isfinite(p.grad).all())
-        # 路由器仍有梯度
+        # The router still gets a gradient
         self.assertIsNotNone(cell.ffn.moe.gate.weight.grad)
 
     def test_freeze_is_bit_identical(self):
@@ -190,14 +190,14 @@ class TestQATNumerics(unittest.TestCase):
                     m.freeze()
             after = stack(x).output
         self.assertLess(_rel_err(after, before), 1e-6)
-        # 冻结后不再需要 weight.grad
+        # After freezing weight.grad is no longer needed
         out = stack(x)
         out.output.pow(2).mean().backward()
         self.assertIsNone(stack.blocks[0].layers[0].inner.ffn.moe.experts[0].fc1.weight.grad)
 
     def test_decode_matches_prefill_with_qat(self):
-        # top_k = num_experts ⇒ 路由不再有 argmax 的离散跳变；否则 top-1 会在
-        # ~1e-6 的量化噪声下翻转，prefix 长度不同就得到完全不同的专家，误差到 1e-3 量级。
+        # top_k = num_experts removes argmax's discrete jumps; otherwise top-1 flips under
+        # ~1e-6 quantisation noise, a different prefix length picks entirely different experts, and error reaches 1e-3.
         stack = _stack(qat='ffn', moe_top_k=4)
         stack.eval()
         x = torch.randn(2, 5, 32)
@@ -205,7 +205,7 @@ class TestQATNumerics(unittest.TestCase):
             full = stack(x).output
             caches = stack.alloc_cache()
             prefix = stack(x[:, :3], past_key_values=caches)
-            # 复用 cache 继续 decode 剩 2 个 token
+            # Reuse the cache to decode the remaining 2 tokens
             outs = [prefix.output]
             for t in range(3, 5):
                 step = stack(x[:, t : t + 1], past_key_values=caches)
@@ -219,7 +219,7 @@ class TestQATNumerics(unittest.TestCase):
         n1 = apply_int8_qat_by_name(stack, pol)
         n2 = apply_int8_qat_by_name(stack, pol)
         self.assertGreater(n1, 0)
-        self.assertEqual(n2, 0, '已经量化过的层不应被再次替换')
+        self.assertEqual(n2, 0, 'already-quantised layers must not be replaced again')
 
 
 if __name__ == '__main__':

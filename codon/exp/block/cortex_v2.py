@@ -248,10 +248,10 @@ class BACIntegration(BasicModel):
             coincidence = coincidence * thal_gate
         
         if self.gate_phase == 'apical':
-            # 相位旋转 / 空间变换任务: 门携带 apical 相位指令
+            # phase rotation / spatial transform task: the gate carries the apical phase instruction
             coincidence_complex = torch.polar(coincidence, torch.angle(x_apical))
         elif self.gate_phase == 'real':
-            # 选择性路由 / 滤波任务: 仅调振幅, 保留 x_original 原相位
+            # selective routing / filtering task: adjust the amplitude only, keep the original phase of x_original
             coincidence_complex = torch.complex(coincidence, torch.zeros_like(coincidence))
         
         z_burst = coincidence_complex * x_original

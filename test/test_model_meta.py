@@ -74,16 +74,16 @@ class TestModelMeta(unittest.TestCase):
         self.assertEqual(_PlainLM.meta.to_dict(), ModelMeta().to_dict())
 
     def test_subclass_flag_merges_with_inherited(self):
-        """子类只声明一个标记时，其余标记继承父类值。"""
+        """A subclass declaring one flag inherits the rest from its parent."""
         self.assertTrue(_ThinkingLM.meta.supports_thinking)
         self.assertFalse(_ThinkingLM.meta.supports_image)
 
-        self.assertTrue(_FullLM.meta.supports_thinking)   # 继承 _ThinkingLM
+        self.assertTrue(_FullLM.meta.supports_thinking)   # inherited from _ThinkingLM
         self.assertTrue(_FullLM.meta.supports_image)
         self.assertTrue(_FullLM.meta.supports_tool)
 
     def test_subclass_meta_does_not_mutate_parent(self):
-        """子类的 meta 必须是独立实例，不能污染父类共享对象。"""
+        """A subclass meta must be its own instance and must not pollute the parent's shared object."""
         self.assertIsNot(_ThinkingLM.meta, _PlainLM.meta)
         self.assertFalse(_PlainLM.meta.supports_thinking)
         self.assertIsNot(_FullLM.meta, _ThinkingLM.meta)
@@ -116,15 +116,15 @@ class TestModelMeta(unittest.TestCase):
         self.assertTrue(inst.supports_thinking)
         self.assertFalse(inst.supports_image)
         self.assertTrue(inst.supports('thinking'))
-        self.assertTrue(inst.supports('supports_thinking'))   # 兼容带前缀写法
+        self.assertTrue(inst.supports('supports_thinking'))   # prefixed spelling accepted
         self.assertFalse(inst.supports('tool'))
-        self.assertFalse(inst.supports('audio'))              # 未声明音频能力
+        self.assertFalse(inst.supports('audio'))              # audio capability not declared
         with self.assertRaises(ValueError):
             inst.supports('video')
 
-    # ---- 音频能力 ----
+    # ---- audio capability ----
     def test_audio_defaults_off(self):
-        """未声明 supports_audio 时，音频能力与子类型都必须为空。"""
+        """Without supports_audio the capability and subtypes must both be empty."""
         self.assertFalse(ModelMeta().supports_audio)
         self.assertEqual(ModelMeta().audio_subtypes, ())
         self.assertFalse(_PlainLM.meta.supports_audio)
@@ -132,21 +132,21 @@ class TestModelMeta(unittest.TestCase):
         self.assertFalse(_PlainLM.meta.supports_audio_subtype('speech'))
 
     def test_audio_flag_without_subtype_is_general(self):
-        """只声明 supports_audio = True 时按「通用」处理。"""
+        """Declaring only supports_audio = True is treated as 'generic'."""
         meta = ModelMeta(supports_audio=True)
         self.assertTrue(meta.supports_audio)
         self.assertEqual(meta.audio_subtypes, ('general',))
 
     def test_audio_subtype_declaration(self):
-        """子类可用单个字符串 / 集合声明子类型，实例上读到的是规范化结果。"""
+        """A subclass may declare subtypes as a string or a set; instances read back the normalised result."""
         self.assertTrue(_SpeechLM.meta.supports_audio)
-        self.assertEqual(_SpeechLM.meta.audio_subtypes, ('speech',))   # 中文别名 -> canonical
+        self.assertEqual(_SpeechLM.meta.audio_subtypes, ('speech',))   # Chinese alias -> canonical
         self.assertEqual(_SpeechLM.audio_subtypes, ('speech',))
         self.assertEqual(_MusicLM.audio_subtypes, ('music',))
 
         class _MixedLM(_PlainLM):
             supports_audio = True
-            audio_subtypes = ('音乐', 'speech', 'music')   # 去重 + 按 canonical 顺序
+            audio_subtypes = ('音乐', 'speech', 'music')   # dedupe + canonical order
 
         self.assertEqual(_MixedLM.audio_subtypes, ('speech', 'music'))
         self.assertTrue(_MixedLM.meta.supports_audio_subtype('music'))
@@ -163,16 +163,16 @@ class TestModelMeta(unittest.TestCase):
         self.assertFalse(_MusicLM.meta.supports_audio_subtype('speech'))
 
     def test_audio_subtypes_cleared_when_audio_disabled(self):
-        """supports_audio = False 时子类型被清空，且不污染父类。"""
+        """With supports_audio = False the subtypes are cleared and the parent is not polluted."""
         self.assertFalse(_NoAudioLM.meta.supports_audio)
         self.assertEqual(_NoAudioLM.audio_subtypes, ())
-        self.assertTrue(_SpeechLM.meta.supports_audio)   # 父类不受影响
+        self.assertTrue(_SpeechLM.meta.supports_audio)   # the parent is unaffected
         self.assertEqual(_SpeechLM.audio_subtypes, ('speech',))
 
         self.assertEqual(ModelMeta(supports_audio=False, audio_subtypes='music').audio_subtypes, ())
 
     def test_audio_enabled_with_other_capabilities(self):
-        """音频能力与既有能力标记互不干扰，可叠加声明。"""
+        """Audio capability and the other flags are independent and can be declared together."""
         self.assertTrue(_AVLM.meta.supports_audio)
         self.assertEqual(_AVLM.audio_subtypes, ('speech',))
         self.assertTrue(_AVLM.meta.supports_image)
@@ -217,7 +217,7 @@ class TestModelMeta(unittest.TestCase):
         self.assertIsInstance(MotifA1.meta, ModelMeta)
 
     def test_motif_a2_defaults_false(self):
-        """未声明能力的模型（MotifA2）必须保持全 False。"""
+        """Models declaring nothing (MotifA2) must stay all False."""
         self.assertEqual(MotifA2.meta.to_dict(), ModelMeta().to_dict())
 
 

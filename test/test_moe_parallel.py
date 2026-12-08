@@ -82,7 +82,7 @@ class TestParallelMoEEquivalence(unittest.TestCase):
 
     def test_capacity_factor_without_drop_matches(self):
         moe, _ = _build(seed=5)
-        # 4x 容量远大于任一批次单专家最大负载，等价于 dropless
+        # 4x capacity far exceeds any batch's per-expert load, i.e. equivalent to dropless
         cap = ParallelMoE.from_moe(moe, capacity_factor=4.0)
         moe.eval(), cap.eval()
         x = torch.randn(2, 37, 16)
@@ -102,12 +102,12 @@ class TestParallelMoEEquivalence(unittest.TestCase):
         self.assertIsNotNone(grad)
         self.assertTrue(torch.isfinite(grad).all())
 
-        # 前向与源 MoE 一致（train 模式下 dropout 已置 0）
+        # Forward matches the source MoE (dropout is zeroed in train mode)
         ref = moe.train()(x).output
         self.assertLess((ref.detach() - out.detach()).abs().max().item(), 1e-6)
 
     def test_skewed_routing_dropless(self):
-        # 所有 token 都路由到同一个专家：dropless 的 capacity 必须等于该专家的真实负载
+        # Every token routes to the same expert: dropless capacity must equal that expert's real load
         moe, par = _build(top_k=1, seed=7)
         moe.eval(), par.eval()
         with torch.no_grad():

@@ -1,38 +1,38 @@
 '''
-INT8（W8A8）GEMM 的 Triton 实现与量化辅助。
+INT8 (W8A8) GEMM in Triton, plus quantisation helpers.
 
-## 为什么需要自定义 kernel
+## Why a custom kernel
 
-`torch._int_mm` 只能拿到 int32 结果，反量化（`× scale`）必须再走一次 elementwise。
-实测（RTX 5070 Laptop / sm_120，`M=8192, K=768, N=3072`，bf16 基线 4.88 ms）：
+`torch._int_mm` only yields int32 results, so dequantisation (`* scale`) needs another elementwise pass.
+Measured (RTX 5070 Laptop / sm_120, `M=8192, K=768, N=3072`, bf16 baseline 4.88 ms):
 
-| 路径 | 时间 | 相对 bf16 |
+| path | time | vs bf16 |
 | --- | --- | --- |
-| `torch._int_mm` + 独立反量化 | 11.98 ms | 0.41× |
-| 本文件的融合 Triton kernel | 2.05 ms | **2.38×** |
+| `torch._int_mm` + separate dequant | 11.98 ms | 0.41x |
+| fused Triton kernel in this file | 2.05 ms | **2.38x** |
 
-也就是说：int8 张量核本身是 2× bf16 峰值，但如果反量化不融进 epilogue，
-多出来的那次 elementwise 读写会把收益全部吃掉。融合之后 `x_i8 @ w_i8 -> int32`
-留在寄存器里，乘完 scale 直接写 bf16。
+So: the int8 tensor core is 2x the bf16 peak, but if dequantisation is not fused into the epilogue,
+the extra elementwise read/write eats the whole gain. Fused, `x_i8 @ w_i8 -> int32` stays
+in registers and writes bf16 right after the scale multiply.
 
-## 量化口径
+## Quantisation scheme
 
-- **激活：per-token 动态量化**（沿 K 轴取 `amax`），`scale` 形状 `[M, 1]`；
-- **权重：per-channel 量化**（沿 K 轴取 `amax`），`scale` 形状 `[N, 1]`，
-  权重布局 `[N, K]`（与 `nn.Linear` 的 `weight` 一致，kernel 内转置）；
-- 对称量化到 `[-127, 127]`（留一个整数余量给 padding 的 0 与舍入）；
-- 累加用 `int32`：`±127² × K`，`K ≤ 1.3e5` 不会溢出；
-- 输出 `bf16`（可选 fused bias）。
+- **Activations: per-token dynamic quantisation** (`amax` along K), `scale` shaped `[M, 1]`;
+- **Weights: per-channel quantisation** (`amax` along K), `scale` shaped `[N, 1]`,
+  weight layout `[N, K]` (same as `nn.Linear`'s `weight`, transposed inside the kernel);
+- Symmetric quantisation to `[-127, 127]` (one integer of headroom for padded zeros and rounding);
+- Accumulate in `int32`: `127^2 * K`; no overflow for `K <= 1.3e5`;
+- Output `bf16` (optional fused bias).
 
-## 约束与坑
+## Constraints and pitfalls
 
-- `K % 16 == 0` 才走 tensor core，否则本文件自动退回 bf16 matmul（精度不受影响）；
-- 三个 BLOCK 都应是 16 的倍数；
-- **Triton 3.x 里 int8 dot 必须显式 `out_dtype=tl.int32`**，否则会撞
-  `assert acc.type.shape == ret_ty.shape and acc.type.element_ty == out_dtype`；
-- 权重在 kernel 内用 `tl.trans` 转置，行主序 `[N, K]` 连续即可，不必预转置；
-- MoE 场景下每个专家矩阵单独调用即可（`M` 是该专家的 token 数），
-  不要把所有专家拼成大 `M`（会产生跨专家的 padding）。
+- Only `K % 16 == 0` uses the tensor core; otherwise this file falls back to bf16 matmul (precision unaffected);
+- All three BLOCK sizes should be multiples of 16;
+- **In Triton 3.x the int8 dot must pass `out_dtype=tl.int32` explicitly**, or it trips
+  `assert acc.type.shape == ret_ty.shape and acc.type.element_ty == out_dtype`;
+- Weights are transposed inside the kernel with `tl.trans`, so row-major `[N, K]` is enough - no pre-transpose needed;
+- For MoE, call once per expert matrix (`M` is that expert's token count);
+  do not concatenate all experts into one big `M` (that pads across experts).
 '''
 
 import torch
@@ -43,7 +43,7 @@ try:
     import triton.language as tl
 
     HAS_TRITON = True
-except Exception:  # ImportError / Windows 下的 OSError（缺 DLL）都视为不可用
+except Exception:  # ImportError / OSError on Windows (missing DLL) both mean unavailable
     triton = None
     tl = None
     HAS_TRITON = False
@@ -65,7 +65,7 @@ _QUANT_MIN_K = 256
 
 if HAS_TRITON:
 
-    # `rint` 是「round half to even」，与 `torch.round` 语义一致
+    # `rint` is "round half to even", matching `torch.round` semantics
     from triton.language.extra.cuda import libdevice as _libdevice
 
     @triton.jit
@@ -74,10 +74,10 @@ if HAS_TRITON:
         M, K,
         NBLOCKS: tl.constexpr, BLOCK: tl.constexpr, EPS: tl.constexpr,
     ):
-        '''一行一个 program：先在行内求 amax，再回写 int8 与该行的 scale。
+        '''One program per row: compute the row amax, then write back int8 and that row's scale.
 
-        分块两趟（先 max 后量化）意味着读两次输入，但整行只访问
-        `2 × K × 2 B + K × 1 B` 的流量，比 torch 版 5–6 个 kernel、十几趟读写便宜得多。
+        Two block passes (max then quantise) mean reading the input twice, but the whole row only touches
+        `2 * K * 2 B + K * 1 B` of traffic, far cheaper than the torch version's 5-6 kernels and ten-plus passes.
         '''
         row = tl.program_id(0)
         offsets = tl.arange(0, BLOCK)
@@ -118,17 +118,17 @@ def _quantize_per_token_triton(x: torch.Tensor, eps: float = _EPS):
 
 def quantize_per_token(x: torch.Tensor, eps: float = _EPS):
     '''
-    逐 token（最后两维展平后逐行）对称量化到 int8。
+    Symmetrically quantise to int8 per token (per row after flattening the last two dims).
 
-    CUDA + Triton + `K >= 256` 时走融合 kernel（一次 kernel 完成 amax 与量化），
-    否则走 torch 实现；两条路径数值一致。
+    With CUDA + Triton and `K >= 256` it uses the fused kernel (amax and quantisation in one pass),
+    otherwise the torch implementation; both are numerically identical.
 
     Args:
-        x: `[..., K]` 的浮点张量。
-        eps: scale 下限，避免全零行除零。
+        x: float tensor shaped `[..., K]`.
+        eps: scale floor, avoiding division by zero on all-zero rows.
 
     Returns:
-        (q, scale)：`q` 为 int8 且与输入同形状，`scale` 为 `[..., 1]`（float32）。
+        (q, scale): `q` is int8 with the input shape, `scale` is `[..., 1]` (float32).
     '''
     if (
         HAS_TRITON
@@ -146,24 +146,24 @@ def quantize_per_token(x: torch.Tensor, eps: float = _EPS):
 
 def quantize_per_channel(w: torch.Tensor, eps: float = _EPS):
     '''
-    逐输出通道（每行）对称量化到 int8。
+    Symmetrically quantise to int8 per output channel (per row).
 
     Args:
-        w: `[N, K]` 浮点权重。
+        w: `[N, K]` float weight.
 
     Returns:
-        (q, scale)：`q` 为 int8 `[N, K]`，`scale` 为 `[N, 1]`（float32）。
+        (q, scale): `q` is int8 `[N, K]`, `scale` is `[N, 1]` (float32).
     '''
     return quantize_per_token(w, eps=eps)
 
 
 def dequantize(q: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype = torch.bfloat16):
-    '''`q * scale`，`scale` 支持 `[M, 1]` / `[N, 1]` 广播。'''
+    '''`q * scale`, with `scale` broadcasting as `[M, 1]` / `[N, 1]`.'''
     return (q.float() * scale).to(dtype)
 
 
 def _int8_gemm_torch(a: torch.Tensor, b: torch.Tensor, sa: torch.Tensor, sb: torch.Tensor):
-    '''无 CUDA / 无 Triton / `K` 不满足对齐时的退路：反量化后 bf16 matmul。'''
+    '''Fallback when there is no CUDA / no Triton / `K` is not aligned: dequantise, then bf16 matmul.'''
     x = dequantize(a, sa)
     w = dequantize(b, sb)
     return x @ w.transpose(-1, -2)
@@ -185,9 +185,9 @@ if HAS_TRITON:
         rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
         rk = tl.arange(0, BLOCK_K)
 
-        # A: [M, K] 行主序，按 M 方向切块
+        # A: [M, K] row-major, blocked along M
         a_ptrs = a_ptr + rm[:, None] * K + rk[None, :]
-        # B: [N, K] 行主序，按 N 方向切块，kernel 内转置成 [K, N]
+        # B: [N, K] row-major, blocked along N, transposed to [K, N] inside the kernel
         b_ptrs = b_ptr + rn[:, None] * K + rk[None, :]
 
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.int32)
@@ -234,19 +234,19 @@ def int8_gemm(
     bias: torch.Tensor = None,
 ):
     '''
-    `out = (a_i8 @ b_i8ᵀ) × sa × sb (+ bias)`，输出 bf16 `[M, N]`。
+    `out = (a_i8 @ b_i8.T) * sa * sb (+ bias)`, output bf16 `[M, N]`.
 
     Args:
-        a: int8 `[M, K]`，由 `quantize_per_token` 产生。
-        b: int8 `[N, K]`，由 `quantize_per_channel` 产生。
-        sa: `[M, 1]` 激活 scale。
-        sb: `[N, 1]` 权重 scale。
-        bias: 可选 `[N]`（kernel 内 fp32 相加）。
+        a: int8 `[M, K]` produced by `quantize_per_token`.
+        b: int8 `[N, K]` produced by `quantize_per_channel`.
+        sa: `[M, 1]` activation scale.
+        sb: `[N, 1]` weight scale.
+        bias: optional `[N]` (added in fp32 inside the kernel).
 
     Returns:
-        bf16 `[M, N]`。
+        bf16 `[M, N]`.
     '''
-    assert a.dim() == 2 and b.dim() == 2, 'int8_gemm 只接受二维输入'
+    assert a.dim() == 2 and b.dim() == 2, 'int8_gemm only accepts 2-D inputs'
     K = a.shape[1]
     fast = (
         HAS_TRITON
@@ -271,10 +271,10 @@ def w8a8_linear(
     bias: torch.Tensor = None,
 ):
     '''
-    带动态量化的 W8A8 线性层：`x` 任意 `[..., in]`，`weight` 为 `[out, in]`。
+    W8A8 linear layer with dynamic quantisation: `x` any `[..., in]`, `weight` `[out, in]`.
 
-    激活与权重都在本次调用内量化（QAT 的 fake-quant 前向），输出 bf16。
-    梯度不经过本函数——需要反向时用 `codon.qat.Int8Linear`。
+    Activations and weights quantise inside this call (QAT fake-quant forward); output is bf16.
+    Gradients do not flow through this function - use `codon.qat.Int8Linear` when you need backward.
     '''
     shape = x.shape
     x2 = x.reshape(-1, shape[-1])

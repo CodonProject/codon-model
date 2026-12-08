@@ -25,11 +25,11 @@ def _cos(a, b):
 
 
 class TestFusedGateUp(unittest.TestCase):
-    '''一次 int8 GEMM 算 gate/up 两个投影（`_Int8MatmulPair`）。'''
+    '''One int8 GEMM computes both gate/up projections (`_Int8MatmulPair`).'''
 
     def setUp(self):
         if DEV != 'cuda':
-            self.skipTest('int8 GEMM 需要 CUDA')
+            self.skipTest('int8 GEMM requires CUDA')
         torch.manual_seed(0)
         self.gate = Int8Linear(64, 128, force_int8=True).to(DEV, DT)
         self.up = Int8Linear(64, 128, force_int8=True).to(DEV, DT)
@@ -83,13 +83,13 @@ class TestFusedGateUp(unittest.TestCase):
         self.assertGreater(_cos(up, up_ref), 0.9999)
 
     def test_narrow_layer_uses_bf16(self):
-        gate = Int8Linear(32, 64).to(DEV, DT)          # out < 256 → bf16 快路径
+        gate = Int8Linear(32, 64).to(DEV, DT)          # out < 256 -> bf16 fast path
         up = Int8Linear(32, 64).to(DEV, DT)
         self.assertFalse(int8_pair_enabled(gate, up))
         self.assertTrue(int8_pair_enabled(self.gate, self.up))
 
     def test_frozen_small_rows_falls_back_to_bf16(self):
-        '''行数少（decode）时冻结层退回 bf16 master，避免 int8 的 launch 开销。'''
+        '''With few rows (decode) frozen layers fall back to bf16 master, avoiding int8 launch overhead.'''
         frozen_gate = Int8Linear(64, 128, bias=True, force_int8=False).to(DEV, DT)
         frozen_up = Int8Linear(64, 128, bias=True, force_int8=False).to(DEV, DT)
         frozen_gate.load_state_dict(self.gate.state_dict())
@@ -103,7 +103,7 @@ class TestFusedGateUp(unittest.TestCase):
         ref_up = F.linear(x_small, frozen_up.weight) + frozen_up.bias
         self.assertTrue(torch.equal(gate, ref_gate))
         self.assertTrue(torch.equal(up, ref_up))
-        # 单层 forward 同样走 bf16
+        # A single-layer forward also takes bf16
         self.assertTrue(torch.equal(frozen_gate(x_small), ref_gate))
 
         self.assertTrue(int8_pair_enabled(frozen_gate, frozen_up, rows=4096))
@@ -114,11 +114,11 @@ class TestFusedGateUp(unittest.TestCase):
 
 
 class TestMoEInt8(unittest.TestCase):
-    '''`qat='ffn'` 之后 MoE 专家必须真的走 int8（曾经被 `torch.cat` 路径绕开）。'''
+    '''After `qat='ffn'` MoE experts must really take int8 (they were once bypassed by the `torch.cat` path).'''
 
     def setUp(self):
         if DEV != 'cuda':
-            self.skipTest('int8 GEMM 需要 CUDA')
+            self.skipTest('int8 GEMM requires CUDA')
 
     @staticmethod
     def _moe(seed=0, model_dim=128, hidden=256, top_k=2, num_experts=4):
@@ -165,7 +165,7 @@ class TestMoEInt8(unittest.TestCase):
             self.assertTrue(torch.isfinite(layer.weight.grad).all())
 
     def test_decode_dense_dispatch_matches_prefill(self):
-        moe, _ = self._quantized(top_k=4)                 # 全专家路由，避免 argmax 翻转
+        moe, _ = self._quantized(top_k=4)                 # all-expert routing avoids argmax flips
         moe.eval()
         x = torch.randn(1, 128, device=DEV, dtype=DT)
         with torch.no_grad():
@@ -174,14 +174,14 @@ class TestMoEInt8(unittest.TestCase):
         self.assertTrue(torch.equal(single, multi))
 
     def test_frozen_matches_unfrozen(self):
-        '''大 M 时冻结 int8 与 QAT int8 一致；小 M 时冻结路径退回 bf16。'''
+        '''With large M frozen int8 matches QAT int8; with small M the frozen path falls back to bf16.'''
         moe, _ = self._quantized()
         moe.eval()
         frozen = self._quantized()[0].eval()
         frozen.load_state_dict(moe.state_dict())
         for m in frozen.modules():
             if isinstance(m, Int8Linear):
-                m.force_int8 = True            # 强制 int8，避免小 M 的 bf16 回退
+                m.force_int8 = True            # force int8, avoiding the small-M bf16 fallback
                 m.freeze()
         x = torch.randn(2, 16, 128, device=DEV, dtype=DT)
         with torch.no_grad():

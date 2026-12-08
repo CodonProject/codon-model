@@ -113,6 +113,29 @@ decode 步只喂新 token，因此每轮请求图片 / 音频塔只跑一次。
 decode 步不传 mask 是安全的。若要自己拼带 padding 的多样本 batch，由于 cache 里不保存
 mask 状态，decode 仍会 attend 到 padding 的 key —— 这种用法请用 pack 过的序列或 `B=1`。
 
+### 解码路径性能
+
+解码是一步一个 token 的同步循环，任何一次需要 CPU 读取 GPU 标量的操作都会让整条
+流水线停下来等 GPU，所以这里的优化都集中在"每步少做一次同步 / 少分配一次"：
+
+- **重复惩罚向量化**：旧实现逐样本、逐 token 标量读写 `logits[i, token]`，每次
+  `Sampler.__call__` 都把 GPU 同步回 CPU 一次；现在 `apply_repetition_penalty`
+  用 `scatter_` 建掩码 + `torch.where` 一次算完（`penalty == 1` 直接返回原张量）。
+  实测 A1 4L/d768/V=8192、`B=8, T=2048` 时单次采样 **1940.74 ms → 0.21 ms**
+  （约 8500×），生成吞吐从 **10.4 / 7.3** 提到 **249 / 290 tok/s**
+  （96 / 256 新 token，A1 4L）。
+- **输出缓冲预分配**：`CausalLanguageModel.generate`、`MotifChord.generate` 与
+  `stream_chat_generate` 不再每步 `torch.cat([generated, next])`（O(T²) 复制），
+  而是一次分配 `prompt + max_new_tokens` 的 buffer，逐步写入、结束再切片返回。
+- **RoPE 单 token 快路径**：`start_pos` 是 int 且 `seq_len == 1` 时直接
+  `cos_cached[start:start+1]` 取视图，省掉每层每步的 `torch.tensor(start_pos)`、
+  `arange` 与 gather 三次分配（128 步/4 层 decode 的 cProfile 总耗时 0.677 s → 0.571 s）。
+- KV cache 本身早就是"预分配 buffer + narrow 视图"，见 `codon/model/cache.py`；
+  固定窗口 + CUDA Graph 见 `docs/utils/decode_graph.md`。
+
+等价性回归在 `test/test_generation.py`（重复惩罚对齐逐 token 参考实现、预分配 buffer
+不改变输出、单 token RoPE 与显式 positions 对齐、增量 decode 与整段前向 logits 一致）。
+
 #### Example Usage
 
 ```python

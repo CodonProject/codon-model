@@ -45,15 +45,15 @@ class ChatMessage(BaseModel):
 
     Attributes:
         role (str): Role of the sender ('system', 'user', 'assistant').
-        content (Union[str, List[Dict[str, Any]]]): Message content。字符串是纯文本；列表则是
-            codon.j2 风格的多模态内容，媒体项在服务端解码成张量：
+        content (Union[str, List[Dict[str, Any]]]): message content. A string is plain text; a list is
+            codon.j2 style multimodal content, whose media items are decoded into tensors on the server:
 
                 [{'type': 'text', 'text': '...'},
-                 {'type': 'image', 'image': '<data URL / base64 / 路径 / http URL>'},
-                 {'type': 'audio', 'audio': '<mel 张量载荷 / .npy / .pt / wav>'}]
+                 {'type': 'image', 'image': '<data URL / base64 / path / http URL>'},
+                 {'type': 'audio', 'audio': '<mel tensor payload / .npy / .pt / wav>'}]
 
-            也接受 OpenAI 风格写法：`{'type': 'image_url', 'image_url': {'url': ...}}` 与
-            `{'type': 'input_audio', 'input_audio': {'data': '<base64>', 'format': 'wav'}}`。
+            OpenAI style forms are accepted too: `{'type': 'image_url', 'image_url': {'url': ...}}` and
+            `{'type': 'input_audio', 'input_audio': {'data': '<base64>', 'format': 'wav'}}`.
     '''
     role: str
     content: Union[str, List[Dict[str, Any]]]
@@ -76,10 +76,10 @@ class ChatCompletionRequest(BaseModel):
         repetition_penalty (float): Repetition penalty parameter. Defaults to 1.15.
         max_tokens (int): The maximum number of tokens to generate. Defaults to 100.
         stream (bool): Whether to stream back partial progress. Defaults to False.
-        response_format (Optional[Dict[str, Any]]): 强制 JSON 输出（OpenAI 兼容）：
+        response_format (Optional[Dict[str, Any]]): forced JSON output (OpenAI compatible):
             {'type': 'json_object'} / {'type': 'json'} / {'type': 'json_array'} /
             {'type': 'json_schema', 'json_schema': {'name': str, 'schema': {...}, 'strict': bool}} /
-            {'type': 'text'}。默认 None，即自由文本。
+            {'type': 'text'}. Defaults to None, i.e. free text.
     '''
     model: str
     messages: List[ChatMessage]
@@ -154,7 +154,7 @@ class Service:
 
     @staticmethod
     def _error(status_code: int, message: str, code: str, param: str) -> JSONResponse:
-        '''OpenAI 风格的错误响应。'''
+        '''OpenAI style error response.'''
         return JSONResponse(
             status_code=status_code,
             content={
@@ -170,11 +170,11 @@ class Service:
     @staticmethod
     def _format_messages(model: CausalLanguageModel, messages: List[ChatMessage]) -> List[Dict[str, Any]]:
         '''
-        把请求消息规整成 `chat()` 能吃的格式：文本原样保留，媒体载荷解码成张量。
+        Normalise the request messages into the format `chat()` accepts: text is kept as is and media payloads are decoded into tensors.
 
         Raises:
-            UnsupportedModalityError: 消息带了模型没有声明的模态（图片 / 音频 / 视频）。
-            ValueError / TypeError / OSError: 媒体载荷无法解码。
+            UnsupportedModalityError: the message carries a modality the model has not declared (image / audio / video).
+            ValueError / TypeError / OSError: the media payload cannot be decoded.
         '''
         raw = [{'role': msg.role, 'content': msg.content} for msg in messages]
         capabilities = model_modalities(model)
@@ -295,7 +295,7 @@ class Service:
                     break
 
                 if chunk.finish_reason is not None:
-                    finish_reason = chunk.finish_reason   # 最后一块只报结束原因
+                    finish_reason = chunk.finish_reason   # the last chunk only reports the finish reason
                     continue
 
                 content = '' if chunk.is_cot else chunk.content
@@ -341,7 +341,7 @@ class Service:
                 'response_format',
             )
 
-        # 多模态内容：媒体载荷就地解码成张量，并校验模型能力（不支持就 400，而不是喂 unk token）
+        # Multimodal content: media payloads are decoded in place into tensors and the model capability is checked (400 instead of feeding unk tokens)
         try:
             formatted_messages = self._format_messages(model, request.messages)
         except UnsupportedModalityError as exc:

@@ -1,30 +1,30 @@
 '''
-INT8（W8A8）QAT 线性层。
+INT8 (W8A8) QAT linear layer.
 
-前向走 `codon.qat.int8` 的融合 int8 GEMM，反向用 STE（straight-through
-estimator）在 bf16 上算梯度——和标准 QAT 一样，量化被视为恒等映射：
+Forward runs the fused int8 GEMM from `codon.qat.int8`; backward uses STE (straight-through
+estimator) computing gradients in bf16 - as in standard QAT, quantisation is treated as identity:
 
-    y = (x_i8 · w_i8) · s_x · s_w            # 前向：int8 tensor core
-    dx = dy · W,  dw = dyᵀ · x                # 反向：全精度（STE）
+    y = (x_i8 . w_i8) . s_x . s_w            # forward: int8 tensor core
+    dx = dy . W,  dw = dy.T . x               # backward: full precision (STE)
 
-两种反向存储策略：
+Two backward storage strategies:
 
-- `save_int8_activations=False`（默认）：反向直接用 `x` 本身，梯度最准；
-- `save_int8_activations=True`：前向保存 `x_i8` 与 per-token scale（1 B/元素，
-  而非 bf16 的 2 B），反向现场反量化。省一半「该层输入激活」，代价是反向多一次
-  反量化 pass，且梯度经过一次量化噪声。
+- `save_int8_activations=False` (default): backward reuses `x` itself, most accurate gradients;
+- `save_int8_activations=True`: forward keeps `x_i8` and the per-token scale (1 B/element
+  instead of bf16's 2 B) and dequantises on the fly during backward. Saves half of this layer's
+  input activations at the cost of one extra dequantisation pass and gradients carrying quantisation noise.
 
-注意（重要）：**本层本身不会减少参数量**——`weight` 仍是 bf16 Parameter，
-梯度也是 bf16，这是 QAT 的固有开销。它省的是：
+Note (important): **this layer does not reduce parameters** - `weight` stays a bf16 Parameter and
+gradients are bf16; that overhead is inherent to QAT. What it saves:
 
-1. 前向 GEMM 的带宽与算力（本机实测 `M=8192, K=768, N=3072` 上 2.38× 于 bf16）；
-2. `save_int8_activations=True` 时该层输入激活的一半；
-3. 部署阶段可以把 `weight` 一次性量化成 int8 常量（4× 更小的权重），
-   推理时零反量化开销（见 `export_int8_weight`）。
+1. forward GEMM bandwidth and FLOPs (measured 2.38x bf16 here at `M=8192, K=768, N=3072`);
+2. half of this layer's input activations when `save_int8_activations=True`;
+3. at deployment time `weight` can be quantised once into an int8 constant (4x smaller weights),
+   with zero dequantisation cost at inference (see `export_int8_weight`).
 
-MoE 场景：每个专家的 `fc1`/`fc2` 各自是 `Int8Linear` 时，前向自动变成
-「按专家分段的小 `M` int8 GEMM」；`M` 小时请把 `BLOCK_M` 降下来（见
-`codon.qat.int8._triton_launch` 的默认值）。
+MoE: when each expert's `fc1`/`fc2` is an `Int8Linear`, the forward automatically becomes
+"one small-`M` int8 GEMM per expert"; for small `M` lower `BLOCK_M` (see the defaults in
+`codon.qat.int8._triton_launch`).
 '''
 
 import math
@@ -51,36 +51,36 @@ __all__ = [
     'int8_pair_enabled',
 ]
 
-# 输出维低于该阈值时，量化开销（per-token 激活 + per-channel 权重）大于 GEMM 收益。
-# 实测 N=192（GQA 的 k/v 投影）只有 0.78–1.06×，N>=768（q/o 投影、FFN）是 1.44–1.76×。
+# Below this output size the quantisation overhead (per-token activations + per-channel weights) outweighs the GEMM gain.
+# Measured N=192 (GQA k/v projections) only 0.78-1.06x, N>=768 (q/o projections, FFN) 1.44-1.76x.
 _INT8_MIN_OUT_FEATURES = 256
 
-# 冻结路径的「行数下限」：int8 前向至少要发 3–4 个 kernel（激活量化 + GEMM +
-# 反量化 epilogue），WDDM 上每次 launch ≈ 40–50 µs，M 小时 bf16 的单个
-# `F.linear` 反而更快。实测（RTX 5070 Laptop，专家 gate+up + down，冻结权重）：
-# M ≤ 512 时 int8 慢 3–8×、M=1024 时 1.33×、M=2048 时 2.0×、M=4096 时 2.24×，
-# 交叉点取 1024 行。`force_int8=True` 可绕过该下限。
+# Row-count floor for the frozen path: an int8 forward launches at least 3-4 kernels (activation quantisation + GEMM +
+# dequantisation epilogue) and each launch costs ~40-50 us on WDDM, so for small M a single bf16
+# `F.linear` is in fact faster. Measured (RTX 5070 Laptop, expert gate+up + down, frozen weights):
+# int8 is 3-8x slower at M <= 512, 1.33x at M=1024, 2.0x at M=2048, 2.24x at M=4096;
+# the crossover is 1024 rows. `force_int8=True` bypasses the floor.
 _INT8_FROZEN_MIN_ROWS = 1024
 
 
 def int8_fast_path_enabled(in_features: int, out_features: int) -> bool:
     '''
-    判断某个线性层是否值得走 int8 GEMM（只看形状，不看 batch）。
+    Decide whether a linear layer is worth an int8 GEMM (shape only, not batch).
 
-    实测（RTX 5070 Laptop，bf16 输入，`M = 1536 / 4096 / 8192`）：
+    Measured (RTX 5070 Laptop, bf16 inputs, `M = 1536 / 4096 / 8192`):
 
-    - `N = 768`（q_proj / o_proj）：**1.44–1.76×**；
-    - `N = 3072`（专家 FFN）：**1.75–2.38×**；
-    - `N = 192`（GQA 的 k/v 投影）：0.78–1.06×——per-token 激活量化约 23 µs，
-      而 bf16 GEMM 本身只有 19–85 µs，量化的固定成本把收益吃掉了；
-    - `K % 16 != 0` 时 int8 tensor core kernel 不可用，会退化成
-      「反量化 + bf16 matmul」（实测比直接 bf16 慢 1.8×）。
+    - `N = 768`(q_proj / o_proj):**1.44–1.76×**;
+    - `N = 3072` (expert FFN): **1.75-2.38x**;
+    - `N = 192` (GQA k/v projection): 0.78-1.06x - per-token activation quantisation costs ~23 us,
+      while the bf16 GEMM itself is only 19-85 us: the fixed quantisation cost eats the gain;
+    - when `K % 16 != 0` the int8 tensor-core kernel is unavailable and it degrades to
+      "dequantise + bf16 matmul" (measured 1.8x slower than plain bf16).
     '''
     return out_features >= _INT8_MIN_OUT_FEATURES and in_features % _INT8_K_ALIGN == 0
 
 
 class _Int8Matmul(torch.autograd.Function):
-    '''`y = x @ Wᵀ` 的 int8 前向 + STE 反向。bias 在外部相加（便于 autograd）。'''
+    '''int8 forward for `y = x @ W.T` plus STE backward. Bias is added outside (autograd-friendly).'''
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, weight: torch.Tensor, save_int8: bool):
@@ -111,7 +111,7 @@ class _Int8Matmul(torch.autograd.Function):
 
 
 class _Int8MatmulFrozen(torch.autograd.Function):
-    '''推理/冻结路径：权重已是 int8 常量，只量化激活，梯度不回传到权重。'''
+    '''Inference / frozen path: weights are already int8 constants, so only activations quantise; no weight gradients.'''
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, weight_i8: torch.Tensor, weight_scale: torch.Tensor):
@@ -136,18 +136,18 @@ class Int8Linear(BasicModel):
     W8A8 quantized linear layer with STE backward.
 
     Args:
-        in_features (int): 输入维度。
-        out_features (int, optional): 输出维度，默认等于 `in_features`。
-        bias (bool, optional): 是否带 bias（bias 以 bf16 相加，不量化）。
-        save_int8_activations (bool, optional): 反向是否只保存 int8 输入
-            （省一半激活显存，梯度略微失真）。默认 False。
-        force_int8 (bool, optional): 即使形状不划算也强制走 int8 GEMM
-            （默认按 `int8_fast_path_enabled` 自动判断；`freeze()` 后总是走 int8）。
+        in_features (int): input dimension.
+        out_features (int, optional): output dimension, defaults to `in_features`.
+        bias (bool, optional): whether to carry a bias (added in bf16, never quantised).
+        save_int8_activations (bool, optional): whether backward keeps only the int8 input
+            (halves activation memory, slightly distorts gradients). Default False.
+        force_int8 (bool, optional): force the int8 GEMM even when the shape is not worthwhile
+            (default decided by `int8_fast_path_enabled`; always int8 after `freeze()`).
 
     Attributes:
-        weight (nn.Parameter): `[out_features, in_features]`，bf16 master 权重。
-        bias (nn.Parameter, optional): `[out_features]`。
-        last_scale_stats (dict): 最近一次前向的量化尺度统计（调试用）。
+        weight (nn.Parameter): `[out_features, in_features]`, the bf16 master weight.
+        bias (nn.Parameter, optional): `[out_features]`.
+        last_scale_stats (dict): quantisation-scale stats of the most recent forward (debugging).
     '''
 
     def __init__(
@@ -175,7 +175,7 @@ class Int8Linear(BasicModel):
         self.reset_parameters()
 
     def reset_parameters(self):
-        '''与 `nn.Linear` 相同的初始化。'''
+        '''Same initialisation as `nn.Linear`.'''
         nn.init.kaiming_uniform_(self.weight, a=math.sqrt(5))
         if self.bias is not None:
             bound = 1.0 / math.sqrt(self.in_features)
@@ -185,16 +185,16 @@ class Int8Linear(BasicModel):
         if self._frozen:
             rows = hidden_states.numel() // self.in_features
             if not self.force_int8 and rows < _INT8_FROZEN_MIN_ROWS:
-                # 小 M（decode / 短 prefill）：int8 的 3–4 次 launch 比 bf16 单次
-                # `F.linear` 还贵（实测 M ≤ 512 慢 3–8×），退回 master 权重。
+                # Small M (decode / short prefill): int8's 3-4 launches cost more than a single bf16
+                # `F.linear` (measured 3-8x slower at M <= 512), so use the master weight.
                 out = F.linear(hidden_states, self.weight.detach(), None)
             else:
-                # 部署路径：权重已是 int8 常量，只能走 int8 GEMM。
+                # Deployment path: weights are already int8 constants, so only the int8 GEMM applies.
                 out = _Int8MatmulFrozen.apply(hidden_states, self.weight_i8, self.weight_scale)
         elif self.force_int8 or int8_fast_path_enabled(self.in_features, self.out_features):
             out = _Int8Matmul.apply(hidden_states, self.weight, self.save_int8_activations)
         else:
-            # 形状不划算（或 K 不对齐）：用 bf16 master 权重直算，见 `int8_fast_path_enabled`。
+            # Shape not worthwhile (or K unaligned): compute straight from the bf16 master weight, see `int8_fast_path_enabled`.
             out = F.linear(hidden_states, self.weight, None)
         if self.bias is not None:
             out = out + self.bias.to(out.dtype)
@@ -202,12 +202,12 @@ class Int8Linear(BasicModel):
 
     @torch.no_grad()
     def freeze(self):
-        '''把 bf16 权重量化成 int8 常量并缓存，之后前向跳过权重量化。
+        '''Quantise the bf16 weight into int8 constants and cache them; later forwards skip weight quantisation.
 
-        典型用法：QAT 训练结束后调用 `freeze()`，再跑推理/评测。
-        冻结后 `weight` 仍保留：行数小于 `_INT8_FROZEN_MIN_ROWS`（decode / 短
-        prefill）时会用它走 bf16 `F.linear`，避免 int8 的多次 launch 开销；
-        其余情况只读 int8 常量。
+        Typical usage: call `freeze()` after QAT training, then run inference / evaluation.
+        `weight` is kept after freezing: for row counts below `_INT8_FROZEN_MIN_ROWS` (decode / short
+        prefill) it is used for a bf16 `F.linear`, avoiding int8's several launches;
+        otherwise only the int8 constants are read.
         '''
         q, s = quantize_per_channel(self.weight.detach())
         self.weight_i8 = q
@@ -217,7 +217,7 @@ class Int8Linear(BasicModel):
 
     @torch.no_grad()
     def unfreeze(self):
-        '''回到 QAT（每步从 bf16 master 权重量化）。'''
+        '''Back to QAT (quantising from the bf16 master weight every step).'''
         self.weight_i8 = None
         self.weight_scale = None
         self._frozen = False
@@ -226,10 +226,10 @@ class Int8Linear(BasicModel):
     @classmethod
     def from_linear(cls, linear: nn.Linear, save_int8_activations: bool = False,
                     force_int8: bool = False):
-        '''从已有 `nn.Linear` 拷贝权重构造，保证替换前后输出一致（仅差量化噪声）。
+        '''Copy weights from an existing `nn.Linear` so output matches before/after replacement (up to quantisation noise).
 
-        构造过程中的随机初始化在 `torch.random.fork_rng()` 里跑，**不消耗全局 RNG**：
-        否则「同 seed 的 QAT 模型与 baseline 模型」后续层权重会不同，数值对照就没意义了。
+        Random initialisation during construction runs inside `torch.random.fork_rng()` and **consumes no global RNG**:
+        otherwise "same-seed QAT vs baseline" models would differ in later layers, making numeric comparisons meaningless.
         '''
         with torch.random.fork_rng(devices=[]):
             layer = cls(
@@ -255,11 +255,11 @@ class Int8Linear(BasicModel):
 
 def export_int8_weight(layer: Int8Linear):
     '''
-    把 bf16 master 权重压成 int8 常量，供推理使用。
+    Compress the bf16 master weight into int8 constants for inference.
 
     Returns:
-        (weight_i8, weight_scale, bias)：`weight_i8` 为 int8 `[out, in]`，
-        `weight_scale` 为 `[out, 1]`（float32），`bias` 原样（可能为 None）。
+        (weight_i8, weight_scale, bias): `weight_i8` is int8 `[out, in]`,
+        `weight_scale` is `[out, 1]` (float32), `bias` is returned unchanged (may be None).
     '''
     wq, sw = quantize_per_channel(layer.weight.detach())
     bias = layer.bias.detach() if layer.bias is not None else None
@@ -268,11 +268,11 @@ def export_int8_weight(layer: Int8Linear):
 
 class _Int8MatmulPair(torch.autograd.Function):
     '''
-    `[gate; up] = x @ cat([Wg, Wu])ᵀ` 的 int8 前向 + STE 反向。
+    int8 forward for `[gate; up] = x @ cat([Wg, Wu]).T` plus STE backward.
 
-    与两次 `_Int8Matmul` 相比：激活只量化一次、GEMM 只发一次，且 N 维翻倍
-    （`hidden → 2*hidden`）对 tensor core 更友好 —— 这是 MoE 专家 gated-MLP 的
-    关键融合点（`MoE._expert_forward` 里同一份输入要喂 gate/up 两个投影）。
+    Compared with two `_Int8Matmul` calls: activations quantise once, one GEMM is launched, and the doubled N
+    (`hidden -> 2*hidden`) suits the tensor core better - the key fusion point for the MoE expert gated-MLP
+    (`MoE._expert_forward` feeds the same input to both the gate/up projections).
     '''
 
     @staticmethod
@@ -318,7 +318,7 @@ class _Int8MatmulPair(torch.autograd.Function):
 
 
 class _Int8MatmulPairFrozen(torch.autograd.Function):
-    '''冻结版：权重已是 int8 常量，只量化激活；梯度只回传到输入。'''
+    '''Frozen variant: weights are already int8 constants, so only activations quantise; gradients go to the input only.'''
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, weight_i8: torch.Tensor, weight_scale: torch.Tensor,
@@ -347,11 +347,11 @@ class _Int8MatmulPairFrozen(torch.autograd.Function):
 def int8_pair_enabled(gate_proj: 'Int8Linear', up_proj: 'Int8Linear',
                       rows: int = None) -> bool:
     '''
-    两个投影是否都该走 int8 快路径（冻结后看行数下限；否则看形状启发式）。
+    Whether both projections should use the int8 fast path (frozen: row floor; otherwise the shape heuristic).
 
     Args:
-        rows: 激活的行数（`x.numel() // x.shape[-1]`）；冻结层在 `rows` 小于
-            `_INT8_FROZEN_MIN_ROWS` 时会退回 bf16（launch 开销主导）。
+        rows: number of activation rows (`x.numel() // x.shape[-1]`); frozen layers fall back to bf16
+            below `_INT8_FROZEN_MIN_ROWS` (launch cost dominates).
     '''
     def _ok(layer: 'Int8Linear') -> bool:
         if layer.force_int8:
@@ -364,17 +364,17 @@ def int8_pair_enabled(gate_proj: 'Int8Linear', up_proj: 'Int8Linear',
 
 def fused_gate_up(gate_proj: 'Int8Linear', up_proj: 'Int8Linear', x: torch.Tensor):
     '''
-    一次 int8 GEMM 同时算 gated-MLP 的 gate / up 两个投影（含 bias）。
+    One int8 GEMM computing both gated-MLP projections (gate / up) including bias.
 
-    冻结的两个投影在行数过小（见 `_INT8_FROZEN_MIN_ROWS`）时退回 bf16 的
-    拼接 GEMM —— 语义相同，只是不走 int8 kernel。
+    When both projections are frozen and the row count is small (see `_INT8_FROZEN_MIN_ROWS`) it falls back to a
+    bf16 concatenated GEMM - same semantics, just no int8 kernel.
 
     Args:
-        gate_proj, up_proj: 同形状的 `Int8Linear`（`in_features` 必须一致）。
-        x: [..., in_features]。
+        gate_proj, up_proj: same-shaped `Int8Linear` (`in_features` must match).
+        x: [..., in_features].
 
     Returns:
-        (gate, up)，形状均为 `[..., out_features]`。
+        (gate, up), both shaped `[..., out_features]`.
     '''
     rows = x.numel() // x.shape[-1]
     if (gate_proj._frozen and up_proj._frozen

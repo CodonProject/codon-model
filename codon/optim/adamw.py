@@ -1,13 +1,13 @@
-'''AdamW 构造器：优先用 CUDA 融合实现，环境不支持时静默回退。
+'''AdamW constructor: prefers the CUDA fused implementation and silently falls back when the environment does not support it.
 
-融合版（`fused=True`，PyTorch 2.0+）把每个参数组的 step 收成一个 multi-tensor
-kernel；在 55.9M 参数的 MotifA1 上实测单步优化器 17.5 ms → 6.3 ms（2.8×），
-整步 56.6 ms → 44.4 ms（1.27×）。代价是峰值显存略高（本机 1366 → 1771 MB，
-多出来的部分来自 flatten/临时缓冲）。
+The fused version (`fused=True`, PyTorch 2.0+) collapses the step of each parameter group into one multi-tensor
+kernel; measured on the 55.9M-parameter MotifA1, one optimiser step goes from 17.5 ms to 6.3 ms (2.8x),
+and the whole step from 56.6 ms to 44.4 ms (1.27x). The price is a slightly higher peak memory (1366 -> 1771 MB on this machine,
+the extra part coming from the flatten / temporary buffers).
 
-语义与 `torch.optim.AdamW` 完全一致（同一更新公式、同样的 `weight_decay` 作用
-位置），只是 kernel 融合方式不同；不支持时（CPU、非 dense 参数、旧版 PyTorch）
-自动退回非融合实现，调用方不需要分支。
+The semantics are identical to `torch.optim.AdamW` (same update formula, the same place `weight_decay` is applied),
+only the kernel fusion differs; when it is unsupported (CPU, non-dense parameters, old PyTorch) it
+falls back to the non-fused implementation automatically, so callers need no branch.
 '''
 from typing import Any, Iterable, Optional, Union
 
@@ -36,16 +36,16 @@ def build_adamw(
     weight_decay: float = 0.1,
     fused: Optional[bool] = None,
 ) -> torch.optim.AdamW:
-    '''构造 AdamW。
+    '''Construct AdamW.
 
     Args:
-        params: 参数或参数组（与 `torch.optim.AdamW` 同）。
-        fused: `True` 强制融合实现（不支持时抛错）；`False` 用默认实现；
-            `None`（默认）在「全部参数在 CUDA 上」时尝试融合、失败则回退。
+        params: parameters or parameter groups (same as `torch.optim.AdamW`).
+        fused: `True` forces the fused implementation (raises when unsupported); `False` uses the default implementation;
+            `None` (default) tries fusion when "all parameters are on CUDA" and falls back on failure.
     '''
     kwargs = dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay)
     if not isinstance(params, (list, tuple)):
-        params = list(params)          # 生成器只能遍历一次，先物化
+        params = list(params)          # a generator can only be iterated once, materialise it first
     if fused is not False:
         if fused or _all_on_cuda(params):
             try:

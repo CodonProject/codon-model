@@ -12,13 +12,13 @@ from codon.ops.hyper_connections import expand_streams, reduce_streams
 @dataclass
 class BlockOutput:
     '''
-    block / stack 的输出。
+    Output of a block / stack.
 
     Args:
-        output (torch.Tensor): 超隐藏矩阵 [n, B, L, d]（stack 出口已经 reduce 成 [B, L, d]）。
-        aux_loss (torch.Tensor, optional): 所有 MoE 子层的负载均衡损失之和，训练时非 None。
-        attention_weights (List[torch.Tensor], optional): 每个子层的 attention 权重。
-        past_key_values (List[BasicLayerCache], optional): 每个子层的 cache。
+        output (torch.Tensor): hyper hidden matrix [n, B, L, d] (the stack exit has already reduced it to [B, L, d]).
+        aux_loss (torch.Tensor, optional): sum of the load-balancing losses of all MoE sub-layers; non-None during training.
+        attention_weights (List[torch.Tensor], optional): attention weights of every sub-layer.
+        past_key_values (List[BasicLayerCache], optional): cache of every sub-layer.
     '''
     output: torch.Tensor
     aux_loss: Optional[torch.Tensor] = None
@@ -38,7 +38,7 @@ def _build_ffn(
     dropout: float = 0.0,
     parallel_threshold: Optional[int] = 32,
 ) -> BasicModel:
-    '''`kind` 取 'moe' / 'dense'。'''
+    '''`kind` is 'moe' or 'dense'.'''
     if kind == 'dense':
         return DenseFFN(dim, hidden_features=hidden_features, dropout=dropout)
     if kind != 'moe':
@@ -58,13 +58,13 @@ def _build_ffn(
 
 class Cell(BasicModel):
     '''
-    一个 decoder 子层的骨架：`attn_norm -> attn -> (+residual)`、`ffn_norm -> ffn -> (+residual)`。
+    Skeleton of one decoder sub-layer: `attn_norm -> attn -> (+residual)`, `ffn_norm -> ffn -> (+residual)`.
 
-    `HyperConnectionBlock` 要求 inner 暴露 `attn_norm / attn / ffn_norm / ffn / dropout`，
-    本类正好提供这五个属性；`attn` 直接是 `KimiDeltaAttention` / `MultiHeadAttention`，
-    所以 `build_cache(cell.attn)` 与既有 cache 逻辑完全兼容。
+    `HyperConnectionBlock` requires the inner module to expose `attn_norm / attn / ffn_norm / ffn / dropout`;
+    this class provides exactly those five attributes. `attn` is a `KimiDeltaAttention` / `MultiHeadAttention` directly,
+    so `build_cache(cell.attn)` stays fully compatible with the existing cache logic.
 
-    另外提供一个不带 HC 的普通残差 `forward`，方便做「有 / 无 HC」的对照。
+    It also provides a plain residual `forward` without HC, for "with / without HC" comparisons.
     '''
     def __init__(
         self,
@@ -96,7 +96,7 @@ class Cell(BasicModel):
         past_key_value: Optional[Any] = None,
         value_residual_state: Optional[ValueResidualState] = None,
     ) -> torch.Tensor:
-        '''普通 Pre-Norm 残差（不经过 HC），仅用于对照。'''
+        '''Plain Pre-Norm residual (no HC), used for comparisons only.'''
         attn_out = self.attn(
             hidden_states=self.attn_norm(hidden_states),
             attention_mask=attention_mask,
@@ -117,14 +117,14 @@ class BasicBlock(BasicModel):
     3 kimi(moe) + 1 gqa(moe)
     with hc(exp=4)
 
-    具体展开：
+    Concretely:
 
-    * 前 `num_kda`（默认 3）个子层用 `KimiDeltaAttention`（KDA），最后 1 个子层用 `MultiHeadAttention`
-      （GQA：`num_kv_heads < num_heads`）；
-    * 每个子层两个残差位置各一个 `HyperConnectionBlock`，`layer_index` 从 `layer_offset` 起连续编号，
-      因此 Eq.14 的 `a_m = e_{k mod num_streams}` 会在残差流之间轮转（同一 block 内 8 个连接点不重复读同一条流）；
-    * value residual 只挂在 GQA 子层：KDA 的 value 几何（`head_k_dim × expand_v`）与 GQA（`kv_heads × head_dim`）
-      不同，不参与同一族，否则会被迫做跨族投映。
+    * the first `num_kda` sub-layers (default 3) use `KimiDeltaAttention` (KDA) and the last one uses `MultiHeadAttention`
+      (GQA:`num_kv_heads < num_heads`);
+    * every sub-layer gets one `HyperConnectionBlock` per residual slot, with `layer_index` numbered consecutively from `layer_offset`,
+      so Eq.14's `a_m = e_{k mod num_streams}` rotates across residual streams (the 8 connection points of one block never read the same stream twice);
+    * value residual is attached to the GQA sub-layer only: KDA's value geometry (`head_k_dim × expand_v`) differs from GQA's (`kv_heads × head_dim`),
+      so the two must not share a family, which would force cross-family projection.
     '''
     def __init__(
         self,
@@ -161,44 +161,44 @@ class BasicBlock(BasicModel):
     ):
         '''
         Args:
-            dim: 模型维度 d（超隐藏矩阵每行宽度）。
-            num_heads: attention 头数。
-            num_kv_heads: GQA 的 KV 头数。
-            num_streams: HC 的 expansion rate n（残差流条数）。
-            num_kda: block 内 KDA 子层个数（`3 kimi + 1 gqa` 里的 3）。
-            kda_head_k_dim: KDA 的 head_k 维度；`None` 则由 `dim // num_heads` 推出。
-            kda_expand_v: KDA 的 value 扩展倍率。
-            kda_compile_op: 用 torch.compile 包 KDA 的块内核（前向+反向，训练可用）。
-                本机实测子层 fwd+bwd：L=512 13.2→6.2 ms、L=2048 29.4→15.8 ms。
-            kda_compile_op_mode: 算子 torch.compile 的 mode（默认 'default'）。
-            kda_compile_train: 训练态用 torch.compile 包整层 KDA 前向（含反向）——
-                比只编译算子多融合 conv/norm/gating，实测子层 fwd+bwd
-                L=512 15.4→5.3 ms、L=2048 35.9→14.0 ms。与 `kda_compile_op`
-                同时开启时以整层编译为准。
-            kda_compile_train_mode: 整层训练编译的 mode（默认 'default'）。
-            compile_train: 训练态把**每个子层**（`HyperConnectionBlock`：attn + ffn + 残差流混合）
-                单独包一层 torch.compile，eval/推理仍走 eager。比只编译 KDA 多覆盖 MoE 与 HC，
-                实测单 block fwd+bwd：L=512 123.8→50.4 ms（2.45×）、L=2048 168.1→89.2 ms（1.89×）。
-                开启后 `kda_compile_train` 自动关闭（避免嵌套编译）。
-            compile_train_mode: 子层编译的 mode（默认 'default'）。
-            moe_top_k / moe_num_experts / moe_num_shared_experts / moe_use_aux_loss / moe_use_gate: MoE FFN 配置。
-            moe_hidden_features: 每个专家的中间维；`None` 时用 `MoE` 的默认 `dim * 4`。
-                做细粒度小专家时设为 `dim // m`，同时把 `moe_num_experts` ×`m`、`moe_top_k` ×`m`，
-                可保持激活参数量不变而总参数 ×`m`。
-            moe_parallel_threshold: 专家数达到该值时 FFN 自动换成 `ParallelMoE`（padded bmm）；
-                `None` 表示永远用逐专家循环的 `MoE`。细粒度专家（E≥32）建议保留默认 32；
-                `qat != 'none'` 时强制用 `MoE`（`ParallelMoE` 的堆叠参数不支持 int8 替换）。
-            gqa_ffn: GQA 子层用什么 FFN —— 'moe' 或 'dense'（Coda 用后者）。
-            value_residual: GQA 子层的 value residual 模式（'none' / 'identity' / 'constant' / 'learnable'）。
-            value_residual_lambda / value_residual_init: 对应 constant / learnable 模式的初始值。
-            dynamic: HC 是否用动态版本（DHC，论文 Eq.10-13）。
-            dropout: 子层内的 dropout。
-            bias: attention 投影是否带 bias。
-            layer_offset: 本 block 第一个 HC 连接的 `layer_index`，让 Eq.14 的轮转跨 block 连续。
-            qat: QAT 范围 —— `'none'`（默认，全 bf16）、`'ffn'`（只量化 FFN 投影）、
-                `'all'`（FFN + attention 投影）。路由器、norm、HC/value-residual 参数永远保持 bf16。
-            qat_bits: 权重位宽 —— `8` → `Int8Linear`（W8A8，默认）、`4` → `Int4Linear`
-                （W4A8：权重 4-bit、激活 8-bit；显存是 bf16 的 1/4，误差见 `docs/qat/int4.md`）。
+            dim: model dimension d (width of each hyper hidden row).
+            num_heads: number of attention heads.
+            num_kv_heads: number of GQA KV heads.
+            num_streams: HC expansion rate n (number of residual streams).
+            num_kda: number of KDA sub-layers in the block (the 3 of `3 kimi + 1 gqa`).
+            kda_head_k_dim: KDA head_k dim; `None` derives it from `dim // num_heads`.
+            kda_expand_v: KDA value expansion factor.
+            kda_compile_op: wrap KDA's in-chunk kernel with torch.compile (forward+backward, usable in training).
+                Measured here on one sub-layer fwd+bwd: L=512 13.2->6.2 ms, L=2048 29.4->15.8 ms.
+            kda_compile_op_mode: torch.compile mode for the operator (default 'default').
+            kda_compile_train: wrap the whole KDA layer forward (incl. backward) in training -
+                this fuses conv/norm/gating on top of the operator; measured on one sub-layer fwd+bwd
+                L=512 15.4->5.3 ms, L=2048 35.9->14.0 ms. When enabled together with `kda_compile_op`
+                the whole-layer compilation takes precedence.
+            kda_compile_train_mode: mode of the whole-layer training compilation (default 'default').
+            compile_train: in training, wrap **each sub-layer** (`HyperConnectionBlock`: attn + ffn + residual mixing)
+                in its own torch.compile layer; eval/inference stays eager. This covers MoE and HC too, unlike KDA-only compilation;
+                measured on one block fwd+bwd: L=512 123.8->50.4 ms (2.45x), L=2048 168.1->89.2 ms (1.89x).
+                When enabled, `kda_compile_train` is turned off automatically (to avoid nested compilation).
+            compile_train_mode: mode of the sub-layer compilation (default 'default').
+            moe_top_k / moe_num_experts / moe_num_shared_experts / moe_use_aux_loss / moe_use_gate: MoE FFN configuration.
+            moe_hidden_features: intermediate dim of each expert; `None` uses `MoE`'s default `dim * 4`.
+                For fine-grained small experts set it to `dim // m` while scaling `moe_num_experts` by `m` and `moe_top_k` by `m`,
+                which keeps the active parameter count unchanged while total parameters grow by `m`.
+            moe_parallel_threshold: once the expert count reaches it, the FFN switches to `ParallelMoE` (padded bmm);
+                `None` always uses the per-expert-loop `MoE`. For fine-grained experts (E>=32) keep the default 32;
+                with `qat != 'none'` `MoE` is forced (`ParallelMoE`'s stacked parameters cannot be replaced by int8).
+            gqa_ffn: which FFN the GQA sub-layer uses - 'moe' or 'dense' (Coda uses the latter).
+            value_residual: value-residual mode of the GQA sub-layer ('none' / 'identity' / 'constant' / 'learnable').
+            value_residual_lambda / value_residual_init: initial values for the constant / learnable modes.
+            dynamic: whether HC uses the dynamic version (DHC, paper Eq.10-13).
+            dropout: dropout inside the sub-layers.
+            bias: whether attention projections carry a bias.
+            layer_offset: `layer_index` of this block's first HC connection, keeping Eq.14's rotation continuous across blocks.
+            qat: QAT scope - `'none'` (default, all bf16), `'ffn'` (quantise FFN projections only),
+                `'all'` (FFN + attention projections). Router, norms and HC/value-residual parameters always stay bf16.
+            qat_bits: weight bit width - `8` -> `Int8Linear` (W8A8, default), `4` -> `Int4Linear`
+                (W4A8: 4-bit weights, 8-bit activations; memory is 1/4 of bf16, see `docs/qat/int4.md` for the error).
         '''
         super().__init__()
 
@@ -294,22 +294,22 @@ class BasicBlock(BasicModel):
 
     def enable_compile_train(self, mode: str = 'default') -> int:
         '''
-        把每个子层（`HyperConnectionBlock.forward`，即 attn + ffn + 残差流混合的整体）单独包一层
-        `torch.compile(..., dynamic=False)`，只在训练态生效。
+        Wrap each sub-layer (`HyperConnectionBlock.forward`, i.e. attn + ffn + residual mixing as a whole) in its own
+        `torch.compile(..., dynamic=False)`, effective in training only.
 
-        与 `torch.compile(整模型)` 的区别：编译单元小、每张图只覆盖 1 个子层，峰值显存低、
-        某个子层编译失败只影响它自己；代价是跨子层的常量折叠做不了，增益略低
-        （单 block fwd+bwd：整模型式约 3×，子层式 2.45×）。
+        Difference from `torch.compile(whole model)`: the unit is smaller, each graph covers 1 sub-layer, peak memory is lower and
+        a failing sub-layer only affects itself; the price is losing cross-sub-layer constant folding, so the gain is a bit smaller
+        (one block fwd+bwd: whole-model style ~3x, sub-layer style 2.45x).
 
-        实现上直接把 `layer.forward` 换成闭包（不改模块结构，因此 `state_dict` 的 key 不变）；
-        编译在首次前向时惰性发生、每个输入形状一张图。编译执行抛异常时该子层永久回退 eager，
-        不影响其它子层。
+        The implementation swaps `layer.forward` for a closure (module structure unchanged, so `state_dict` keys stay the same);
+        compilation happens lazily on the first forward, one graph per input shape. If compiled execution raises, that sub-layer
+        permanently falls back to eager without affecting the others.
 
         Args:
-            mode: torch.compile 的 mode（'default' / 'reduce-overhead' / 'max-autotune'）。
+            mode: torch.compile mode ('default' / 'reduce-overhead' / 'max-autotune').
 
         Returns:
-            int: 本次新编译的子层数（重复调用不会重复包）。
+            int: number of sub-layers newly compiled by this call (repeated calls do not re-wrap).
         '''
         if not hasattr(torch, 'compile'):
             raise RuntimeError('torch.compile is unavailable in this PyTorch build')
@@ -340,18 +340,18 @@ class BasicBlock(BasicModel):
 
     def apply_qat(self, policy: 'QATPolicy' = None) -> int:
         '''
-        按策略把本 block 的 `nn.Linear` 换成量化层（in-place，可重复调用）。
+        Replace this block's `nn.Linear` with quantised layers according to the policy (in place, safe to call repeatedly).
 
-        `qat='ffn'`：只量化每个子层的 FFN（专家 `fc1`/`fc2`、dense `gate_up_proj`/`down_proj`）；
-        `qat='attn'`：只量化注意力投影（KDA 的 q/k/v/o、GQA 的 q/k/v/o）；
-        `qat='ffn+attn'`：两者都量化；
-        `qat='all'`：除路由器/norm/HC/value-residual 外的全部线性层。
-        所有模式都跳过 MoE 路由器（`gate`）、norm、HC 混合参数与 value-residual 门。
+        `qat='ffn'`: quantise only each sub-layer's FFN (expert `fc1`/`fc2`, dense `gate_up_proj`/`down_proj`);
+        `qat='attn'`: quantise attention projections only (KDA q/k/v/o, GQA q/k/v/o);
+        `qat='ffn+attn'`: both;
+        `qat='all'`: every linear layer except router/norm/HC/value-residual.
+        Every mode skips the MoE router (`gate`), norms, HC mixing parameters and the value-residual gate.
 
-        位宽由 `qat_bits` 决定：8 → `Int8Linear`（W8A8），4 → `Int4Linear`（W4A8）。
+        The bit width comes from `qat_bits`: 8 -> `Int8Linear` (W8A8), 4 -> `Int4Linear` (W4A8).
 
         Returns:
-            int: 被替换的层数。
+            int: number of layers replaced.
         '''
         if policy is None:
             bits = int(getattr(self, 'qat_bits', 8))
@@ -368,7 +368,7 @@ class BasicBlock(BasicModel):
         return apply_qat_by_name(self, policy=policy)
 
     def qat_summary(self) -> dict:
-        '''量化覆盖情况（层数 / 参数占比 / 前几个层路径）。'''
+        '''Quantisation coverage (layer count / parameter share / first few layer paths).'''
         return qat_summary(self)
 
     def forward(
@@ -384,11 +384,11 @@ class BasicBlock(BasicModel):
     ) -> BlockOutput:
         '''
         Args:
-            hidden_states: 超隐藏矩阵 [n, B, L, d]。
-            past_key_values: 长度 `num_sublayers` 的 cache 列表（按子层顺序），None 表示不用 cache。
+            hidden_states: hyper hidden matrix [n, B, L, d].
+            past_key_values: list of `num_sublayers` caches (in sub-layer order); None means no cache.
 
         Returns:
-            BlockOutput: `output` 仍是 [n, B, L, d]。
+            BlockOutput: `output` is still [n, B, L, d].
         '''
         if hidden_states.shape[0] != self.num_streams:
             raise ValueError(
@@ -472,28 +472,28 @@ class Coda(BasicBlock):
 
 class HyperStack(BasicModel):
     '''
-    `Prelude + Body × (num_blocks - 2) + Coda` 的实验栈，负责三件 block 之外的事：
+    Experimental stack `Prelude + Body x (num_blocks - 2) + Coda`, handling the three things outside a block:
 
-    1. 入口 `expand_streams`、出口 `reduce_streams`（论文 §2.1：入口复制 n 份，出口按行求和）；
-    2. 每次 forward 新建一个 `ValueResidualState`，在整条栈上共享 —— Prelude 的 GQA 是族内
-       第一个执行到的层，它把 V_1 写进去，Body / Coda 的 GQA 读出来混合。
-       **state 的生命周期必须是一次 forward**：V_1 是「本段序列每个位置」的第一层 value，
-       prefill 时它带 L 维，逐 token decode 时它只有 1 维，两者逐位置对齐，
-       所以 decode 每一步都要新建 state（`generate()` 走 forward 天然满足）。
-       若把一个 state 跨 decode 步复用，V_1 会冻结在第一步，结果与 prefill 不一致；
-    3. 按子层顺序管理 cache（`alloc_cache()` 一次性建好，decode 时逐 token 复用）。
+    1. `expand_streams` at the entrance and `reduce_streams` at the exit (paper §2.1: replicate n times in, sum rows out);
+    2. a fresh `ValueResidualState` every forward, shared along the whole stack - the Prelude's GQA is the first
+       layer of its family to execute, so it writes V_1 and the Body / Coda GQAs read it to mix.
+       **The state's lifetime must be a single forward**: V_1 is the first layer's value for "every position of this segment";
+       during prefill it has L dims and during token-by-token decode only 1, the two aligning position by position,
+       so a new state is needed on every decode step (calling `forward()` through `generate()` satisfies that naturally).
+       Reusing one state across decode steps freezes V_1 at the first step and disagrees with prefill;
+    3. managing caches in sub-layer order (`alloc_cache()` builds them once, decode reuses them token by token).
 
-    关于 cache 与梯度：本仓的 `KVLayerCache.update` / `GatedDeltaAttentionLayerCache.update`
-    写入时都会 `detach()`，属于推理专用，传了 cache 的前向无法回传到 k/v（或 delta-rule 状态）。
-    因此 `use_cache` 默认 False —— 训练时别传 cache；推理时显式 `alloc_cache()` 并把结果
-    `past_key_values=` 传进来。
+    On caches and gradients: this repo's `KVLayerCache.update` / `GatedDeltaAttentionLayerCache.update`
+    `detach()` on write, i.e. they are inference-only; a forward that passes a cache cannot backprop into k/v (or the delta-rule state).
+    Hence `use_cache` defaults to False - do not pass a cache in training; at inference call `alloc_cache()` explicitly and
+    pass the result as `past_key_values=`.
 
-    没有接 `ModelCache` / `MotifChord`：本类只用「cache 列表」这一层最薄的约定，
-    方便独立做消融。
+    It does not plug into `ModelCache` / `MotifChord`: this class only relies on the thinnest "cache list" convention,
+    which keeps ablations self-contained.
 
-    `qat`（量化感知训练）：`'none'` 全 bf16；`'ffn'` 只量化 FFN 投影（推荐）；
-    `'all'` 再加上 attention 投影。路由器 / norm / HC / value-residual 永远 bf16。
-    位宽由 `qat_bits` 选：8 → W8A8（`Int8Linear`），4 → W4A8（`Int4Linear`）。
+    `qat` (quantisation-aware training): `'none'` all bf16; `'ffn'` quantise FFN projections only (recommended);
+    `'all'` adds attention projections. Router / norm / HC / value-residual always stay bf16.
+    The bit width is chosen by `qat_bits`: 8 -> W8A8 (`Int8Linear`), 4 -> W4A8 (`Int4Linear`).
     '''
     def __init__(
         self,
@@ -543,14 +543,14 @@ class HyperStack(BasicModel):
         self.dim = dim
 
     def alloc_cache(self) -> List[List[Any]]:
-        '''为每个 block 的每个子层建一个 cache，形状与 `forward` 的 `past_key_values` 一致。'''
+        '''Build one cache per sub-layer of every block, shaped like `forward`'s `past_key_values`.'''
         return [
             [build_cache(layer.attn) for layer in block.layers]
             for block in self.blocks
         ]
 
     def qat_summary(self) -> dict:
-        '''整栈的 int8 覆盖情况（层数 / 参数占比 / 前几个层路径）。'''
+        '''int8 coverage of the whole stack (layer count / parameter share / first few layer paths).'''
         return qat_summary(self)
 
     def forward(
@@ -566,12 +566,12 @@ class HyperStack(BasicModel):
     ) -> BlockOutput:
         '''
         Args:
-            hidden_states: [B, L, d]。
-            past_key_values: 与 `alloc_cache()` 同形状；None 且 `use_cache=True` 时本次 forward 内建一份
-                             （推理 serve 时应由调用方持有并逐步复用）。
+            hidden_states: [B, L, d].
+            past_key_values: same shape as `alloc_cache()`; when None and `use_cache=True` a cache is built inside this forward
+                             (a serving path should hold it in the caller and reuse it step by step).
 
         Returns:
-            BlockOutput: `output` 为 [B, L, d]（已 reduce）。
+            BlockOutput: `output` is [B, L, d] (already reduced).
         '''
         streams = expand_streams(hidden_states, self.num_streams)
 

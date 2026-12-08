@@ -27,9 +27,9 @@ from codon.impl import (
 )
 
 
-# 官方发布的 DINOv3 ViT 权重都带 4 个 register token
+# Every officially released DINOv3 ViT checkpoint carries 4 register tokens
 NUM_REGISTERS = 4
-# 本机 modelscope 快照（有则跑真实权重迁移）
+# Local modelscope snapshot (if present, also run the real-weight migration checks)
 MODELSCOPE_CKPT = os.path.join(
     os.path.expanduser('~'),
     '.cache', 'modelscope', 'models',
@@ -62,7 +62,7 @@ def maxdiff(a, b):
 
 
 def tiny_model(**kwargs):
-    '''一个 4 层的小 DINOv3ViT，用于快速契约测试（规格尽量贴近官方 ViT-S/16）。'''
+    '''A tiny 4-layer DINOv3ViT for fast contract tests (spec as close as possible to the official ViT-S/16).'''
     kwargs.setdefault('n_storage_tokens', NUM_REGISTERS)
     return DINOv3ViT(
         embed_dim=64,
@@ -74,7 +74,7 @@ def tiny_model(**kwargs):
 
 
 def test_contract():
-    section('1. 输出契约与形状')
+    section('1. Output contract and shapes')
     model = tiny_model().eval()
     x = torch.randn(2, 3, 64, 64)
     with torch.no_grad():
@@ -86,7 +86,7 @@ def test_contract():
         'x_norm_clstoken', 'x_storage_tokens', 'x_norm_patchtokens',
         'x_norm_alltokens', 'x_prenorm', 'x_prenorm_patchtokens', 'masks',
     }
-    check('键齐全', set(feats) == expected_keys, str(sorted(set(feats) ^ expected_keys)))
+    check('all keys present', set(feats) == expected_keys, str(sorted(set(feats) ^ expected_keys)))
     check('embed_dim / n_blocks / n_storage_tokens',
           model.embed_dim == dim and model.n_blocks == 4 and model.n_storage_tokens == NUM_REGISTERS)
     check('x_norm_clstoken [N, C]', tuple(feats['x_norm_clstoken'].shape) == (2, dim),
@@ -98,28 +98,28 @@ def test_contract():
     check('x_norm_alltokens [N, 1+R+HW, C]',
           tuple(feats['x_norm_alltokens'].shape) == (2, 1 + NUM_REGISTERS + num_patches, dim),
           str(tuple(feats['x_norm_alltokens'].shape)))
-    check('x_prenorm 与 x_norm_alltokens 同形（上游语义：完整序列）',
+    check('x_prenorm and x_norm_alltokens have the same shape (upstream semantics: full sequence)',
           tuple(feats['x_prenorm'].shape) == tuple(feats['x_norm_alltokens'].shape))
-    check('x_prenorm_patchtokens 与 x_norm_patchtokens 同形',
+    check('x_prenorm_patchtokens and x_norm_patchtokens have the same shape',
           tuple(feats['x_prenorm_patchtokens'].shape) == (2, num_patches, dim))
-    check('masks 透传', feats['masks'] is None)
+    check('masks passed through', feats['masks'] is None)
 
-    # 关闭 register token 时 storage 维度为 0，其余不变
+    # With register tokens disabled the storage dim is 0 and everything else is unchanged
     plain = DINOv3ViT(embed_dim=64, depth=4, num_heads=4, patch_size=16).eval()
     with torch.no_grad():
         f2 = plain.forward_features(x)
-    check('n_storage_tokens=0: x_storage_tokens 为空 [N, 0, C]',
+    check('n_storage_tokens=0: x_storage_tokens is empty [N, 0, C]',
           tuple(f2['x_storage_tokens'].shape) == (2, 0, dim), str(tuple(f2['x_storage_tokens'].shape)))
-    check('n_storage_tokens=0: patch 数不变',
+    check('n_storage_tokens=0: patch count unchanged',
           tuple(f2['x_norm_patchtokens'].shape) == (2, num_patches, dim))
-    check('n_storage_tokens=0: 序列更短',
+    check('n_storage_tokens=0: sequence is shorter',
           tuple(f2['x_norm_alltokens'].shape) == (2, 1 + num_patches, dim),
           str(tuple(f2['x_norm_alltokens'].shape)))
 
-    # 非方形输入
+    # Non-square input
     with torch.no_grad():
         f3 = model.forward_features(torch.randn(1, 3, 96, 64))
-    check('非方形输入 96x64 -> 6x4=24 patch',
+    check('non-square input 96x64 -> 6x4=24 patches',
           tuple(f3['x_norm_patchtokens'].shape) == (1, 24, dim),
           str(tuple(f3['x_norm_patchtokens'].shape)))
 
@@ -128,7 +128,7 @@ def test_contract():
 
 
 def test_norm_semantics():
-    section('2. 归一化语义')
+    section('2. Normalisation semantics')
     model = tiny_model().eval()
     x = torch.randn(2, 3, 64, 64)
     with torch.no_grad():
@@ -145,50 +145,50 @@ def test_norm_semantics():
     check('x_storage_tokens == norm(x_prenorm)[:, 1:1+R]',
           close(feats['x_storage_tokens'], model.norm(prenorm)[:, 1: 1 + NUM_REGISTERS]))
 
-    # CLS / storage 与 patch token 拼接后确实是完整序列
+    # CLS / storage tokens plus patch tokens really do rebuild the full sequence
     with torch.no_grad():
         rebuilt = torch.cat([
             feats['x_norm_clstoken'].unsqueeze(1),
             feats['x_storage_tokens'],
             feats['x_norm_patchtokens'],
         ], dim=1)
-    check('cls + storage + patch 可拼回完整序列', close(rebuilt, alltokens))
+    check('cls + storage + patch rebuild the full sequence', close(rebuilt, alltokens))
     del model
 
 
 def test_rope():
-    section('3. 2D 轴向 RoPE')
+    section('3. 2D axial RoPE')
     rope = DINOv3ViTRope(embed_dim=64, num_heads=4, base=100.0, num_prefix_tokens=1 + NUM_REGISTERS)
     check('head_dim = 16', rope.head_dim == 16)
-    check('inv_freq 长度 = head_dim/4', tuple(rope.inv_freq.shape) == (4,), str(tuple(rope.inv_freq.shape)))
-    check('inv_freq 非持久化（不进 state_dict）',
+    check('inv_freq length = head_dim/4', tuple(rope.inv_freq.shape) == (4,), str(tuple(rope.inv_freq.shape)))
+    check('inv_freq is non-persistent (absent from state_dict)',
           not any('inv_freq' in k for k in DINOv3ViT(embed_dim=64, depth=1, num_heads=4).state_dict()))
 
     cos, sin = rope.sincos(4, 4, torch.device('cpu'), batch_size=2)
-    check('sincos 形状 [B, 1, P, head_dim]',
+    check('sincos shape [B, 1, P, head_dim]',
           tuple(cos.shape) == (2, 1, 16, 16) and tuple(sin.shape) == (2, 1, 16, 16),
           f'{tuple(cos.shape)} / {tuple(sin.shape)}')
     check('cos^2 + sin^2 == 1', close(cos ** 2 + sin ** 2, torch.ones_like(cos), atol=1e-6))
 
-    # 前缀不旋转、patch 旋转
+    # Prefix tokens are not rotated while patch tokens are
     q = torch.randn(2, 4, 1 + NUM_REGISTERS + 16, 16)
     cos1, sin1 = rope.sincos(4, 4, torch.device('cpu'), batch_size=2)
     out = rope(q, cos1, sin1)
-    check('前缀 token 原样保留', torch.equal(out[:, :, : 1 + NUM_REGISTERS], q[:, :, : 1 + NUM_REGISTERS]))
-    check('patch token 被旋转', not torch.allclose(out[:, :, 1 + NUM_REGISTERS:], q[:, :, 1 + NUM_REGISTERS:]))
+    check('prefix tokens are preserved as-is', torch.equal(out[:, :, : 1 + NUM_REGISTERS], q[:, :, : 1 + NUM_REGISTERS]))
+    check('patch tokens are rotated', not torch.allclose(out[:, :, 1 + NUM_REGISTERS:], q[:, :, 1 + NUM_REGISTERS:]))
 
-    # 位置不同 -> 旋转结果不同；相同网格 -> 相同表
+    # Different positions -> different rotations; identical grid -> identical table
     cos2, sin2 = rope.sincos(4, 4, torch.device('cpu'), batch_size=2)
-    check('同一网格 cos/sin 可复现', torch.equal(cos1, cos2) and torch.equal(sin1, sin2))
+    check('cos/sin reproducible on the same grid', torch.equal(cos1, cos2) and torch.equal(sin1, sin2))
     cos3, _ = rope.sincos(8, 8, torch.device('cpu'), batch_size=2)
-    check('不同网格 cos 表不同', cos3.shape[-2] == 64 and not torch.equal(cos1, cos3))
+    check('cos table differs across grids', cos3.shape[-2] == 64 and not torch.equal(cos1, cos3))
 
-    # 旋转是保范数的
+    # Rotation preserves the norm
     rotated = (out[:, :, 1 + NUM_REGISTERS:] ** 2).sum(-1)
     original = (q[:, :, 1 + NUM_REGISTERS:] ** 2).sum(-1)
-    check('RoPE 保范数', close(rotated, original, atol=1e-4), maxdiff(rotated, original))
+    check('RoPE preserves the norm', close(rotated, original, atol=1e-4), maxdiff(rotated, original))
 
-    # 训练态的坐标增强会改变表；eval 态不会
+    # Coordinate augmentation in train mode changes the table; eval mode does not
     rope_aug = DINOv3ViTRope(
         embed_dim=64, num_heads=4, num_prefix_tokens=1, rescale_coords=2.0,
     )
@@ -196,12 +196,12 @@ def test_rope():
     c_eval, _ = rope_aug.sincos(4, 4, torch.device('cpu'), batch_size=1)
     rope_aug.train()
     c_train, _ = rope_aug.sincos(4, 4, torch.device('cpu'), batch_size=1)
-    check('训练态坐标增强生效（eval 与 train 表不同）', not torch.equal(c_eval, c_train))
+    check('train-mode coordinate augmentation takes effect (eval and train tables differ)', not torch.equal(c_eval, c_train))
     del rope, rope_aug
 
 
 def test_attention_is_bidirectional():
-    section('4. 非 causal（双向注意力）')
+    section('4. Non-causal (bidirectional) attention')
     torch.manual_seed(0)
     model = tiny_model().eval()
     x = torch.randn(1, 3, 64, 64)
@@ -209,7 +209,7 @@ def test_attention_is_bidirectional():
     with torch.no_grad():
         feats_full = model.forward_features(x)
 
-    # 把右下角 patch 换成别的值，前面的 patch 表示应当随之改变（若 causal 则不会）
+    # Replace the bottom-right patch with another value; earlier patch representations must change (they would not under causal attention)
     x2 = x.clone()
     x2[:, :, -16:, -16:] += 3.0
     with torch.no_grad():
@@ -218,57 +218,57 @@ def test_attention_is_bidirectional():
     first_patch_changed = not torch.allclose(
         feats_full['x_norm_patchtokens'][:, 0], feats2['x_norm_patchtokens'][:, 0], atol=1e-6
     )
-    check('改动末尾 patch 会影响第一个 patch（双向注意力生效）', first_patch_changed)
+    check('changing the last patch affects the first patch (bidirectional attention active)', first_patch_changed)
 
     with torch.no_grad():
         out = model.forward_features(x, output_attentions=True)
-    check('output_attentions 返回 4 层权重',
+    check('output_attentions returns 4 layers of weights',
           'attentions' in out and len(out['attentions']) == 4)
     attn = out['attentions'][0]
-    check('注意力权重形状 [N, H, L, L]', tuple(attn.shape) == (1, 4, 21, 21), str(tuple(attn.shape)))
-    check('注意力权重每行和为 1', close(attn.sum(-1), torch.ones_like(attn.sum(-1)), atol=1e-5))
-    check('注意力非因果（上三角非零）', float(attn[..., :10, 10:].abs().max()) > 0.0)
+    check('attention weight shape [N, H, L, L]', tuple(attn.shape) == (1, 4, 21, 21), str(tuple(attn.shape)))
+    check('attention weights sum to 1 per row', close(attn.sum(-1), torch.ones_like(attn.sum(-1)), atol=1e-5))
+    check('attention is non-causal (upper triangle non-zero)', float(attn[..., :10, 10:].abs().max()) > 0.0)
     del model
 
 
 def test_forward_switch():
-    section('5. forward 的 is_training 开关与多裁剪输入')
+    section('5. forward is_training switch and multi-crop input')
     model = tiny_model().eval()
     x = torch.randn(2, 3, 64, 64)
     with torch.no_grad():
         train_out = model(x, is_training=True)
         eval_out = model(x)
-    check('is_training=True 返回字典', isinstance(train_out, dict))
-    check('is_training=False 返回 CLS 张量 [N, C]',
+    check('is_training=True returns a dict', isinstance(train_out, dict))
+    check('is_training=False returns the CLS tensor [N, C]',
           torch.is_tensor(eval_out) and tuple(eval_out.shape) == (2, 64))
-    check('head 为 Identity，两者一致', close(eval_out, train_out['x_norm_clstoken']))
+    check('head is Identity so both paths agree', close(eval_out, train_out['x_norm_clstoken']))
 
-    # 多裁剪：不同分辨率的列表输入
+    # Multi-crop: list input with different resolutions
     crops = [torch.randn(2, 3, 64, 64), torch.randn(2, 3, 32, 48)]
     with torch.no_grad():
         feats = model.forward_features(crops)
-    check('列表输入返回等长列表', isinstance(feats, list) and len(feats) == 2)
-    check('crop0 patch 数 16', tuple(feats[0]['x_norm_patchtokens'].shape) == (2, 16, 64),
+    check('list input returns a list of equal length', isinstance(feats, list) and len(feats) == 2)
+    check('crop0 has 16 patches', tuple(feats[0]['x_norm_patchtokens'].shape) == (2, 16, 64),
           str(tuple(feats[0]['x_norm_patchtokens'].shape)))
-    check('crop1 patch 数 2x3=6', tuple(feats[1]['x_norm_patchtokens'].shape) == (2, 6, 64),
+    check('crop1 has 2x3=6 patches', tuple(feats[1]['x_norm_patchtokens'].shape) == (2, 6, 64),
           str(tuple(feats[1]['x_norm_patchtokens'].shape)))
 
     try:
         model(crops)
-        check('列表输入 + is_training=False 显式报错', False, '没有抛异常')
+        check('list input + is_training=False raises explicitly', False, 'no exception raised')
     except ValueError:
-        check('列表输入 + is_training=False 显式报错', True)
+        check('list input + is_training=False raises explicitly', True)
 
-    # 单张图走 head
+    # A single image goes through the head
     with torch.no_grad():
         out = model(x)
-    check('单张图 + is_training=False 返回 [N, C]',
+    check('single image + is_training=False returns [N, C]',
           torch.is_tensor(out) and tuple(out.shape) == (2, 64), str(tuple(out.shape)))
     del model
 
 
 def test_intermediate_layers():
-    section('6. get_intermediate_layers 各分支')
+    section('6. get_intermediate_layers branches')
     model = tiny_model().eval()
     x = torch.randn(2, 3, 64, 64)
     with torch.no_grad():
@@ -287,7 +287,7 @@ def test_intermediate_layers():
               tuple(patch.shape) == (2, 16, 64) and tuple(extra.shape) == (2, NUM_REGISTERS, 64))
 
         out = model.get_intermediate_layers(x, n=1, return_class_token=True, return_extra_tokens=True)
-        check('n=1 + 两个 flag: 三元组', len(out[0]) == 3)
+        check('n=1 + both flags: 3-tuple', len(out[0]) == 3)
 
         out = model.get_intermediate_layers(x, n=1, reshape=True)
         check('n=1 + reshape: (N, C, H, W)', tuple(out[0].shape) == (2, 64, 4, 4),
@@ -300,16 +300,16 @@ def test_intermediate_layers():
         check('n=1 + norm=False + reshape', tuple(out[0].shape) == (2, 64, 4, 4))
 
         out = model.get_intermediate_layers(x, n=4)
-        check('n=4: 四层', len(out) == 4 and all(tuple(o.shape) == (2, 16, 64) for o in out))
+        check('n=4: four layers', len(out) == 4 and all(tuple(o.shape) == (2, 16, 64) for o in out))
 
         out = model.get_intermediate_layers(x, n=[0, 3])
-        check('n=[0, 3]: 指定层号', len(out) == 2 and tuple(out[0].shape) == (2, 16, 64))
+        check('n=[0, 3]: explicit layer indices', len(out) == 2 and tuple(out[0].shape) == (2, 16, 64))
 
-        # 不同层的输出应当不同
+        # Different layers must produce different outputs
         out = model.get_intermediate_layers(x, n=[0, 3])
-        check('第 0 层与第 3 层输出不同', not torch.allclose(out[0], out[1]))
+        check('layer 0 and layer 3 outputs differ', not torch.allclose(out[0], out[1]))
 
-    # 中间层 norm 语义
+    # Intermediate-layer norm semantics
     with torch.no_grad():
         raw = model.get_intermediate_layers(x, n=1, norm=False)[0]
         normed = model.get_intermediate_layers(x, n=1, norm=True)[0]
@@ -318,47 +318,47 @@ def test_intermediate_layers():
 
 
 def test_init_and_backward():
-    section('7. 初始化与反传')
+    section('7. Initialisation and backprop')
     model = tiny_model()
     gammas1 = [float(b.gamma1[0].detach()) for b in model.blocks]
     gammas2 = [float(b.gamma2[0].detach()) for b in model.blocks]
-    check('gamma1 / gamma2 初值 == layerscale_init',
+    check('gamma1 / gamma2 init == layerscale_init',
           len(gammas1) == 4 and all(abs(g - 1.0) < 1e-12 for g in gammas1 + gammas2))
-    check('LayerNorm 权重为 1 / 偏置为 0',
+    check('LayerNorm weight is 1 / bias is 0',
           float(model.norm.weight.mean().detach()) == 1.0
           and float(model.norm.bias.abs().max().detach()) == 0.0)
-    check('mask_token 初始化为 0', float(model.mask_token.abs().max().detach()) == 0.0)
-    check('cls_token / storage_tokens 非零初始化',
+    check('mask_token initialised to 0', float(model.mask_token.abs().max().detach()) == 0.0)
+    check('cls_token / storage_tokens initialised non-zero',
           float(model.cls_token.abs().max().detach()) > 0
           and float(model.storage_tokens.abs().max().detach()) > 0)
 
     model.train()
     feats = model(torch.randn(2, 3, 64, 64), is_training=True)
     feats['x_norm_patchtokens'].sum().backward()
-    # mask_token 只在传 masks 时参与计算，这里先排除
+    # mask_token only participates with masks, so exclude it here
     grads = [p.grad is not None for n, p in model.named_parameters()
              if p.requires_grad and n != 'mask_token']
-    check('所有（除 mask_token 外）参数的梯度都已回传', all(grads),
-          f'{grads.count(False)} / {len(grads)} 无梯度')
+    check('all parameters except mask_token received gradients', all(grads),
+          f'{grads.count(False)} / {len(grads)} without gradients')
 
-    # mask_token 只在有 masks 时参与计算，单独验证它的梯度
+    # mask_token only participates with masks, so verify its gradient separately
     model.zero_grad()
     masks = torch.zeros(2, 16, dtype=torch.bool)
     masks[:, :2] = True
     feats = model(torch.randn(2, 3, 64, 64), is_training=True, masks=masks)
     feats['x_norm_patchtokens'].sum().backward()
-    check('mask_token 有梯度', model.mask_token.grad is not None
+    check('mask_token has a gradient', model.mask_token.grad is not None
           and float(model.mask_token.grad.abs().max()) > 0)
 
     model.init_weights()
-    check('重复 init_weights 后 LayerNorm 仍为 1 / 0',
+    check('LayerNorm still 1 / 0 after calling init_weights again',
           float(model.norm.weight.mean().detach()) == 1.0
           and float(model.norm.bias.abs().max().detach()) == 0.0)
     del model
 
 
 def test_mask_token_path():
-    section('8. MAE mask token 路径')
+    section('8. MAE mask-token path')
     model = tiny_model().eval()
     x = torch.randn(2, 3, 64, 64)
     masks = torch.zeros(2, 16, dtype=torch.bool)
@@ -369,24 +369,24 @@ def test_mask_token_path():
         tokens = model.prepare_tokens_with_masks(x, masks)
         patch_embed_ref = model.prepare_tokens_with_masks(x)
 
-    check('masks 透传', masked['masks'] is masks)
-    # patch embedding 之后，被 mask 的 4 个位置应当都等于 mask_token
+    check('masks passed through', masked['masks'] is masks)
+    # After patch embedding the 4 masked positions must all equal mask_token
     mt = model.mask_token[0, 0]
-    check('mask 位置在 patch_embed 后被替换为 mask_token',
+    check('masked positions become mask_token after patch_embed',
           close(tokens[:, 5:9], mt.expand(2, 4, -1), atol=1e-6),
           maxdiff(tokens[:, 5:9], mt.expand(2, 4, -1)))
-    check('未 mask 位置保留 patch 嵌入',
+    check('unmasked positions keep their patch embeddings',
           close(tokens[:, 1 + 4 + 4:], patch_embed_ref[:, 1 + 4 + 4:], atol=1e-6)
           and close(tokens[:, 1:5], patch_embed_ref[:, 1:5], atol=1e-6),
           maxdiff(tokens[:, 1 + 4 + 4:], patch_embed_ref[:, 1 + 4 + 4:]))
-    # 注意：mask 位置虽然输入相同，但 RoPE 是位置相关的，因此层输出并不相同
-    check('mask 位置经 RoPE 后不再相同（位置相关）',
+    # Note: masked positions share the same input, but RoPE is position-dependent, so layer outputs differ
+    check('masked positions differ after RoPE (position-dependent)',
           not torch.allclose(masked['x_prenorm_patchtokens'][:, 0], masked['x_prenorm_patchtokens'][:, 1]))
     del model
 
 
 def test_key_remap():
-    section('9. 键名映射（单元）')
+    section('9. Key mapping (unit)')
     hf = {
         'embeddings.patch_embeddings.weight': 'patch_embed.weight',
         'embeddings.patch_embeddings.bias': 'patch_embed.bias',
@@ -404,7 +404,7 @@ def test_key_remap():
         'layer.11.layer_scale2.lambda1': 'blocks.11.gamma2',
         'norm.weight': 'norm.weight',
         'norm.bias': 'norm.bias',
-        # 容器前缀
+        # Container prefixes
         'model.embeddings.patch_embeddings.weight': 'patch_embed.weight',
         'backbone.layer.0.norm1.weight': 'blocks.0.norm1.weight',
         'module.model.norm.bias': 'norm.bias',
@@ -417,32 +417,32 @@ def test_key_remap():
         'embeddings.mask_token': torch.zeros(1),
         'head.weight': torch.zeros(1),
         'classifier.bias': torch.zeros(1),
-        # RoPE 逆频率表是动态重建的非持久化 buffer，不是权重
+        # The RoPE inverse-frequency table is a dynamically rebuilt non-persistent buffer, not a weight
         'rope_embeddings.inv_freq': torch.zeros(1),
         'rope.inv_freq': torch.zeros(1),
     })
-    check('mask_token / 分类头 / rope buffer 键被丢弃', dropped == {}, str(dropped))
+    check('mask_token / classification-head / rope-buffer keys dropped', dropped == {}, str(dropped))
 
-    # codon 命名的输入应当幂等
+    # codon-named input must be idempotent
     codon_named = remap_dinov3_keys({'blocks.0.gamma1': torch.zeros(1), 'norm.weight': torch.zeros(1)})
-    check('codon 命名幂等', set(codon_named) == {'blocks.0.gamma1', 'norm.weight'})
+    check('codon naming idempotent', set(codon_named) == {'blocks.0.gamma1', 'norm.weight'})
 
-    check('dinov3_sizes 覆盖 6 个变体', len(dinov3_sizes) == 6, str(sorted(dinov3_sizes)))
-    check('vitb16 规格与 config 一致',
+    check('dinov3_sizes covers 6 variants', len(dinov3_sizes) == 6, str(sorted(dinov3_sizes)))
+    check('vitb16 spec matches config',
           dinov3_sizes['vitb16'] == dict(embed_dim=768, depth=12, num_heads=12, ffn_ratio=4.0))
 
 
 def test_from_remote_config():
-    section('9b. from_remote 从 config 推断结构与精度')
+    section('9b. from_remote infers structure and precision from config')
     origin_dir = MODELSCOPE_CKPT
     converted_dir = os.path.join(project_root, 'dinov3-vitb16-fp16')
     if not os.path.exists(os.path.join(origin_dir, 'config.json')):
-        print(f'  [skip] 未找到 {origin_dir}/config.json')
+        print(f'  [skip] {origin_dir}/config.json not found')
         return
 
     from codon.builtin import repo as repo_mod
 
-    # 用一个可控的桩替换 Repo，直接把指定目录当成「已下载好的缓存」
+    # Replace Repo with a controllable stub that treats the given directory as an already-downloaded cache
     holder = {'dir': origin_dir}
 
     class _StubRepo:
@@ -456,55 +456,55 @@ def test_from_remote_config():
     original = repo_mod.Repo
     repo_mod.Repo = _StubRepo
     try:
-        # ---- A. Meta 原始权重（fp32，无 dtype 字段）----
+        # ---- A. Meta original weights (fp32, no dtype field) ----
         model = DINOv3ViT_Base.from_remote()
-        check('from_remote(原始): 从 config 推断 num_register_tokens=4',
+        check('from_remote(original): infers num_register_tokens=4 from config',
               model.n_storage_tokens == NUM_REGISTERS, str(model.n_storage_tokens))
-        check('from_remote(原始): 从 config 推断规格',
+        check('from_remote(original): infers the spec from config',
               model.embed_dim == 768 and model.n_blocks == 12 and model.num_heads == 12)
-        check('from_remote(原始): 从 config 取到 rope_rescale_coords=2.0',
+        check('from_remote(original): reads rope_rescale_coords=2.0 from config',
               model.rope.rescale_coords == 2.0, str(model.rope.rescale_coords))
-        check('from_remote(原始): 从 config 取到 layer_norm_eps=1e-5', model.norm.eps == 1e-5)
-        check('from_remote(原始): dtype 保持 fp32',
+        check('from_remote(original): reads layer_norm_eps=1e-5 from config', model.norm.eps == 1e-5)
+        check('from_remote(original): dtype stays fp32',
               next(model.parameters()).dtype == torch.float32)
-        check('from_remote: 用的是 codon 转好的仓库',
+        check('from_remote: uses the codon-converted repo',
               DINOv3ViT_Base.__remote_resource__['repo'] == 'CodonProject/DINOv3-ViT-Base',
               DINOv3ViT_Base.__remote_resource__['repo'])
-        check('from_remote: 保留了 Meta 原始仓库作为来源',
+        check('from_remote: keeps the Meta original repo as the source',
               DINOv3ViT_Base.__origin_resource__['repo'] == 'facebook/dinov3-vitb16-pretrain-lvd1689m')
         del model
 
-        # 用户显式传参优先于 config
+        # Explicit user arguments take precedence over config
         try:
             DINOv3ViT_Base.from_remote(n_storage_tokens=0)
-            check('from_remote: 显式覆盖与权重不符时 strict 报错', False, '没有抛异常')
+            check('from_remote: strict raises when an explicit override mismatches the weights', False, 'no exception raised')
         except RuntimeError:
-            check('from_remote: 显式覆盖与权重不符时 strict 报错', True)
+            check('from_remote: strict raises when an explicit override mismatches the weights', True)
 
-        # ---- B. codon 转好的 fp16 产物 ----
+        # ---- B. fp16 artifacts produced by the codon conversion ----
         if os.path.exists(os.path.join(converted_dir, 'config.json')):
             holder['dir'] = converted_dir
             model_h = DINOv3ViT_Base.from_remote()
-            check('from_remote(codon fp16): config 里 dtype=float16 -> 模型为 fp16',
+            check('from_remote(codon fp16): dtype=float16 in config -> model is fp16',
                   next(model_h.parameters()).dtype == torch.float16,
                   str(next(model_h.parameters()).dtype))
-            check('from_remote(codon fp16): 结构仍正确',
+            check('from_remote(codon fp16): structure still correct',
                   model_h.embed_dim == 768 and model_h.n_storage_tokens == NUM_REGISTERS)
             with torch.no_grad():
                 out = model_h(torch.randn(1, 3, 224, 224).half())
-            check('from_remote(codon fp16): 前向可用', tuple(out.shape) == (1, 768) and out.dtype == torch.float16)
+            check('from_remote(codon fp16): forward works', tuple(out.shape) == (1, 768) and out.dtype == torch.float16)
 
-            # 显式指定 fp32 -> 权重升回 fp32 计算
+            # Explicit fp32 -> weights are upcast back to fp32 for compute
             model_f = DINOv3ViT_Base.from_remote(dtype=torch.float32)
-            check('from_remote(dtype=float32): fp16 权重升回 fp32',
+            check('from_remote(dtype=float32): fp16 weights upcast to fp32',
                   next(model_f.parameters()).dtype == torch.float32)
             with torch.no_grad():
                 out32 = model_f(torch.randn(1, 3, 224, 224))
-            check('from_remote(dtype=float32): 前向可用且为 fp32',
+            check('from_remote(dtype=float32): forward works and is fp32',
                   out32.dtype == torch.float32)
             del model_h, model_f
         else:
-            print(f'  [skip] 未找到 {converted_dir}（先跑 dev/convert_dinov3_fp16.py）')
+            print(f'  [skip] {converted_dir} not found (run dev/convert_dinov3_fp16.py first)')
     finally:
         repo_mod.Repo = original
 
@@ -512,15 +512,15 @@ def test_from_remote_config():
 
 
 def test_dtype_handling():
-    section('9c. 精度处理（fp16 权重 / dtype 参数）')
+    section('9c. Precision handling (fp16 weights / dtype argument)')
     from codon.impl.dinov3_vit import _parse_config_dtype
 
-    check('_parse_config_dtype 识别 float16/fp16/half',
+    check('_parse_config_dtype recognises float16/fp16/half',
           _parse_config_dtype({'dtype': 'float16'}) == torch.float16
           and _parse_config_dtype({'torch_dtype': 'fp16'}) == torch.float16
           and _parse_config_dtype({'weight_dtype': 'half'}) == torch.float16)
-    check('_parse_config_dtype 识别 bfloat16', _parse_config_dtype({'dtype': 'bf16'}) == torch.bfloat16)
-    check('_parse_config_dtype 无字段时返回 None', _parse_config_dtype({}) is None)
+    check('_parse_config_dtype recognises bfloat16', _parse_config_dtype({'dtype': 'bf16'}) == torch.bfloat16)
+    check('_parse_config_dtype returns None when the field is absent', _parse_config_dtype({}) is None)
 
     model = tiny_model()
     tmp = os.path.join(project_root, '_dinov3_tmp')
@@ -528,48 +528,48 @@ def test_dtype_handling():
     os.makedirs(tmp, exist_ok=True)
     half_path = os.path.join(tmp, 'half.safetensors')
     try:
-        # 写一份 fp16 权重
+        # Write a set of fp16 weights
         save_file({k: v.half() for k, v in model.state_dict().items()}, half_path)
 
-        # 1) 不指定 dtype：权重被转回模型当前的 fp32
+        # 1) No dtype given: the weights are converted back to the model's current fp32
         m1 = tiny_model().eval()
         m1.load_pretrained(half_path, strict=True)
-        check('fp16 权重 + fp32 模型：自动升回 fp32',
+        check('fp16 weights + fp32 model: automatically upcast to fp32',
               next(m1.parameters()).dtype == torch.float32)
 
-        # 2) 指定 dtype=float16：严格校验精度
+        # 2) dtype=float16 given: precision is checked strictly
         m2 = tiny_model().eval().half()
         m2.load_pretrained(half_path, strict=True, dtype=torch.float16)
-        check('fp16 权重 + dtype=float16：加载成功',
+        check('fp16 weights + dtype=float16: loads successfully',
               next(m2.parameters()).dtype == torch.float16)
 
-        # 3) dtype 是「目标精度」而不是「校验精度」：fp16 权重可以升回 fp32
+        # 3) dtype is the target precision, not a validation constraint: fp16 weights may upcast to fp32
         m3 = tiny_model().eval()
         m3.load_pretrained(half_path, strict=True, dtype=torch.float32)
-        check('fp16 权重 + dtype=float32：升回 fp32 加载成功',
+        check('fp16 weights + dtype=float32: upcast to fp32 and loaded',
               next(m3.parameters()).dtype == torch.float32)
 
-        # 非浮点目标精度应当显式报错（不会被静默改精度）
+        # A non-floating target precision must raise instead of silently changing the precision
         try:
             tiny_model().eval().load_pretrained(half_path, strict=True, dtype=torch.int32)
-            check('目标精度非浮点时报错', False, '没有抛异常')
+            check('non-floating target precision raises', False, 'no exception raised')
         except RuntimeError:
-            check('目标精度非浮点时报错', True)
+            check('non-floating target precision raises', True)
         del m3
 
-        # 3) fp16 全链路前向可用（验证 RoPE 的 cos/sin 会跟随 q/k 精度）
+        # 3) End-to-end fp16 forward works (checks that RoPE cos/sin follow the q/k dtype)
         x32 = torch.randn(1, 3, 64, 64)
         with torch.no_grad():
             out_fp32 = m1(x32)
             out_fp16 = m2(x32.half())
-        check('fp16 前向输出为 fp16', out_fp16.dtype == torch.float16)
+        check('fp16 forward output is fp16', out_fp16.dtype == torch.float16)
         diff = float((out_fp16.float() - out_fp32).abs().max())
-        check('fp16 前向与 fp32 前向接近（<1e-1）', diff < 1e-1, f'max|diff|={diff:.3e}')
+        check('fp16 forward is close to the fp32 forward (<1e-1)', diff < 1e-1, f'max|diff|={diff:.3e}')
 
-        # fp16 下 attention 的中间张量不应被 RoPE 意外提升成 fp32
+        # Under fp16 the attention intermediates must not be silently promoted to fp32 by RoPE
         with torch.no_grad():
             q = m2.blocks[0].q_proj(m2.blocks[0].norm1(m2.prepare_tokens_with_masks(x32.half())))
-        check('fp16 下投影输出保持 fp16', q.dtype == torch.float16)
+        check('projections stay fp16 under fp16', q.dtype == torch.float16)
 
         del m1, m2
     finally:
@@ -579,11 +579,11 @@ def test_dtype_handling():
 
 
 def test_converted_artifacts():
-    section('9d. 转换产物目录（dinov3-vitb16-fp16）')
+    section('9d. Converted artifact directory (dinov3-vitb16-fp16)')
     out_dir = os.path.join(project_root, 'dinov3-vitb16-fp16')
     weight_path = os.path.join(out_dir, 'model.safetensors')
     if not os.path.exists(weight_path):
-        print(f'  [skip] 未找到 {weight_path}（先跑 dev/convert_dinov3_fp16.py）')
+        print(f'  [skip] {weight_path} not found (run dev/convert_dinov3_fp16.py first)')
         return
 
     import json
@@ -593,42 +593,42 @@ def test_converted_artifacts():
     with open(os.path.join(out_dir, 'config.json'), 'r', encoding='utf-8') as f:
         cfg = json.load(f)
 
-    check('config: key_layout 为 codon', cfg.get('key_layout') == 'codon')
-    check('config: dtype 为 float16', cfg.get('dtype') == 'float16')
-    check('config: 指向 CodonProject/DINOv3-ViT-Base',
+    check('config: key_layout is codon', cfg.get('key_layout') == 'codon')
+    check('config: dtype is float16', cfg.get('dtype') == 'float16')
+    check('config: points at CodonProject/DINOv3-ViT-Base',
           cfg.get('dinov3_repo') == 'CodonProject/DINOv3-ViT-Base', str(cfg.get('dinov3_repo')))
     check('config: num_register_tokens == 4', cfg.get('num_register_tokens') == NUM_REGISTERS)
-    check('config: _parse_config_dtype 能解析出 fp16',
+    check('config: _parse_config_dtype resolves fp16',
           _parse_config_dtype(cfg) == torch.float16)
-    check('preprocessor_config.json 存在',
+    check('preprocessor_config.json exists',
           os.path.exists(os.path.join(out_dir, 'preprocessor_config.json')))
-    check('README.md 存在且提到 DINOv3 License',
+    check('README.md exists and mentions the DINOv3 License',
           os.path.exists(os.path.join(out_dir, 'README.md'))
           and 'dinov3-license' in open(os.path.join(out_dir, 'README.md'), encoding='utf-8').read())
 
-    # 键名与精度
+    # Key names and precision
     with safe_open(weight_path, framework='pt') as f:
         keys = list(f.keys())
         dtypes = {f.get_slice(k).get_dtype() for k in keys}
         shapes = {k: tuple(f.get_slice(k).get_shape()) for k in keys}
-    check('权重键名是 codon 布局',
+    check('weight keys use the codon layout',
           'blocks.0.q_proj.weight' in keys and 'patch_embed.weight' in keys
           and 'blocks.0.gamma1' in keys and 'storage_tokens' in keys)
-    check('不含上游 layer.* / lambda1 键',
+    check('no upstream layer.* / lambda1 keys',
           not any(k.startswith('layer.') or 'lambda1' in k for k in keys))
-    # mask_token 是本实现的 MAE 占位参数（原始权重里没有，导出时补成全 0）；
-    # RoPE 的 inv_freq 是动态重建的非持久化 buffer，不应落盘
-    check('不含 rope inv_freq（非持久化 buffer）', not any('inv_freq' in k for k in keys))
-    check('含 mask_token 占位（全 0）',
+    # mask_token is this implementation's MAE placeholder (absent from the original weights and exported as all zeros);
+    # the RoPE inv_freq is a dynamically rebuilt non-persistent buffer and must not be saved
+    check('no rope inv_freq (non-persistent buffer)', not any('inv_freq' in k for k in keys))
+    check('mask_token placeholder present (all zeros)',
           'mask_token' in keys and shapes['mask_token'] == (1, 1, 768))
-    check(f'权重全为 F16（{len(keys)} 个张量）', dtypes == {'F16'}, str(dtypes))
-    check('层数与尺寸正确',
+    check(f'all weights are F16 ({len(keys)} tensors)', dtypes == {'F16'}, str(dtypes))
+    check('depth and dimensions correct',
           shapes['blocks.11.q_proj.weight'] == (768, 768)
           and shapes['blocks.0.up_proj.weight'] == (3072, 768)
           and shapes['storage_tokens'] == (1, NUM_REGISTERS, 768),
           str({k: shapes[k] for k in ('blocks.11.q_proj.weight', 'blocks.0.up_proj.weight', 'storage_tokens')}))
 
-    # 按 config 建模型并把产物加载回去，与原始 fp32 权重对比
+    # Build a model from config, load the artifacts back and compare with the original fp32 weights
     model = DINOv3ViT(
         embed_dim=cfg['hidden_size'],
         depth=cfg['num_hidden_layers'],
@@ -642,15 +642,15 @@ def test_converted_artifacts():
         key_bias=cfg['key_bias'],
     ).eval().half()
     model.load_pretrained(weight_path, strict=True, dtype=torch.float16)
-    check('按 config 建模型 + fp16 产物严格加载成功', True)
+    check('model built from config + fp16 artifacts load strictly', True)
 
     x = torch.randn(1, 3, 224, 224)
     with torch.no_grad():
         out = model(x.half())
-    check('fp16 产物前向可用 [N, C]', tuple(out.shape) == (1, 768), str(tuple(out.shape)))
-    check('输出为 fp16', out.dtype == torch.float16)
+    check('fp16 artifacts forward works [N, C]', tuple(out.shape) == (1, 768), str(tuple(out.shape)))
+    check('output is fp16', out.dtype == torch.float16)
 
-    # 与原始 Meta 权重（fp32）对比：fp16 量化误差应在合理范围内
+    # Compare with the original Meta weights (fp32): the fp16 quantisation error must stay reasonable
     if os.path.exists(os.path.join(MODELSCOPE_CKPT, 'model.safetensors')):
         ref_model = DINOv3ViT(
             variant='vitb16', n_storage_tokens=NUM_REGISTERS,
@@ -660,7 +660,7 @@ def test_converted_artifacts():
         with torch.no_grad():
             want = ref_model(x)
         diff = float((out.float() - want).abs().max())
-        check('fp16 产物 vs 原始 fp32 权重（max|diff| < 0.5）', diff < 0.5, f'max|diff|={diff:.3e}')
+        check('fp16 artifacts vs original fp32 weights (max|diff| < 0.5)', diff < 0.5, f'max|diff|={diff:.3e}')
         del ref_model
 
     del model
@@ -668,65 +668,65 @@ def test_converted_artifacts():
 
 
 def test_helpers():
-    section('10. 子类与辅助模块')
-    check('DINOv3ViT_Small 变体固定', DINOv3ViT_Small.variant == 'vits16')
-    check('六个子类都指向对应变体',
+    section('10. Subclasses and helper modules')
+    check('DINOv3ViT_Small variant is fixed', DINOv3ViT_Small.variant == 'vits16')
+    check('all six subclasses map to their variant',
           [c.variant for c in (DINOv3ViT_Small, DINOv3ViT_Base, DINOv3ViT_Large,
                                DINOv3ViT_So400m, DINOv3ViT_HugePlus, DINOv3ViT_7B)]
           == ['vits16', 'vitb16', 'vitl16', 'vitso400m', 'vith16plus', 'vit7b16'])
-    check('子类变体规格生效', DINOv3ViT_Large().embed_dim == 1024 and DINOv3ViT_Large().n_blocks == 24)
+    check('subclass variant spec takes effect', DINOv3ViT_Large().embed_dim == 1024 and DINOv3ViT_Large().n_blocks == 24)
 
     try:
         DINOv3ViT(variant='huge')
-        check('未知 variant 报错', False, '没有抛异常')
+        check('unknown variant raises', False, 'no exception raised')
     except NotImplementedError:
-        check('未知 variant 报错', True)
+        check('unknown variant raises', True)
 
     drop = ViTDropPath(0.5)
     drop.train()
     x = torch.ones(1000, 8)
     kept = drop(x)
-    check('DropPath 训练态按样本置零', bool((kept == 0).any()) and float(kept.mean()) > 0)
+    check('DropPath zeroes samples in train mode', bool((kept == 0).any()) and float(kept.mean()) > 0)
     drop.eval()
-    check('DropPath 推理态直通', torch.equal(drop(x), x))
-    check('drop_prob=0 时等价于 Identity', torch.equal(ViTDropPath(0.0)(x), x))
+    check('DropPath passes through in eval mode', torch.equal(drop(x), x))
+    check('drop_prob=0 equals Identity', torch.equal(ViTDropPath(0.0)(x), x))
 
-    # drop_path_rate>0 时每个 block 的速率线性递增
+    # With drop_path_rate>0 each block's rate increases linearly
     dp = DINOv3ViT(embed_dim=32, depth=4, num_heads=2, drop_path_rate=0.4)
     rates = [getattr(b.drop_path1, 'drop_prob', None) for b in dp.blocks]
-    check('stochastic depth 线性递增',
+    check('stochastic depth increases linearly',
           rates[0] is None and abs(rates[-1] - 0.4) < 1e-9
           and [r for r in rates if r is not None] == sorted(r for r in rates if r is not None),
           str(rates))
-    check('无随机深度时 drop_path 为 Identity',
+    check('drop_path is Identity without stochastic depth',
           isinstance(DINOv3ViT(embed_dim=32, depth=2, num_heads=2).blocks[0].drop_path1, nn.Identity))
 
     block = DINOv3ViTBlock(embed_dim=32, num_heads=4)
     with torch.no_grad():
         out = block(torch.randn(2, 10, 32))
-    check('DINOv3ViTBlock 保形', tuple(out.shape) == (2, 10, 32), str(tuple(out.shape)))
+    check('DINOv3ViTBlock preserves shape', tuple(out.shape) == (2, 10, 32), str(tuple(out.shape)))
 
-    check('k_proj 默认无 bias', DINOv3ViT(embed_dim=32, depth=1, num_heads=2).blocks[0].k_proj.bias is None)
-    check('q/v/o/up/down 默认有 bias',
+    check('k_proj has no bias by default', DINOv3ViT(embed_dim=32, depth=1, num_heads=2).blocks[0].k_proj.bias is None)
+    check('q/v/o/up/down have bias by default',
           all(getattr(DINOv3ViT(embed_dim=32, depth=1, num_heads=2).blocks[0], n).bias is not None
               for n in ('q_proj', 'v_proj', 'o_proj', 'up_proj', 'down_proj')))
     del dp, block
 
 
 def test_serialization():
-    section('11. state_dict 唯一性与本地保存/加载往返')
+    section('11. state_dict uniqueness and local save/load roundtrip')
     model = tiny_model().eval()
     keys = list(model.state_dict().keys())
-    check('state_dict 不含 inv_freq（非持久化 buffer）',
+    check('state_dict has no inv_freq (non-persistent buffer)',
           not any('inv_freq' in k for k in keys))
-    check('codon 命名键齐全',
+    check('codon-named keys complete',
           all(k in keys for k in (
               'patch_embed.weight', 'patch_embed.bias', 'cls_token', 'storage_tokens',
               'blocks.0.q_proj.weight', 'blocks.0.k_proj.weight', 'blocks.0.gamma1',
               'blocks.0.gamma2', 'blocks.0.up_proj.weight', 'blocks.0.down_proj.weight',
               'blocks.0.norm1.weight', 'norm.weight', 'norm.bias',
           )), str([k for k in keys][:12]))
-    check('不含上游的 lambda1 命名', not any('lambda1' in k for k in keys))
+    check('no upstream lambda1 naming', not any('lambda1' in k for k in keys))
 
     tmp = os.path.join(project_root, '_dinov3_tmp')
     shutil.rmtree(tmp, ignore_errors=True)
@@ -741,7 +741,7 @@ def test_serialization():
             fresh = tiny_model().eval().load(path, strict=True)
             with torch.no_grad():
                 out = fresh(x)
-            check(f'codon save/load 往返 ({ext})', close(out, ref_out), maxdiff(out, ref_out))
+            check(f'codon save/load roundtrip ({ext})', close(out, ref_out), maxdiff(out, ref_out))
             del fresh
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -749,7 +749,7 @@ def test_serialization():
 
 
 def test_parity_with_transformers():
-    section('12. 与 transformers 官方实现数值对拍')
+    section('12. Numerical parity with the official transformers implementation')
 
     def build_pair(seed=0):
         torch.manual_seed(seed)
@@ -788,33 +788,33 @@ def test_parity_with_transformers():
     shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp, exist_ok=True)
     try:
-        # 走真实的本地加载路径（safetensors + remap + strict 校验）
+        # Go through the real local loading path (safetensors + remap + strict validation)
         safe_path = os.path.join(tmp, 'hf_dinov3.safetensors')
         save_file(ref.state_dict(), safe_path)
         model.load_pretrained(safe_path, strict=True)
-        check('safetensors: 官方权重按键名映射后严格加载成功', True)
+        check('safetensors: official weights load strictly after key remapping', True)
 
         try:
             DINOv3ViT(embed_dim=32, depth=2, num_heads=2, n_storage_tokens=NUM_REGISTERS).load_pretrained(
                 safe_path, strict=True
             )
-            check('strict: 规格不匹配时报错', False, '没有抛异常')
+            check('strict: raises when the spec mismatches', False, 'no exception raised')
         except RuntimeError:
-            check('strict: 规格不匹配时报错', True)
+            check('strict: raises when the spec mismatches', True)
 
-        # register token 数不一致也应被 strict 拦下
+        # A differing register-token count must also be caught by strict
         try:
             DINOv3ViT(variant='vits16', n_storage_tokens=0).load_pretrained(safe_path, strict=True)
-            check('strict: register token 数不匹配时报错', False, '没有抛异常')
+            check('strict: raises when the register-token count mismatches', False, 'no exception raised')
         except RuntimeError:
-            check('strict: register token 数不匹配时报错', True)
+            check('strict: raises when the register-token count mismatches', True)
 
         torch_path = os.path.join(tmp, 'hf_dinov3.pth')
         torch.save({'state_dict': ref.state_dict()}, torch_path)
         DINOv3ViT(variant='vits16', n_storage_tokens=NUM_REGISTERS, rope_rescale_coords=None).eval().load_pretrained(
             torch_path, strict=True
         )
-        check('.pth + state_dict 包装: 加载成功', True)
+        check('.pth with a state_dict wrapper: loads successfully', True)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -823,17 +823,17 @@ def test_parity_with_transformers():
         with torch.no_grad():
             ref_out = ref(x)
             feats = model.forward_features(x)
-        check(f'{hw}: 完整序列 == HF last_hidden_state',
+        check(f'{hw}: full sequence == HF last_hidden_state',
               close(feats['x_norm_alltokens'], ref_out.last_hidden_state),
               maxdiff(feats['x_norm_alltokens'], ref_out.last_hidden_state))
         check(f'{hw}: CLS == HF pooler_output',
               close(feats['x_norm_clstoken'], ref_out.pooler_output),
               maxdiff(feats['x_norm_clstoken'], ref_out.pooler_output))
-        check(f'{hw}: patch token == HF 序列去掉前缀',
+        check(f'{hw}: patch tokens == HF sequence minus the prefix',
               close(feats['x_norm_patchtokens'], ref_out.last_hidden_state[:, 1 + NUM_REGISTERS:]),
               maxdiff(feats['x_norm_patchtokens'], ref_out.last_hidden_state[:, 1 + NUM_REGISTERS:]))
 
-    # 无 register token 的配置也要对拍
+    # Also compare a configuration without register tokens
     size = dinov3_sizes['vits16']
     cfg0 = DINOv3ViTConfig(
         hidden_size=size['embed_dim'],
@@ -852,7 +852,7 @@ def test_parity_with_transformers():
     model0.load_state_dict(remap_dinov3_keys(ref0.state_dict()), strict=False)
     x = torch.randn(1, 3, 64, 64)
     with torch.no_grad():
-        check('无 register token: 序列一致',
+        check('no register tokens: sequences match',
               close(model0.forward_features(x)['x_norm_alltokens'], ref0(x).last_hidden_state),
               maxdiff(model0.forward_features(x)['x_norm_alltokens'], ref0(x).last_hidden_state))
 
@@ -861,10 +861,10 @@ def test_parity_with_transformers():
 
 
 def test_real_checkpoint():
-    section('13. 真实 DINOv3 ViT-B/16 权重迁移（modelscope 快照）')
+    section('13. Real DINOv3 ViT-B/16 weight migration (modelscope snapshot)')
     weight_path = os.path.join(MODELSCOPE_CKPT, 'model.safetensors')
     if not os.path.exists(weight_path):
-        print(f'  [skip] 未找到 {weight_path}')
+        print(f'  [skip] {weight_path} not found')
         return
 
     ref = DINOv3ViTModel.from_pretrained(MODELSCOPE_CKPT, dtype=torch.float32).eval()
@@ -875,11 +875,11 @@ def test_real_checkpoint():
         rope_rescale_coords=2.0,
     ).eval()
     model.load_pretrained(weight_path, strict=True)
-    check('真实权重严格加载成功（重命名为 codon 布局）', True)
+    check('real weights load strictly (renamed to the codon layout)', True)
 
     keys = list(model.state_dict().keys())
-    check('加载后键名是 codon 命名', 'blocks.0.q_proj.weight' in keys and 'blocks.0.gamma1' in keys)
-    check('embed_dim == 768 / 12 层 / 12 头',
+    check('keys use codon naming after loading', 'blocks.0.q_proj.weight' in keys and 'blocks.0.gamma1' in keys)
+    check('embed_dim == 768 / 12 layers / 12 heads',
           model.embed_dim == 768 and model.n_blocks == 12 and model.num_heads == 12)
 
     for hw in [(224, 224), (256, 192)]:
@@ -887,41 +887,41 @@ def test_real_checkpoint():
         with torch.no_grad():
             ref_out = ref(x)
             feats = model.forward_features(x)
-        check(f'{hw}: 与官方权重逐元素一致',
+        check(f'{hw}: element-wise identical to the official weights',
               close(feats['x_norm_alltokens'], ref_out.last_hidden_state, atol=1e-5),
               maxdiff(feats['x_norm_alltokens'], ref_out.last_hidden_state))
-        check(f'{hw}: CLS 与 pooler_output 一致',
+        check(f'{hw}: CLS matches pooler_output',
               close(feats['x_norm_clstoken'], ref_out.pooler_output, atol=1e-5),
               maxdiff(feats['x_norm_clstoken'], ref_out.pooler_output))
 
-    # 中间层：与 HF 的 output_hidden_states 对拍
+    # Intermediate layers: compare with HF output_hidden_states
     x = torch.randn(1, 3, 224, 224)
     with torch.no_grad():
         hf_out = ref(x, output_hidden_states=True)
         codon_layers = model.get_intermediate_layers(x, n=[0, 5, 11], norm=False)
     for k, layer_idx in enumerate([0, 5, 11]):
-        # HF 的 hidden_states[0] 是 embedding 输出，[i+1] 是第 i 层输出，且带前缀 token；
-        # 本实现的 get_intermediate_layers 只返回 patch token，因此按前缀长度对齐
+        # HF's hidden_states[0] is the embedding output and [i+1] is layer i's output, both including prefix tokens;
+        # this implementation's get_intermediate_layers returns patch tokens only, so align by the prefix length
         want = hf_out.hidden_states[layer_idx + 1][:, 1 + NUM_REGISTERS:]
-        check(f'block {layer_idx} patch 输出与 HF hidden_states 一致',
+        check(f'block {layer_idx} patch output matches HF hidden_states',
               close(codon_layers[k], want, atol=1e-5), maxdiff(codon_layers[k], want))
 
-    # 带前缀、带 norm 的完整对比：HF 的 hidden_states 是 norm 之前的，需手工套 norm
+    # Full comparison with prefix and norm: HF's hidden_states are pre-norm, so apply the norm manually
     with torch.no_grad():
         codon_full = model.get_intermediate_layers(x, n=[11], norm=True, return_class_token=True,
                                                    return_extra_tokens=True)[0]
         want_normed = ref.norm(hf_out.hidden_states[12])
-    check('最后一层 norm 后 patch token 一致',
+    check('patch tokens match after the final norm',
           close(codon_full[0], want_normed[:, 1 + NUM_REGISTERS:], atol=1e-5),
           maxdiff(codon_full[0], want_normed[:, 1 + NUM_REGISTERS:]))
-    check('最后一层 norm 后 cls token 一致',
+    check('cls token matches after the final norm',
           close(codon_full[1], want_normed[:, 0], atol=1e-5),
           maxdiff(codon_full[1], want_normed[:, 0]))
-    check('最后一层 norm 后 register token 一致',
+    check('register tokens match after the final norm',
           close(codon_full[2], want_normed[:, 1: 1 + NUM_REGISTERS], atol=1e-5),
           maxdiff(codon_full[2], want_normed[:, 1: 1 + NUM_REGISTERS]))
 
-    # reshape 分支
+    # The reshape branch
     with torch.no_grad():
         reshaped = model.get_intermediate_layers(x, n=1, reshape=True)[0]
     check('reshape: (N, C, 14, 14)', tuple(reshaped.shape) == (1, 768, 14, 14), str(tuple(reshaped.shape)))

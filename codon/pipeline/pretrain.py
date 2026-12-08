@@ -1,7 +1,10 @@
 from codon import *
 from codon.config import field, configclass
-from codon.pipeline.base import BasicPipeline, PipelinePhase, move_to_device
+from codon.pipeline.base import (
+    BasicPipeline, move_to_device, slice_batch_value, split_chunk_slices,
+)
 from codon.pipeline.callback import Callback
+from codon.pipeline.callbacks import AutoCheckpoint, ProgressBar
 from codon.model.types.language import CausalLanguageModel, CausalLanguageModelOutput
 from codon.block.engram import Engram
 from codon.optim import build_adamw, Muon, RowSparseAdam
@@ -14,42 +17,42 @@ from tqdm import tqdm
 
 
 # =========================================================================
-# 一、配置（替代 build_config）
+# 1. Configuration (replaces build_config)
 # =========================================================================
 
 @configclass
 class PretrainConfig:
-    # ---- 模型 ----
+    # ---- model ----
     compiled: bool = field(default=True)
-    # 把「前向 + CE/aux loss + 反向」整体交给 torch.compile（默认关）。
-    # 与 compiled 二选一即可：compile_step 覆盖范围更大、首次编译更便宜
-    # （8 层 MotifA1 上 2.8 s vs 14.9 s），实测 fwd+bwd 1.23× / 整步 1.79×。
+    # Hand the whole "forward + CE/aux loss + backward" to torch.compile (off by default).
+    # Use either this or compiled: compile_step covers more and compiles cheaper the first time
+    # (2.8 s vs 14.9 s on an 8-layer MotifA1); measured fwd+bwd 1.23x / whole step 1.79x.
     compile_step: bool = field(default=False)
-    # torch.compile 的 mode：'default' | 'reduce-overhead' | 'max-autotune'。
-    # 'reduce-overhead' 用 CUDA Graph 摊掉 launch 开销，对 dispatch 受限的栈
-    # （HyperStack：一步约 2 万个 kernel）收益最大——实测 8 层 MotifA1 1.2×，
-    # 2 块 HyperStack（340.9M）L=512 的整步 270→85 ms（3.2×）。
-    # 但它与 GQA 的 flash-attn 反向在本机 8 GB 上组合会 CUDA 崩溃（dense 模型），
-    # 因此默认仍是 'default'，需要时由调用方显式打开。
+    # torch.compile mode: 'default' | 'reduce-overhead' | 'max-autotune'.
+    # 'reduce-overhead' amortises launch cost with CUDA Graphs and helps dispatch-bound stacks
+    # (HyperStack: ~20k kernels per step) the most: 1.2x on 8-layer MotifA1,
+    # 270->85 ms per step (3.2x) for 2 HyperStack blocks (340.9M) at L=512.
+    # But combined with GQA flash-attn backward it crashes CUDA on this 8 GB machine (dense models),
+    # so the default stays 'default'; callers opt in explicitly.
     compile_mode: str = field(default='default')
 
-    # ---- 数据拆包（多模态用）----
-    # None = 默认纯文本拆包：batch -> ({'input_ids': inputs}, labels)
-    # 自定义签名：batch_builder(batch) -> (model_kwargs: dict, labels: Tensor)
-    # 例如 VLM：lambda b: ({'input_ids': b[1], 'images': b[3],
+    # ---- batch unpacking (for multimodal) ----
+    # None = default text unpacking: batch -> ({'input_ids': inputs}, labels)
+    # Custom signature: batch_builder(batch) -> (model_kwargs: dict, labels: Tensor)
+    # e.g. a VLM: lambda b: ({'input_ids': b[1], 'images': b[3],
     #                      'image_patch_id': PATCH_ID}, b[2])
     batch_builder: Optional[Callable] = field(default=None)
 
-    # ---- 分段上下文计划 ----
-    # 渐进式上下文（Foundation -> Expansion_* -> Stabilization）默认关闭：
-    # 关闭时直接按 target_context 单阶段训练；需要旧行为时显式设为 True。
+    # ---- staged context plan ----
+    # Progressive context (Foundation -> Expansion_* -> Stabilization) is off by default:
+    # when off, train a single stage at target_context; set True for the old behaviour.
     progressive_context: bool = field(default=False)
     base_context: int = field(default=512)
     target_context: int = field(default=4096)
     global_batch_tokens: int = field(default=8192 * 2)
     step_mode: str = field(default='recommended')   # 'min' | 'recommended' | 'overfit'
 
-    # ---- 优化器 ----
+    # ---- optimizer ----
     learning_rate: float = field(default=3e-4)
     weight_decay: float = field(default=0.1)
     beta1: float = field(default=0.9)
@@ -58,47 +61,56 @@ class PretrainConfig:
     grad_clip_norm: float = field(default=1.0)
     min_lr_ratio: float = field(default=0.1)
     warmup_steps: Optional[int] = field(default=None)
-    # AdamW 用 CUDA 融合实现（multi-tensor，单步 2.8×；显存略增）。
-    # None = 自动（参数全在 CUDA 上时开启，失败回退）。
+    # AdamW uses the fused CUDA implementation (multi-tensor, 2.8x per step; slightly more memory).
+    # None = auto (on when all params are on CUDA, fall back on failure).
     optimizer_fused: Optional[bool] = field(default=None)
+    # Gradient accumulation: split the batch into n micro-batches along dim 0, step after n backwards.
+    # Splits one step's batch (global_batch_tokens) into N micro-batches, steps once after N backwards;
+    # each micro-batch is scaled by its valid-token share, so gradients match one big batch (effective batch unchanged).
+    grad_accum_steps: int = field(default=1)
 
-    # ---- Engram 参数组（论文：表用 Adam、5× LR、weight decay 0）----
-    # 检测模型里的 Engram 模块，把 tables 拆成独立 RowSparseAdam；
-    # 表不进全局梯度裁剪（稀疏、且裁剪会把 1e-3 量级的梯度 norm 压坏）。
+    # ---- Engram parameter group (paper: Adam on tables, 5x LR, weight decay 0) ----
+    # Detect Engram modules, move their tables into a separate RowSparseAdam;
+    # tables skip global gradient clipping (sparse; clipping would crush their 1e-3 gradient norms).
     enable_engram_optimizer: bool = field(default=True)
     engram_lr_multiplier: float = field(default=5.0)
     engram_weight_decay: float = field(default=0.0)
     engram_clip_norm: Optional[float] = field(default=None)
-    # 表优化器的 LR 调度：'cosine' 与 backbone 共用 warmup+cosine；
-    # 'constant' 只 warmup、之后保持 5× 基础 LR（论文里表通常不退火）。
+    # Table optimizer LR schedule: 'cosine' shares warmup+cosine with the backbone;
+    # 'constant' only warms up, then holds 5x the base LR (the paper usually does not decay tables).
     engram_lr_schedule: str = field(default='cosine')
-    # 自动从 EOS 推导 document_ids 传给 Engram（避免 packed 序列的 N-gram
-    # 跨文档）；自定义 batch_builder 已带 document_ids 时不覆盖。
+    # Derive document_ids from EOS automatically and feed them to Engram (avoids N-grams
+    # crossing documents in packed sequences); never overrides document_ids from a custom batch_builder.
     derive_engram_doc_ids: bool = field(default=True)
-    # DDP/分片：表梯度在 backward 里已经跨 rank 求和，而 DDP 会把 dense
-    # 梯度取平均 —— 为了让两者语义一致，这里把已求和的表梯度乘 1/world。
-    # 如果你手动对 dense 梯度做 SUM all_reduce（不是 DDP 平均），设为 False。
+    # DDP/sharding: table gradients are already summed across ranks in backward, while DDP
+    # averages dense gradients - to match semantics, multiply the summed table gradients by 1/world.
+    # Set False if you hand-SUM all_reduce dense gradients instead of DDP averaging.
     ddp_table_grad_scaling: bool = field(default=True)
 
-    # 分片 checkpoint：每个 rank 只写自己的表分片（避免 rank0 gather 全表）；
-    # 各 rank 必须写到不同路径/目录，否则会互相覆盖。
+    # Sharded checkpoint: each rank writes only its own table shard (no full-table gather on rank0);
+    # ranks must write to distinct paths/directories or they overwrite each other.
     sharded_checkpoint: bool = field(default=False)
+    # Auto-shard checkpoints when tables exceed the threshold (each process writes its own shard,
+    # avoiding a 5B+ parameter gather into rank0 CPU memory). With one process / unsharded tables
+    # this only warns: the gather is unavoidable, so split by rank or shrink the tables.
+    auto_shard_checkpoint: bool = field(default=True)
+    auto_shard_threshold_bytes: int = field(default=2 * 1024 ** 3)
 
-    # ---- Muon（backbone 的 2D/4D 权重；embedding/1D/norm 仍用 AdamW）----
+    # ---- Muon (2D/4D backbone weights; embeddings/1D/norm stay on AdamW) ----
     use_muon: bool = field(default=False)
     muon_momentum: float = field(default=0.95)
     muon_lr_multiplier: float = field(default=1.0)
     muon_ns_steps: int = field(default=5)
 
-    # ---- checkpoint（内化）----
+    # ---- checkpoints (internalised) ----
     ckpt_dir: str = field(default='./ckpt')
     save_every_steps: int = field(default=2000)
     keep_last: int = field(default=3)
 
-    # ---- 进度条 ----
+    # ---- progress bar ----
     use_progress: bool = field(default=True)
 
-    # ---- sanity check（prompt 前缀列表）----
+    # ---- sanity check (prefix prompt list) ----
     sanity_prompts: List[str] = field(default_factory=lambda: ['The'])
     sanity_every_steps: int = field(default=2000)
     sanity_max_new_tokens: int = field(default=50)
@@ -111,7 +123,7 @@ def cal_warmup(total_steps: int) -> int:
 
 
 # =========================================================================
-# 二、自实现学习率调度器（替代 build_optim_and_scheduler 里的 scheduler）
+# 2. Hand-rolled LR scheduler (replaces the scheduler in build_optim_and_scheduler)
 # =========================================================================
 
 class WarmupCosineSchedule(torch.optim.lr_scheduler.LRScheduler):
@@ -134,89 +146,29 @@ class WarmupCosineSchedule(torch.optim.lr_scheduler.LRScheduler):
 
 
 # =========================================================================
-# 三、内置回调：进度条 / 自动 checkpoint / sanity check
+# 3. Built-in callbacks: progress bar / auto checkpoint / sanity check
 # =========================================================================
 
-class _ProgressBar(Callback):
-    '''挂在基类 on_step_end 上的 tqdm 进度条。'''
+class _ProgressBar(ProgressBar):
+    '''Pretraining progress bar: total scaled by the epoch budget, plus seq_len.'''
 
     def __init__(self, pipeline, num_epochs=1):
-        self.pipeline = pipeline
+        super().__init__(pipeline, desc='Pretraining')
         self.num_epochs = num_epochs
-        self.pbar = None
 
-    def on_train_start(self, pipeline):
-        total = pipeline.total_steps * max(1, self.num_epochs)
-        self.pbar = tqdm(
-            total=total,
-            initial=pipeline.state.global_step,   # 续训后从恢复的步数继续
-            desc='Pretraining',
-            dynamic_ncols=True,
-        )
+    def _total(self, pipeline):
+        return pipeline.total_steps * max(1, self.num_epochs)
 
-    def on_step_end(self, pipeline, step_metrics):
-        if self.pbar is None:
-            return
-        self.pbar.set_postfix({
-            'Loss': f"{step_metrics.get('loss/train', 0.0):.4f}",
-            'LR':   f"{step_metrics.get('lr', 0.0):.2e}",
-            'Seq':  int(step_metrics.get('seq_len', 0)),
-        })
-        self.pbar.update(1)
-
-    def on_train_end(self, pipeline):
-        if self.pbar is not None:
-            self.pbar.close()
-            self.pbar = None
+    def _postfix(self, pipeline, metrics):
+        return {'Seq': int(metrics.get('seq_len', 0))}
 
 
-class _AutoCheckpoint(Callback):
-    '''周期 last.pt + 正常 final.pt + 中断/异常紧急保存。'''
-
-    def __init__(self, pipeline, directory, every_steps, keep_last=3):
-        self.pipeline = pipeline
-        self.dir = directory
-        self.every = every_steps
-        self.keep = keep_last
-        self._ckpts: List[str] = []
-        os.makedirs(directory, exist_ok=True)
-
-    def _save(self, tag):
-        path = os.path.join(self.dir, f'{tag}.pt')
-        self.pipeline.save_checkpoint(path)       # 基类原子写
-        tqdm.write(f'[*] Checkpoint saved to {path}')
-        # 仅对编号型（非 last/interrupted/emergency）做 keep_last 清理
-        if tag not in ('last', 'interrupted', 'emergency'):
-            self._ckpts.append(path)
-            while len(self._ckpts) > self.keep:
-                victim = self._ckpts.pop(0)
-                try:
-                    os.remove(victim)
-                except OSError:
-                    pass
-
-    def on_step_end(self, pipeline, metrics):
-        if self.every and pipeline.state.global_step % self.every == 0:
-            self._save('last')
-
-    def on_interrupt(self, pipeline):             # Ctrl+C / SIGINT（基类已捕获）
-        self._save('interrupted')
-        self._save('last')
-
-    def on_train_end(self, pipeline):
-        # 基类 finally 里必调 on_train_end：
-        #   phase==FINISHED → 正常结束；否则是异常退出 → 紧急保存
-        if pipeline.state.phase == PipelinePhase.FINISHED:
-            self._save('final')
-            self._save('last')
-        else:
-            tqdm.write('[!] Training ended abnormally — saving emergency checkpoint')
-            self._save('emergency')
-            self._save('last')
+# Save policy is shared with SFT (last/final/interrupted/emergency + keep_last pruning).
+_AutoCheckpoint = AutoCheckpoint
 
 
 class _SanityCheck(Callback):
-    '''按 sanity_prompts 列表逐个跑 run_sanity_check。'''
+    '''Run run_sanity_check for each entry of sanity_prompts.'''
 
     def __init__(self, pipeline, prompts, every_steps, max_new_tokens, eos_id):
         self.pipeline = pipeline
@@ -241,7 +193,7 @@ class _SanityCheck(Callback):
                 tqdm.write(f'[!] Sanity check failed for prompt {prompt!r}: {e}')
 
     def on_train_start(self, pipeline):
-        self._run()                               # 训练开始先跑一轮（含续训后）
+        self._run()                               # run once at start (including after resume)
 
     def on_step_end(self, pipeline, metrics):
         if self.every and pipeline.state.global_step % self.every == 0:
@@ -249,14 +201,14 @@ class _SanityCheck(Callback):
 
 
 # =========================================================================
-# 四、Pipeline 本体
+# 4. The pipeline itself
 # =========================================================================
 
 class PretrainPipeline(BasicPipeline):
     def __init__(self, model, tokenizer, config, device=None, callbacks=None, seed=None):
         device = model.device if not device else device
         super().__init__(device, callbacks, seed)
-        self.callbacks = list(self.callbacks)     # 拷贝，避免污染调用方传入的列表
+        self.callbacks = list(self.callbacks)     # copy so the caller's list is not mutated
 
         self._model = model
         self._model_compiled: Optional[CausalLanguageModel] = (
@@ -268,24 +220,24 @@ class PretrainPipeline(BasicPipeline):
         self._config = config
         self._eos_id = tokenizer.fast_tokenizer.eos_token_id
 
-        # ---- 延迟构建（setup / iterate_epochs 里填充）----
+        # ---- built lazily (filled by setup / iterate_epochs) ----
         self._plan = None
         self._total_steps = 0
         self._optimizers: Dict[str, torch.optim.Optimizer] = {}
         self._schedulers: Dict[str, torch.optim.lr_scheduler.LRScheduler] = {}
-        self._optimizer = None    # 'backbone' 的别名，兼容旧调用
-        self._scheduler = None    # 'backbone' 的别名，兼容旧调用
+        self._optimizer = None    # alias of 'backbone' for legacy calls
+        self._scheduler = None    # alias of 'backbone' for legacy calls
         self._engram_table_ids: set = set()
         self._dataset = None
         self._runner = None
         self._step_fn = None
         self._accepts_doc_ids: Optional[bool] = None
 
-        # ---- 续训：base 的 load_checkpoint 在 setup() 前调用，先缓存 ----
+        # ---- resume: base load_checkpoint runs before setup(), so buffer the payload ----
         self._pending_payload: Optional[Dict[str, Any]] = None
         self._pending_runner_state: Optional[Dict[str, Any]] = None
 
-        # ---- 注入内置回调 ----
+        # ---- inject built-in callbacks ----
         self._progress_cb = None
         self._ckpt_cb = None
         self._sanity_cb = None
@@ -306,7 +258,7 @@ class PretrainPipeline(BasicPipeline):
             )
             self.callbacks.append(self._sanity_cb)
 
-    # ------------------------------------------------------------ 属性
+    # ------------------------------------------------------------ properties
     @property
     def model(self) -> CausalLanguageModel:
         return self._model_compiled if self._model_compiled is not None else self._model
@@ -326,12 +278,43 @@ class PretrainPipeline(BasicPipeline):
         return {'main': self._optimizer} if self._optimizer is not None else {}
 
     def _engram_modules(self) -> List[tuple]:
-        '''模型里所有 Engram 模块（name, module），按名字排序保证确定性。'''
+        '''All Engram modules in the model as (name, module), sorted for determinism.'''
         return sorted(
             ((name, mod) for name, mod in self._model.named_modules()
              if isinstance(mod, Engram)),
             key=lambda item: item[0],
         )
+
+    def _engram_table_bytes(self) -> int:
+        '''Bytes the Engram tables need on disk (multiplied by world size to recover the full table).'''
+        world = 1
+        try:
+            import torch.distributed as dist
+            if dist.is_available() and dist.is_initialized():
+                world = dist.get_world_size()
+        except ImportError:
+            pass
+        total = 0
+        for _, module in self._engram_modules():
+            tables = module.tables
+            shard_factor = world if getattr(module, 'is_sharded', False) else 1
+            total += tables.numel() * tables.element_size() * shard_factor
+        return total
+
+    def _sharded_checkpoint_enabled(self) -> bool:
+        '''Whether to use the per-rank table-shard checkpoint path.
+
+        Explicit ``sharded_checkpoint=True`` wins; otherwise ``auto_shard_checkpoint``
+        applies when enabled and the table size reaches ``auto_shard_threshold_bytes``.
+        '''
+        if self._config.sharded_checkpoint:
+            return True
+        if not getattr(self._config, 'auto_shard_checkpoint', True):
+            return False
+        threshold = int(getattr(self._config, 'auto_shard_threshold_bytes', 0) or 0)
+        if threshold <= 0:
+            return False
+        return self._engram_table_bytes() >= threshold
 
     # ------------------------------------------------------------ setup
     def setup(self):
@@ -341,26 +324,35 @@ class PretrainPipeline(BasicPipeline):
         self._total_steps = self._plan.total_steps
         self._plan.print_report()
 
+        if (self._sharded_checkpoint_enabled() and self._engram_modules()
+                and not any(module.is_sharded for _, module in self._engram_modules())):
+            print('[*] Note: the tables in this process are not sharded (single process or world_size=1),'
+                  'so a large-table checkpoint still gathers the full table into this process;'
+                  'with multiple processes and sharded tables it saves per-rank shards automatically.')
+
         self._build_optimizer_and_scheduler()
 
-        # 续训载荷：optimizer/scheduler 已就绪，现在真正恢复
+        # resume payload: optimizer/scheduler are ready, so restore for real now
         if self._pending_payload is not None:
             self._apply_payload(self._pending_payload)
             self._pending_payload = None
 
-        # 进程级兜底保存（SIGTERM / kill / 崩溃后的 atexit）
+        # process-level safety save (SIGTERM / kill / atexit after a crash)
         try:
             from codon.utils.lifecycle import exit_manager
             exit_manager.register(self._exit_safety_save)
         except Exception:
             pass
 
-    def _build_plan(self) -> TrainingPlan:
-        '''构建训练计划。
+        # calling setup() then train() must not re-initialise (rebuild optimizers / re-register safety save)
+        self._setup_done = True
 
-        `progressive_context=False`（默认）时，把三段式计划折叠成
-        target_context 的单阶段计划；`True` 时才启用 Foundation ->
-        Expansion_* -> Stabilization 的渐进式上下文。
+    def _build_plan(self) -> TrainingPlan:
+        '''Build the training plan.
+
+        With ``progressive_context=False`` (default) the three-stage plan collapses into
+        a single stage at target_context; ``True`` enables Foundation ->
+        Expansion_* -> Stabilization progressive context.
         '''
         cfg = self._config
         planner = ContextTrainingPlanner(
@@ -374,8 +366,8 @@ class PretrainPipeline(BasicPipeline):
         if cfg.progressive_context or len(staged.stages) <= 1:
             return staged
 
-        # 固定上下文：预算沿用 planner 的 total_tokens，batch/chunk 按
-        # target_context 重新计算（seq_len+1 是 ChunkedTokenStream 的跨度）。
+            # Fixed context: keep the planner's total_tokens budget; recompute batch/chunk from
+            # target_context (seq_len+1 is the ChunkedTokenStream span).
         seq_len = cfg.target_context
         effective_len = seq_len + 1
         batch_size = max(1, cfg.global_batch_tokens // effective_len)
@@ -445,11 +437,11 @@ class PretrainPipeline(BasicPipeline):
                 ns_steps=cfg.muon_ns_steps,
             )
         if table_params and cfg.enable_engram_optimizer:
-            # RowSparseAdam 需要稀疏 COO 梯度；直接改模块配置，避免调用方
-            # 还要记得给每个 Engram 传 sparse_grad=True。
+            # RowSparseAdam needs sparse COO gradients; mutate the module config so callers need not
+            # remember to pass sparse_grad=True to every Engram.
             for _, module in engrams:
                 module.config.sparse_grad = True
-            # RowSparseAdam 只按命中的行更新，避免 5.7B 表的稠密梯度/Adam 状态。
+            # RowSparseAdam updates only hit rows, avoiding dense gradients/Adam state for 5.7B-parameter tables.
             optimizers['engram_tables'] = RowSparseAdam(
                 table_params,
                 lr=cfg.learning_rate * cfg.engram_lr_multiplier,
@@ -465,7 +457,7 @@ class PretrainPipeline(BasicPipeline):
         self._schedulers = {}
         for name, opt in optimizers.items():
             if name == 'engram_tables' and schedule == 'constant':
-                # 只做线性 warmup，之后保持 5× 基础 LR（不退火）。
+                # Linear warmup only, then hold 5x the base LR (no decay).
                 self._schedulers[name] = torch.optim.lr_scheduler.LambdaLR(
                     opt,
                     lr_lambda=lambda step: min(
@@ -476,11 +468,11 @@ class PretrainPipeline(BasicPipeline):
                     opt, warmup_steps=warmup,
                     total_steps=self._total_steps, min_lr_ratio=cfg.min_lr_ratio,
                 )
-        # 兼容旧代码：_optimizer/_scheduler 指向 backbone。
+        # Legacy compatibility: _optimizer/_scheduler point at the backbone.
         self._optimizer = optimizers['backbone']
         self._scheduler = self._schedulers['backbone']
 
-    # ------------------------------------------------------------ 数据 / epoch
+    # ------------------------------------------------------------ data / epochs
     def _ensure_runner(self, dataset):
         if self._runner is not None and self._dataset is dataset:
             return
@@ -491,16 +483,16 @@ class PretrainPipeline(BasicPipeline):
             self._pending_runner_state = None
 
     def iterate_epochs(self, dataset):
-        '''一个 "epoch" == 跑完整张计划（默认单阶段 Fixed；progressive_context=True 时 Foundation -> Expansion_* -> Stabilization）。'''
+        '''One "epoch" == one full pass over the plan (single Fixed stage by default; Foundation -> Expansion_* -> Stabilization with progressive_context=True).'''
         self._ensure_runner(dataset)
         while True:
             yield self._runner
             self._runner = StatefulPlanRunner(self._plan, self._dataset, self._eos_id)
 
-    # ------------------------------------------------------------ 单步训练
+    # ------------------------------------------------------------ one training step
     @staticmethod
     def _default_batch_builder(batch):
-        '''默认拆包：`(stage, inputs, labels)` -> `({'input_ids': inputs}, labels)`。'''
+        '''Default unpacking: ``(stage, inputs, labels)`` -> ``({'input_ids': inputs}, labels)``.'''
         if len(batch) == 3:
             _, inputs, labels = batch
         else:
@@ -508,10 +500,10 @@ class PretrainPipeline(BasicPipeline):
         return {'input_ids': inputs}, labels
 
     def _unpack_batch(self, batch):
-        '''按 `batch_builder` 把一条 batch 拆成 `(模型 kwargs, labels)`。
+        '''Unpack one batch into ``(model kwargs, labels)`` via ``batch_builder``.
 
-        默认实现兼容纯文本的 `(stage, inputs, labels)`；多模态（图像 + 占位符索引）
-        只需传入自定义 `batch_builder`，无需改训练循环。
+        The default handles text ``(stage, inputs, labels)``; multimodal (images + placeholder indices)
+        only needs a custom ``batch_builder``, not a different training loop.
         '''
         builder = getattr(self._config, 'batch_builder', None)
         if builder is None:
@@ -520,25 +512,31 @@ class PretrainPipeline(BasicPipeline):
 
     @staticmethod
     def _to_device(value, device):
-        '''递归把 kwargs 里的张量搬到 device（见 `codon.pipeline.base.move_to_device`）。
+        '''Recursively move tensors in the kwargs to the device (see ``codon.pipeline.base.move_to_device``).
 
-        多模态的 `images` 既可能是扁平的图像列表，也可能是「每 batch 行一个子列表」，
-        压平会丢掉 batch 归属，因此这里逐层重建容器而不是 flatten。
+        Multimodal ``images`` may be a flat image list or one sub-list per batch row; flattening
+        would lose batch ownership, so containers are rebuilt level by level instead of flattened.
         '''
         return move_to_device(value, device)
 
-    def _fwd_loss_bwd(self, model_kwargs, labels):
-        '''前向 + CE/aux loss + 反向；`compile_step` 打开时整个函数会被编译。'''
-        with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16):
+    def _fwd_loss_bwd(self, model_kwargs, labels, loss_scale: float = 1.0):
+        '''Forward + CE/aux loss + backward; the whole function is compiled when ``compile_step`` is on.
+
+        ``loss_scale`` serves gradient accumulation: a micro-batch CE is the mean over its tokens, and summing
+        would amplify gradients N times (N = micro-batch count). Scaling by ``micro-batch valid tokens / batch valid tokens``
+        before backward matches the all-token mean of one big batch exactly.
+        The returned loss stays unscaled so logging can weight by token count.
+        '''
+        with torch.autocast(device_type=self.device.type, dtype=self._amp_dtype()):
             output: CausalLanguageModelOutput = self.model(**model_kwargs)
             loss = F.cross_entropy(output.logits.view(-1, output.logits.size(-1)), labels.view(-1))
             if output.aux_loss is not None:
                 loss = loss + output.aux_loss
-        loss.backward()
+        (loss * loss_scale).backward()
         return loss
 
     def _get_step_fn(self):
-        '''懒构建（首次 `train_step` 时才编译，避免 setup 阶段白等）。'''
+        '''Lazily built (compiled on the first ``train_step`` so setup does not wait).'''
         if getattr(self, '_step_fn', None) is None:
             if getattr(self._config, 'compile_step', False):
                 self._step_fn = torch.compile(
@@ -549,7 +547,7 @@ class PretrainPipeline(BasicPipeline):
         return self._step_fn
 
     def _model_accepts_document_ids(self) -> bool:
-        '''模型 forward 是否接受 `document_ids`（Engram 的文档边界）。'''
+        '''Whether model.forward accepts ``document_ids`` (Engram document boundaries).'''
         if self._accepts_doc_ids is None:
             try:
                 params = inspect.signature(self._model.forward).parameters
@@ -560,16 +558,16 @@ class PretrainPipeline(BasicPipeline):
 
     @staticmethod
     def _derive_document_ids(input_ids, eos_id):
-        '''从 EOS 位置推导文档段 id。
+        '''Derive document segment ids from EOS positions.
 
-        EOS 归属前一段，EOS 之后的第一个 token 开启新段；这样段首位置会
-        重置 Engram 的 N-gram 窗口，避免跨文档取词。
+        EOS belongs to the previous segment; the first token after EOS opens a new one, so segment starts
+        reset Engram's N-gram window and never look up across documents.
         '''
         is_eos = (input_ids == eos_id).to(torch.int64)
         return is_eos.cumsum(dim=-1) - is_eos
 
     def _add_document_ids(self, model_kwargs):
-        '''给带 Engram 的模型补 `document_ids`（仅当 forward 支持）。'''
+        '''Add ``document_ids`` for models with Engram (only when forward accepts it).'''
         if not getattr(self._config, 'derive_engram_doc_ids', True):
             return model_kwargs
         if 'document_ids' in model_kwargs:
@@ -591,7 +589,23 @@ class PretrainPipeline(BasicPipeline):
 
         for optimizer in self._optimizers.values():
             optimizer.zero_grad(set_to_none=True)
-        loss = self._get_step_fn()(model_kwargs, labels)
+
+        # ---- gradient accumulation: micro-batches along dim 0, one step after n backwards ----
+        # scale each micro-batch loss by valid tokens of the micro-batch / of the batch before backward
+        # so gradients match one big batch (otherwise they are amplified N times).
+        accum = max(1, int(getattr(self._config, 'grad_accum_steps', 1) or 1))
+        batch_size = labels.shape[0]
+        total_valid = int((labels != -100).sum().item())
+        total_loss, total_tokens = 0.0, 0
+        for chunk in split_chunk_slices(batch_size, accum):
+            chunk_kwargs = {k: slice_batch_value(v, chunk, batch_size)
+                            for k, v in model_kwargs.items()}
+            chunk_labels = labels[chunk]
+            n_tok = int((chunk_labels != -100).sum().item())
+            scale = n_tok / total_valid if total_valid > 0 else 1.0
+            loss = self._get_step_fn()(chunk_kwargs, chunk_labels, scale)
+            total_loss += float(loss.detach().float()) * n_tok
+            total_tokens += n_tok
 
         self._scale_sharded_table_grads()
 
@@ -610,14 +624,14 @@ class PretrainPipeline(BasicPipeline):
             scheduler.step()
 
         return {
-            'loss/train': float(loss.detach().float()),
+            'loss/train': total_loss / max(total_tokens, 1),
             'lr': self.current_lr,
-            # batch 首元素是 stage 时取计划里的 seq_len；自定义 batch_builder 可能不带 stage
+            # take seq_len from the plan when batch[0] is a stage; custom batch_builders may omit it
             'seq_len': float(getattr(batch[0], 'seq_len', labels.shape[-1])),
         }
 
     def _scale_sharded_table_grads(self):
-        '''让分片表梯度与 DDP 的 dense 梯度平均语义一致。'''
+        '''Match sharded table gradients to DDP's dense-gradient averaging semantics.'''
         if not self._config.ddp_table_grad_scaling:
             return
         try:
@@ -633,10 +647,10 @@ class PretrainPipeline(BasicPipeline):
                 module.prepare_sharded_grads_for_ddp()
 
     def _clip_table_grads(self, max_norm: float):
-        '''可选：单独裁剪表梯度（默认不做，只在显式配置时启用）。
+        '''Optional: clip table gradients separately (off by default, enabled explicitly).
 
-        稀疏 COO 梯度不能直接交给 ``clip_grad_norm_``，这里按 ``_values()``
-        的范数缩放；稠密表梯度走标准路径。
+        Sparse COO gradients cannot go through ``clip_grad_norm_``, so scale by the ``_values()``
+        norm; dense table gradients take the standard path.
         '''
         for _, module in self._engram_modules():
             grad = module.tables.grad
@@ -653,11 +667,11 @@ class PretrainPipeline(BasicPipeline):
     # ------------------------------------------------------------ checkpoint
     def state_payload(self):
         modules = self._engram_modules()
-        sharded = self._config.sharded_checkpoint and any(
+        sharded = self._sharded_checkpoint_enabled() and any(
             module.is_sharded for _, module in modules
         )
         if sharded:
-            # 每个 rank 只序列化自己的表分片，不做 rank0 gather。
+            # each rank serialises only its own table shard, no rank0 gather.
             engram_meta = []
             engram_shards = [
                 {'name': name, 'shard': module.checkpoint_shard()}
@@ -677,8 +691,8 @@ class PretrainPipeline(BasicPipeline):
             'schedulers': {
                 name: sched.state_dict() for name, sched in self._schedulers.items()
             },
-            # 表本体单独存：默认分片时 rank0 保存全表；sharded_checkpoint
-            # 打开时改为每个 rank 各存各的 engram_shards。
+            # tables are stored separately: rank0 holds the full table by default; with sharded_checkpoint
+            # each rank stores its own engram_shards instead.
             'engram': engram_meta,
             'runner': self._runner.state_dict() if self._runner is not None else None,
         }
@@ -690,7 +704,7 @@ class PretrainPipeline(BasicPipeline):
         return payload
 
     def load_state_payload(self, payload):
-        '''base.load_checkpoint() 在 setup() 前调用，先缓存、setup 后真正恢复。'''
+        '''base.load_checkpoint() runs before setup(), so buffer here and restore after setup.'''
         self._pending_payload = payload
         if self._setup_done:
             self._apply_payload(payload)
@@ -708,14 +722,17 @@ class PretrainPipeline(BasicPipeline):
             state = payload['model']
             table_names = set(engram_metas) | set(engram_shards)
             if table_names:
-                # 表的形状随分片（world_size）变化，不能直接 load_state_dict；
-                # 其余参数照常加载，表稍后从 engram metadata/shard 恢复。
+                # table shapes vary with sharding (world_size), so they cannot go through load_state_dict;
+                # other parameters load normally; tables are restored later from engram metadata/shard.
                 prefixes = tuple(f'{name}.tables' for name in table_names)
                 state = {
                     key: value for key, value in state.items()
                     if not key.startswith(prefixes)
                 }
             self._model.load_state_dict(state, strict=False)
+        # Restore tables independently of model state: old/trimmed checkpoints may lack model state
+        # while still carrying engram tables, so do not skip them.
+        if engram_metas or engram_shards:
             self._restore_engram_tables(engram_metas, engram_shards)
 
         optimizers = payload.get('optimizers')
@@ -724,7 +741,7 @@ class PretrainPipeline(BasicPipeline):
                 if name in self._optimizers:
                     self._optimizers[name].load_state_dict(state)
         elif payload.get('optimizer') is not None and self._optimizer is not None:
-            # 旧版 checkpoint（单优化器）。
+            # legacy checkpoint (single optimizer).
             self._optimizer.load_state_dict(payload['optimizer'])
 
         schedulers = payload.get('schedulers')
@@ -743,13 +760,13 @@ class PretrainPipeline(BasicPipeline):
 
     def _restore_engram_tables(self, engram_metas: Dict[str, Optional[dict]],
                               engram_shards: Optional[Dict[str, Optional[dict]]] = None):
-        '''从 checkpoint 恢复（分片）表。
+        '''Restore (sharded) tables from a checkpoint.
 
-        单进程：metadata 里有 rank0 保存的全表，直接 ``import_tables``。
-        多进程分片：默认只有 rank0 的 metadata 带全表，rank0 把全表 broadcast，
-        各 rank 再切自己的分片，因此 checkpoint 与 world_size 无关。
-        ``sharded_checkpoint`` 打开时每个 rank 各自保存了本地分片，直接
-        ``load_checkpoint_shard``（要求 world size 一致）。
+        Single process: metadata holds the full table saved by rank0, so ``import_tables`` directly.
+        Multi-process sharding: by default only rank0's metadata carries the full table; rank0 broadcasts it,
+        each rank slices its own shard, so checkpoints are world_size independent.
+        With ``sharded_checkpoint`` each rank saved its local shard, so load it with
+        ``load_checkpoint_shard`` (requires matching world size).
         '''
         modules = dict(self._engram_modules())
         shards = engram_shards or {}
@@ -786,11 +803,11 @@ class PretrainPipeline(BasicPipeline):
                 module.load_checkpoint_meta(meta)
 
     def _sync_engram_tables(self):
-        '''为分片保存/加载做准备：让每个 rank 的表内容一致（无 dist 时不动）。
+        '''Prepare for sharded save/load: make every rank's table contents identical (no-op without dist).
 
-        默认 checkpoint 由 rank0 写全表；若各 rank 的表在训练中被不同步地
-        加载/更新，这里用 rank0 的副本覆盖全组。单进程直接 export/import 一次，
-        用于验证取表路径可用。
+        By default rank0 writes the full table; if ranks loaded/updated tables out of sync during
+        training, overwrite the group with rank0's copy. Single process just exports/imports once,
+        validating that the export/import path works.
         '''
         modules = self._engram_modules()
         if not modules:
@@ -819,47 +836,61 @@ class PretrainPipeline(BasicPipeline):
             dist.broadcast(full, src=0)
             module.import_tables(full)
 
-    def save_checkpoint(self, path: str) -> None:
-        '''保存 checkpoint；分片时文件名追加 ``.rank{rank}`` 避免互相覆盖。
+    def save_checkpoint(self, path: str) -> str:
+        '''Save a checkpoint; with sharding the filename gains ``.rank{rank}`` so ranks do not collide.
 
-        ``sharded_checkpoint`` 路径不做任何 gather：每个 rank 只序列化自己的
-        表分片；默认路径仍由 ``checkpoint_meta()`` 在 rank0 汇成全表。
+        The ``sharded_checkpoint`` path does no gather: each rank serialises its own
+        table shard; the default path still gathers the full table on rank0 via ``checkpoint_meta()``.
+        Returns the actual written path (differs from the input when sharded) for callback bookkeeping.
         '''
-        if self._config.sharded_checkpoint:
+        if self._sharded_checkpoint_enabled():
             try:
                 import torch.distributed as dist
                 if dist.is_available() and dist.is_initialized():
                     path = f'{path}.rank{dist.get_rank()}.pt'
             except ImportError:
                 pass
-        super().save_checkpoint(path)
+        return super().save_checkpoint(path)
 
     def load_checkpoint(self, path: str, strict: bool = True) -> None:
         super().load_checkpoint(path, strict=strict)
-        self._sync_engram_tables()
 
-    # ------------------------------------------------------------ train（自动续训）
+    # ------------------------------------------------------------ train (auto-resume)
+    def _auto_resume_path(self) -> Optional[str]:
+        '''Locate a resumable last.pt (each rank has its own file in sharded mode).'''
+        base = os.path.join(self._config.ckpt_dir, 'last.pt')
+        if self._sharded_checkpoint_enabled():
+            rank = 0
+            try:
+                import torch.distributed as dist
+                if dist.is_available() and dist.is_initialized():
+                    rank = dist.get_rank()
+            except ImportError:
+                pass
+            candidate = f'{base}.rank{rank}.pt'
+            if os.path.exists(candidate):
+                return candidate
+        return base if os.path.exists(base) else None
+
     def train(
         self,
         dataset: List[Any],
         num_epochs: int = 1,
         steps_per_epoch: Optional[int] = None,
         batch_fn: Optional[Callable[[List[Any]], Iterator[Any]]] = None,
-        grad_accum_steps: int = 1,
         use_amp: bool = False,
-        max_grad_norm: Optional[float] = None,
         eval_every_epochs: Optional[int] = None,
         eval_dataset: Optional[List[Any]] = None,
         resume_from: Optional[str] = None,
     ) -> Dict[str, float]:
-        # ---- checkpoint 内化：不传 resume_from 时自动加载 last.pt ----
+        # ---- internalised checkpointing: auto-load last.pt when resume_from is absent ----
         if resume_from is None:
-            auto = os.path.join(self._config.ckpt_dir, 'last.pt')
-            if os.path.exists(auto):
+            auto = self._auto_resume_path()
+            if auto is not None:
                 resume_from = auto
                 print(f'[*] Auto-resuming from {auto}')
             else:
-                print(f'[*] No checkpoint at {auto}, starting from scratch.')
+                print(f'[*] No checkpoint at {self._config.ckpt_dir}/last.pt, starting from scratch.')
 
         if self._progress_cb is not None:
             self._progress_cb.num_epochs = num_epochs
@@ -869,43 +900,36 @@ class PretrainPipeline(BasicPipeline):
             num_epochs=num_epochs,
             steps_per_epoch=steps_per_epoch,
             batch_fn=batch_fn,
-            grad_accum_steps=grad_accum_steps,
             use_amp=use_amp,
-            max_grad_norm=max_grad_norm,
             eval_every_epochs=eval_every_epochs,
             eval_dataset=eval_dataset,
             resume_from=resume_from,
         )
 
-    # ------------------------------------------------------------ 兜底保存
-    def _exit_safety_save(self):
-        '''exit_manager 兜底：进程退出（含 SIGTERM/崩溃）时再存一次 last.pt。'''
-        try:
-            if self._optimizer is not None:
-                path = os.path.join(self._config.ckpt_dir, 'last.pt')
-                self.save_checkpoint(path)
-                print(f'[*] Exit safety checkpoint saved to {path}')
-        except Exception as e:
-            print(f'[!] Exit safety save failed: {e}')
-
-    # ------------------------------------------------------------ 评估 / 清理
+    # ------------------------------------------------------------ safety save
+    # ------------------------------------------------------------ evaluation / cleanup
     def evaluate(self, dataset=None):
         if dataset is None:
             return {}
+        was_training = self._model.training
         self._model.eval()
         total, n = 0.0, 0
-        with torch.no_grad(), torch.autocast(device_type=self.device.type, dtype=torch.bfloat16):
-            for item in dataset:
-                model_kwargs, labels = self._unpack_batch(item)
-                model_kwargs = self._add_document_ids(model_kwargs)
-                model_kwargs = {k: self._to_device(v, self.device) for k, v in model_kwargs.items()}
-                labels = labels.to(self.device)
-                output: CausalLanguageModelOutput = self.model(**model_kwargs)
-                loss = F.cross_entropy(
-                    output.logits.view(-1, output.logits.size(-1)), labels.view(-1))
-                total += float(loss) * labels.numel()
-                n += labels.numel()
-        self._model.train()
+        try:
+            with torch.no_grad(), torch.autocast(device_type=self.device.type,
+                                                 dtype=self._amp_dtype()):
+                for item in dataset:
+                    model_kwargs, labels = self._unpack_batch(item)
+                    model_kwargs = self._add_document_ids(model_kwargs)
+                    model_kwargs = {k: self._to_device(v, self.device) for k, v in model_kwargs.items()}
+                    labels = labels.to(self.device)
+                    output: CausalLanguageModelOutput = self.model(**model_kwargs)
+                    loss = F.cross_entropy(
+                        output.logits.view(-1, output.logits.size(-1)), labels.view(-1))
+                    total += float(loss) * labels.numel()
+                    n += labels.numel()
+        finally:
+            if was_training:
+                self._model.train()
         return {'loss/eval': total / max(n, 1)}
 
     def teardown(self):

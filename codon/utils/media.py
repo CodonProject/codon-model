@@ -1,28 +1,28 @@
 '''
-多模态输入的统一下载 / 解码层。
+Unified download / decoding layer for multimodal inputs.
 
-`Session` 与模型只接受已经解码好的张量（图片 `[C, H, W]` float、mel `[num_mel_bins, frames]`），
-但 `codon.utils.generate.chat` 与 `codon.utils.service.Service` 的调用方通常拿到的是文件路径、
-base64 / data URL（HTTP 请求）或 numpy / PIL 对象。本模块把这些形态统一成模型要的张量，
-并在模型没有声明该模态能力时抛出明确错误。
+`Session` and the models only accept already-decoded tensors (image `[C, H, W]` float, mel `[num_mel_bins, frames]`),
+but callers of `codon.utils.generate.chat` and `codon.utils.service.Service` usually hold file paths,
+base64 / data URLs (HTTP requests) or numpy / PIL objects. This module turns all those forms into the
+tensors the model expects, and raises a clear error when the model does not declare that modality.
 
-约定（与 `codon/res/codon.j2` 一致）：
+Conventions (consistent with `codon/res/codon.j2`):
 
     {'type': 'text',  'text': str}
     {'type': 'image', 'image': <tensor | path | data url | base64 | http url | PIL | ndarray>}
-    {'type': 'audio', 'audio': <mel tensor | .npy/.pt | wav 等波形>}
+    {'type': 'audio', 'audio': <mel tensor | .npy/.pt | wav waveform>}
     {'type': 'video', 'video': <url/path>, 'frames': [{'image': ..., 'timestamp': '0.00'}, ...],
-                      'timestamps': [...]}        # 逐帧视频复用图像塔
-    {'type': 'action',  'action':  <tensor [T, action_dim]>}     # 连续值占位符
+                      'timestamps': [...]}        # per-frame video reuses the vision tower
+    {'type': 'action',  'action':  <tensor [T, action_dim]>}     # continuous placeholders
     {'type': 'proprio', 'proprio': <tensor [T, proprio_dim]>}
     {'type': 'tactile', 'tactile': <tensor [T, tactile_dim]>}
 
-动作 / 本体感觉 / 触觉本来就是张量，本模块只做视频帧与图片 / 音频的载荷解码；
+Actions / proprioception / touch are tensors already, so this module only decodes video frames, images and audio payloads;
 `bbox` / `point` / `ref` / `grasp` / `force` / `camera` / `trajectory` / `waypoint`
-这类 grounding 块由调用方给「已格式化字符串」，模板负责包结构 token，这里不碰。
+such grounding blocks come from the caller as pre-formatted strings; the template wraps the structural tokens, not this module.
 
-OpenAI 风格的写法也能直接吃：`{'type': 'image_url', 'image_url': {'url': ...}}` 与
-`{'type': 'input_audio', 'input_audio': {'data': <base64>, 'format': 'wav'}}`。
+OpenAI-style shapes are accepted too: `{'type': 'image_url', 'image_url': {'url': ...}}` and
+`{'type': 'input_audio', 'input_audio': {'data': <base64>, 'format': 'wav'}}`.
 '''
 
 import base64
@@ -37,27 +37,27 @@ import torch
 from PIL import Image
 
 
-#: Whisper 前端的参数（与 DINOv3 / Whisper Tiny 塔的输入约定一致）
+#: Whisper frontend parameters (matching the DINOv3 / Whisper Tiny tower input conventions)
 WHISPER_SAMPLE_RATE = 16000
 WHISPER_N_FFT = 400
 WHISPER_HOP_LENGTH = 160
 WHISPER_MAX_FRAMES = 3000          # 30s
 
-#: 图片 / 音频下载上限（HTTP 或 base64），避免一个请求把内存打爆
+#: Image / audio download caps (HTTP or base64) so one request cannot blow up memory
 MAX_MEDIA_BYTES = 32 * 1024 * 1024
 
 
 class UnsupportedModalityError(ValueError):
-    '''模型没有声明该模态能力（或该模态根本没有编码塔）时抛出。'''
+    '''Raised when the model does not declare the modality capability (or has no encoder tower for it).'''
 
 
-# ---------------------------------------------------------------- 通用载荷读取
+# ---------------------------------------------------------------- generic payload reading
 
 def _read_bytes(source: Union[str, bytes, bytearray]) -> bytes:
     '''
-    str / bytes -> 原始字节。
+    str / bytes -> raw bytes.
 
-    str 支持三种写法：本地文件路径、`data:<mime>;base64,...`（或裸 base64）、http(s) URL。
+    A str may be a local file path, `data:<mime>;base64,...` (or bare base64), or an http(s) URL.
     '''
     if isinstance(source, (bytes, bytearray)):
         return bytes(source)
@@ -84,7 +84,7 @@ def _read_bytes(source: Union[str, bytes, bytearray]) -> bytes:
 
 
 def _payload_of(item: Dict[str, Any], keys: Tuple[str, ...]) -> Any:
-    '''从消息 item 里取出模态载荷（兼容 `{'image_url': {'url': ...}}` 这类嵌套写法）。'''
+    '''Extract the modality payload from a message item (accepting nested forms like `{'image_url': {'url': ...}}`).'''
     for key in keys:
         if key in item and item[key] is not None:
             value = item[key]
@@ -96,10 +96,10 @@ def _payload_of(item: Dict[str, Any], keys: Tuple[str, ...]) -> Any:
     raise ValueError(f'message item is missing any of {keys}: {item!r}')
 
 
-# ---------------------------------------------------------------- 图片
+# ---------------------------------------------------------------- images
 
 def _image_from_tensor(image: torch.Tensor) -> torch.Tensor:
-    '''张量 -> [3, H, W] float。接受 [C,H,W] / [H,W] / 单个样本的 [1,C,H,W]。'''
+    '''Tensor -> [3, H, W] float. Accepts [C,H,W] / [H,W] / a single-sample [1,C,H,W].'''
     image = image.float()
     if image.ndim == 4 and image.shape[0] == 1:
         image = image[0]
@@ -108,7 +108,7 @@ def _image_from_tensor(image: torch.Tensor) -> torch.Tensor:
     if image.ndim != 3:
         raise ValueError(f'image tensor must be [C, H, W] or [H, W], got {tuple(image.shape)}')
 
-    # HWC：最后一维是通道数、第一维不是
+    # HWC: the last dim is channels and the first dim is not
     if image.shape[0] not in (1, 3, 4) and image.shape[-1] in (1, 3, 4):
         image = image.permute(2, 0, 1)
 
@@ -126,14 +126,14 @@ def _image_from_tensor(image: torch.Tensor) -> torch.Tensor:
 
 def load_image(source: Any) -> torch.Tensor:
     '''
-    把各种图片写法统一成 `[3, H, W]` float（0..1）。
+    Normalise every image spelling into `[3, H, W]` float (0..1).
 
     Args:
-        source: torch.Tensor / numpy.ndarray / PIL.Image / bytes / 路径 / base64 / data URL /
-            http(s) URL / `{'url': ...}` 字典。
+        source: torch.Tensor / numpy.ndarray / PIL.Image / bytes / path / base64 / data URL /
+            http(s) URL / a `{'url': ...}` dict.
 
     Returns:
-        torch.Tensor: `[3, H, W]`，值域 0..1。
+        torch.Tensor: `[3, H, W]`, values in 0..1.
     '''
     if isinstance(source, torch.Tensor):
         return _image_from_tensor(source)
@@ -162,10 +162,10 @@ def load_image(source: Any) -> torch.Tensor:
     raise TypeError(f'unsupported image payload type: {type(source).__name__}')
 
 
-# ---------------------------------------------------------------- 音频
+# ---------------------------------------------------------------- audio
 
 def _as_mel(tensor: torch.Tensor, num_mel_bins: int, max_frames: int) -> torch.Tensor:
-    '''规整成 [num_mel_bins, frames]（顺手裁到 max_frames 以内）。'''
+    '''Normalise to [num_mel_bins, frames] (trimming to max_frames on the way).'''
     tensor = tensor.float()
     if tensor.ndim == 3 and tensor.shape[0] == 1:
         tensor = tensor[0]
@@ -189,10 +189,10 @@ def _waveform_to_mel(
     num_mel_bins: int,
     max_frames: int,
 ) -> torch.Tensor:
-    '''波形 -> Whisper 风格的 log-mel（Slaney mel + log10 截断）。需要 torchaudio。'''
+    '''Waveform -> Whisper-style log-mel (Slaney mel + log10 clamp). Requires torchaudio.'''
     try:
         import torchaudio
-    except ImportError as exc:                    # pragma: no cover - 取决于环境
+    except ImportError as exc:                    # pragma: no cover - depends on the environment
         raise RuntimeError(
             'waveform audio requires torchaudio; pass a precomputed mel '
             '[num_mel_bins, frames] instead'
@@ -200,7 +200,7 @@ def _waveform_to_mel(
 
     waveform = waveform.float()
     if waveform.ndim == 2:
-        waveform = waveform.mean(dim=0)           # 多声道 -> 单声道
+        waveform = waveform.mean(dim=0)           # multichannel -> mono
     if waveform.ndim != 1:
         raise ValueError(f'waveform must be 1D, got {tuple(waveform.shape)}')
 
@@ -223,9 +223,9 @@ def _waveform_to_mel(
 
 def _decode_wav_bytes(data: bytes) -> Optional[Tuple[torch.Tensor, int]]:
     '''
-    PCM wav -> ([channels, samples] float, sample_rate)，用标准库 `wave` 解码（无额外依赖）。
+    PCM wav -> ([channels, samples] float, sample_rate), decoded with the stdlib `wave` (no extra dependency).
 
-    不是 wav / 不支持的位宽时返回 None，由调用方继续尝试其它解码器。
+    Returns None for non-wav / unsupported bit widths so the caller can try other decoders.
     '''
     try:
         with wave.open(io.BytesIO(data), 'rb') as handle:
@@ -257,10 +257,10 @@ def _decode_wav_bytes(data: bytes) -> Optional[Tuple[torch.Tensor, int]]:
 
 
 def _bytes_to_audio_tensor(data: bytes) -> Tuple[torch.Tensor, int]:
-    '''字节 -> (张量, 采样率)。
+    '''bytes -> (tensor, sample_rate).
 
-    依次尝试：mel 数组（.npy / .pt）-> PCM wav（标准库）-> 其它容器（torchaudio）。
-    mel 数组返回的采样率为 0，表示「已经是 mel，不需要再转」。
+    Tries in order: mel array (.npy / .pt) -> PCM wav (stdlib) -> other containers (torchaudio).
+    Mel arrays return sample_rate 0, meaning "already mel, no conversion needed".
     '''
     try:
         array = np.load(io.BytesIO(data), allow_pickle=False)
@@ -281,7 +281,7 @@ def _bytes_to_audio_tensor(data: bytes) -> Tuple[torch.Tensor, int]:
 
     try:
         import torchaudio
-    except ImportError as exc:                    # pragma: no cover - 取决于环境
+    except ImportError as exc:                    # pragma: no cover - depends on the environment
         raise RuntimeError(
             'audio payload is neither a .npy / .pt mel nor a PCM wav and torchaudio '
             'is unavailable; pass a precomputed mel [num_mel_bins, frames] instead'
@@ -299,20 +299,20 @@ def load_mel(
     max_frames: int = WHISPER_MAX_FRAMES,
 ) -> torch.Tensor:
     '''
-    把各种音频写法统一成 `[num_mel_bins, frames]` 的 mel 谱。
+    Normalise every audio spelling into a `[num_mel_bins, frames]` mel spectrogram.
 
-    支持：mel 张量 / numpy 数组（2D，或 `[1, bins, frames]`）、`.npy` / `.pt` 路径或字节、
-    base64 / data URL、`{'data': ..., 'format': ...}`，以及波形（wav 等，需要 torchaudio）
-    —— 波形会按 Whisper 前端（16k / n_fft 400 / hop 160 / Slaney mel / log10）转成 mel。
+    Supports: mel tensors / numpy arrays (2D, or `[1, bins, frames]`), `.npy` / `.pt` paths or bytes,
+    base64 / data URLs, `{'data': ..., 'format': ...}`, and waveforms (wav etc., needs torchaudio)
+    - waveforms go through the Whisper frontend (16k / n_fft 400 / hop 160 / Slaney mel / log10).
 
     Args:
-        source: 上述任意形态。
-        num_mel_bins: mel 维数，需与音频塔一致（Whisper Tiny 是 80）。
-        sample_rate: 波形载荷的采样率（仅在无法从容器里读到采样率时作为兜底）。
-        max_frames: 最多保留的 mel 帧数（Whisper 位置编码上限 1500 -> 3000 帧 / 30s）。
+        source: any of the forms above.
+        num_mel_bins: mel dimension, must match the audio tower (80 for Whisper Tiny).
+        sample_rate: sample rate of waveform payloads (fallback when the container carries none).
+        max_frames: maximum mel frames to keep (Whisper positional limit 1500 -> 3000 frames / 30s).
 
     Returns:
-        torch.Tensor: `[num_mel_bins, frames]`。
+        torch.Tensor: `[num_mel_bins, frames]`.
     '''
     if isinstance(source, torch.Tensor):
         return _as_mel(source, num_mel_bins, max_frames)
@@ -327,20 +327,20 @@ def load_mel(
         )
 
     if isinstance(source, (bytes, bytearray, str)):
-        # 路径 / base64 / data URL / http(s) 都先变成字节，再按内容判定是 mel 还是波形
+        # path / base64 / data URL / http(s) all become bytes first, then the content decides mel vs waveform
         data = _read_bytes(source)
         tensor, rate = _bytes_to_audio_tensor(data)
-        if rate == 0:                              # mel 数组
+        if rate == 0:                              # mel array
             return _as_mel(tensor, num_mel_bins, max_frames)
         return _waveform_to_mel(tensor, rate, num_mel_bins, max_frames)
 
     raise TypeError(f'unsupported audio payload type: {type(source).__name__}')
 
 
-# ---------------------------------------------------------------- 模型能力 / 会话参数
+# ---------------------------------------------------------------- model capability / session params
 
 def model_modalities(model: Any) -> Dict[str, bool]:
-    '''模型声明的模态能力（`supports_image` / `supports_audio` / `supports_video` / `supports_thinking` / `supports_tool`）。'''
+    '''Modality capabilities declared by the model (`supports_image` / `supports_audio` / `supports_video` / `supports_thinking` / `supports_tool`).'''
     capabilities: Dict[str, bool] = {}
     for name in ('image', 'audio', 'video', 'thinking', 'tool'):
         value = getattr(model, f'supports_{name}', False)
@@ -350,10 +350,10 @@ def model_modalities(model: Any) -> Dict[str, bool]:
 
 def modal_config(model: Any) -> Tuple[int, int, int]:
     '''
-    从模型上读多模态占位符需要的参数（纯文本模型退回默认值）。
+    Read the multimodal placeholder parameters from a model (text-only models fall back to defaults).
 
     Returns:
-        Tuple[int, int, int]: `(image_patch_size, audio_pool_stride, audio_num_mel_bins)`。
+        Tuple[int, int, int]: `(image_patch_size, audio_pool_stride, audio_num_mel_bins)`.
     '''
     def resolve(name: str, default: int) -> int:
         value = getattr(model, name, None)
@@ -367,7 +367,7 @@ def modal_config(model: Any) -> Tuple[int, int, int]:
 
 
 def _media_kind(item: Dict[str, Any]) -> Optional[str]:
-    '''消息 item 属于哪种模态：'text' / 'image' / 'audio' / 'video' / None。'''
+    '''Which modality a message item belongs to: 'text' / 'image' / 'audio' / 'video' / None.'''
     item_type = str(item.get('type', '')).lower()
     if item_type in ('image', 'image_url') or 'image_url' in item or 'image' in item:
         return 'image'
@@ -379,7 +379,7 @@ def _media_kind(item: Dict[str, Any]) -> Optional[str]:
 
 
 def has_media(messages: List[Dict[str, Any]]) -> Tuple[bool, bool, bool]:
-    '''消息里是否带了图片 / 音频 / 视频。'''
+    '''Whether the message carries images / audio / video.'''
     found = [False, False, False]
     for message in messages:
         content = message.get('content')
@@ -399,7 +399,7 @@ def has_media(messages: List[Dict[str, Any]]) -> Tuple[bool, bool, bool]:
 
 
 def has_video_frames(messages: List[Dict[str, Any]]) -> bool:
-    '''消息里是否有「逐帧视频」（带 frames 的 video item）—— 逐帧视频复用图像塔。'''
+    '''Whether the message holds per-frame video (a video item with frames) - such video reuses the vision tower.'''
     for message in messages:
         content = message.get('content')
         if not isinstance(content, list):
@@ -413,7 +413,7 @@ def has_video_frames(messages: List[Dict[str, Any]]) -> bool:
 
 
 def _normalize_frames(frames: List[Any]) -> List[Any]:
-    '''逐帧视频的帧载荷解码成 `{'image': 张量, 'timestamp': ...}`（已经是张量的帧原样保留）。'''
+    '''Decode per-frame video payloads into `{'image': tensor, 'timestamp': ...}` (frames already tensors pass through).'''
     normalized: List[Any] = []
     for frame in frames:
         if isinstance(frame, torch.Tensor):
@@ -433,7 +433,7 @@ def _normalize_frames(frames: List[Any]) -> List[Any]:
 
         rebuilt = dict(frame)
         rebuilt['image'] = payload if isinstance(payload, torch.Tensor) else load_image(payload)
-        # 帧内的 'image_url' 只是为了兼容输入写法，统一收敛到 'image'
+        # a frame's 'image_url' exists only to accept that input spelling; normalise to 'image'
         rebuilt.pop('image_url', None)
         normalized.append(rebuilt)
     return normalized
@@ -450,15 +450,15 @@ def normalize_messages(
     max_frames: int = WHISPER_MAX_FRAMES,
 ) -> List[Dict[str, Any]]:
     '''
-    把消息里的媒体载荷解码成张量，并校验模型是否声明了对应能力。
+    Decode the media payloads in a message into tensors and verify the model declares the matching capability.
 
-    返回的消息仍是 `Session.add_message` 吃的格式（`{'type': 'image', 'image': tensor}` /
-    `{'type': 'audio', 'audio': mel}`），文本与其它字段原样保留。
-    已经解码好的张量会原样传下去（可重复调用）。
+    The returned message keeps the shape `Session.add_message` consumes (`{'type': 'image', 'image': tensor}` /
+    `{'type': 'audio', 'audio': mel}`); text and other fields pass through untouched.
+    Already-decoded tensors are forwarded as-is (calling repeatedly is safe).
 
     Raises:
-        UnsupportedModalityError: 消息带了某模态，但模型没有声明该能力（或视频根本没有塔）。
-        ValueError / TypeError: 载荷无法解码。
+        UnsupportedModalityError: the message carries a modality the model does not declare (or video has no tower).
+        ValueError / TypeError: the payload cannot be decoded.
     '''
     normalized: List[Dict[str, Any]] = []
 
@@ -502,7 +502,7 @@ def normalize_messages(
             elif kind == 'video':
                 frames = item.get('frames')
                 if frames:
-                    # 逐帧视频复用图像塔：帧解码成图像张量，Session 按帧顺序塞进 images
+                    # per-frame video reuses the vision tower: frames decode to image tensors, Session appends them in frame order
                     if not image_capab:
                         raise UnsupportedModalityError(
                             'video frames reuse the image tower, but this model does not '

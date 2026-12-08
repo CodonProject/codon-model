@@ -7,16 +7,16 @@ from .config import MotifChordConfig
 
 class MotifChordVectorProjector(BasicModel):
     '''
-    连续向量模态（动作 / 本体感觉 / 触觉）→ model_dim 的逐行投影塔。
+    Row-wise projection tower from continuous-vector modalities (action / proprioception / touch) to model_dim.
 
-    与视觉 / 音频塔的差别：这里没有可冻结的编码器，调用方给的张量本身就是特征
-    （`[T, in_features]`，或 `[in_features]` 表示单步）。逐行线性投影之后写到
-    codon.j2 的占位符位置，因此**输出行数与输入行数一一对应** —— Session 侧
-    `_expand_vector_blocks` 就是按同一个行数展开 `<|action_pad|>` 的。
+    Difference from the vision / audio towers: there is no frozen encoder here, because the tensor the caller passes is the feature
+    itself (`[T, in_features]`, or `[in_features]` for a single step). After the row-wise linear projection it is written to
+    the placeholder positions of codon.j2, so **the number of output rows matches the number of input rows one-to-one** -- Session's
+    `_expand_vector_blocks` expands `<|action_pad|>` by that same row count.
 
-    形状约定：`MotifChord._inject_modality` 会对每个输入做 `item.unsqueeze(0)`，
-    再 `squeeze(0)` 取回 `[N, model_dim]`，所以本塔必须返回 `[1, N, model_dim]`
-    （与视觉塔返回 `[1, num_patches, dim]` 一致）。
+    Shape convention: `MotifChord._inject_modality` calls `item.unsqueeze(0)` on every input,
+    then `squeeze(0)` to get back `[N, model_dim]`, so this tower must return `[1, N, model_dim]`
+    (consistent with the vision tower returning `[1, num_patches, dim]`).
     '''
 
     def __init__(self, config: MotifChordConfig, in_features: int):

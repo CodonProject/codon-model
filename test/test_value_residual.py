@@ -1,9 +1,9 @@
 '''
-Value Residual（ResFormer，arXiv:2410.17897）Phase 1 测试。
+Phase 1 tests for Value Residual (ResFormer, arXiv:2410.17897).
 
-覆盖：λ 门数学、按 value 几何分族、单层/族首层与关闭时逐位一致、
-λ1=0,λ2=1 退化为恒等、identity 确实改变第二层、三类 attention 的
-prefill vs 逐 token decode（含 cache）、梯度、以及 MotifChord 端到端接线。
+Covered: the lambda-gate maths, family grouping by value geometry, bit-exact agreement of single layers / family heads with the disabled path,
+degradation to identity at lambda1=0, lambda2=1, identity really changing the second layer, and for all three attention kinds
+prefill vs token-by-token decode (with cache), gradients, and the end-to-end MotifChord wiring.
 '''
 import os
 import sys
@@ -50,7 +50,7 @@ def _cfg(**kw) -> MotifChordConfig:
 
 
 def _build_blocks(kind: str, n: int, mode: str) -> list:
-    '''直接建 n 个同类 attention block（GDN / KDA / GQA）。'''
+    '''Build n attention blocks of one kind directly (GDN / KDA / GQA).'''
     blocks = []
     for _ in range(n):
         if kind == 'gdn':
@@ -71,7 +71,7 @@ def _build_blocks(kind: str, n: int, mode: str) -> list:
 
 
 def _build_layers(layer_types, mode: str) -> list:
-    '''建 n 个 HybridDecoder（改 ModelCache / 端到端接线用）。'''
+    '''Build n HybridDecoders (used to patch ModelCache / for the end-to-end wiring).'''
     cfg = _cfg(value_residual=mode)
     return [HybridDecoder(cfg, layer_type=t, idx=i) for i, t in enumerate(layer_types)]
 
@@ -95,7 +95,7 @@ def _run_layers(layers, x, state, caches=None):
 
 
 def _copy_weights(dst, src):
-    '''只覆盖共享参数（λ 门等 dst 独有项保持初始化值）。'''
+    '''Copy only the shared parameters (dst-only items such as the lambda gates keep their initial values).'''
     dst.load_state_dict(src.state_dict(), strict=False)
 
 
@@ -113,7 +113,7 @@ class TestValueResidualGate(unittest.TestCase):
         v2 = torch.randn(B, NUM_HEADS, L, DK)
 
         out1 = gate(v1, state)
-        self.assertIs(out1, v1, '族首层必须原样返回 value')
+        self.assertIs(out1, v1, 'the family head must return value unchanged')
         self.assertEqual(len(state), 1)
 
         out2 = gate(v2, state)
@@ -142,7 +142,7 @@ class TestValueResidualGate(unittest.TestCase):
 
         for name in ('lambda_first', 'lambda_current'):
             grad = getattr(gate, name).grad
-            self.assertIsNotNone(grad, f'{name} 没有梯度')
+            self.assertIsNotNone(grad, f'{name} has no gradient')
             self.assertTrue(torch.isfinite(grad).all())
 
     def test_constant_has_no_grad_params(self):
@@ -154,14 +154,14 @@ class TestValueResidualGate(unittest.TestCase):
         self.assertEqual(out.requires_grad, False)
 
     def test_family_split_by_geometry(self):
-        '''GDN [B,4,L,8] 与 GQA [B,2,L,8] 不同族，互不污染。'''
+        '''GDN [B,4,L,8] and GQA [B,2,L,8] are different families and do not pollute each other.'''
         state = ValueResidualState()
         gate = ValueResidualGate('identity')
         v_gdn = torch.randn(B, NUM_HEADS, L, DK)
         v_gqa = torch.randn(B, NUM_KV_HEADS, L, DK)
 
         self.assertIs(gate(v_gdn, state), v_gdn)
-        self.assertIs(gate(v_gqa, state), v_gqa, '不同 value 几何必须各自登记 V_1')
+        self.assertIs(gate(v_gqa, state), v_gqa, 'different value geometries must each register their own V_1')
         self.assertEqual(len(state), 2)
 
         mixed = gate(torch.randn(B, NUM_HEADS, L, DK), state)
@@ -196,7 +196,7 @@ class TestValueResidualAttention(unittest.TestCase):
                 self.assertIsNone(block.v_res)
 
     def test_single_layer_matches_disabled(self):
-        '''族首层没有 V_1 → 必须与 value_residual='none' 完全一致。'''
+        '''No V_1 at the family head -> must match value_residual='none' exactly.'''
         for kind in ('gdn', 'kda', 'gqa'):
             with self.subTest(kind=kind):
                 torch.manual_seed(0)
@@ -210,7 +210,7 @@ class TestValueResidualAttention(unittest.TestCase):
                 self.assertTrue(torch.allclose(out_base, out_vr, atol=1e-6))
 
     def test_lambda_zero_matches_disabled(self):
-        '''λ1=0 且 λ2=1 时 V' = V，两层栈必须与关闭时一致。'''
+        '''With lambda1=0 and lambda2=1, V' = V, so the two-layer stack must match the disabled path.'''
         for kind in ('gdn', 'kda', 'gqa'):
             with self.subTest(kind=kind):
                 torch.manual_seed(1)
@@ -226,14 +226,14 @@ class TestValueResidualAttention(unittest.TestCase):
                 self.assertTrue(torch.allclose(out_base, out_vr, atol=1e-6))
 
     def test_mix_actually_changes_second_layer(self):
-        '''非空洞性检查：identity 模式确实改变了第二层输出。'''
+        '''Non-vacuity check: identity mode really changes the second layer's output.'''
         torch.manual_seed(2)
         x = torch.randn(B, L, HID, device=self.device)
         blocks = [b.to(self.device).eval() for b in _build_blocks('gdn', 2, 'identity')]
 
         out_mix = _run_blocks(blocks, x, ValueResidualState())
 
-        # 把 λ 门改成恒等（λ1=0, λ2=1）后，输出必须回到「关闭」行为
+        # With the lambda gate set to identity (lambda1=0, lambda2=1) the output must return to the "disabled" behaviour
         for b in blocks:
             _set_lambda(b, first=0.0, current=1.0)
         out_pass = _run_blocks(blocks, x, ValueResidualState())
@@ -241,7 +241,7 @@ class TestValueResidualAttention(unittest.TestCase):
         self.assertFalse(torch.allclose(out_mix, out_pass, atol=1e-6))
 
     def test_prefill_vs_token_by_token(self):
-        '''开启 value residual 后，prefill 与逐 token decode 必须一致。'''
+        '''With value residual enabled, prefill and token-by-token decode must agree.'''
         for kind, seq in (('gdn', 70), ('kda', 37), ('gqa', 24)):
             with self.subTest(kind=kind):
                 torch.manual_seed(3)
@@ -267,18 +267,18 @@ class TestValueResidualAttention(unittest.TestCase):
         out = _run_blocks(blocks, x, ValueResidualState())
         out.pow(2).mean().backward()
 
-        # 族首层不参与混合 → 它的 λ 拿不到梯度；其后的层必须收到 λ 梯度
+        # The family head takes no part in the mix -> its lambda gets no gradient; later layers must receive one
         self.assertIsNone(blocks[0].v_res.lambda_first.grad)
         for b in blocks[1:]:
             for name in ('lambda_first', 'lambda_current'):
                 grad = getattr(b.v_res, name).grad
-                self.assertIsNotNone(grad, f'{name} 没有梯度')
+                self.assertIsNotNone(grad, f'{name} has no gradient')
                 self.assertTrue(torch.isfinite(grad).all())
 
 
 class TestValueResidualModel(unittest.TestCase):
     def test_decoder_threads_state(self):
-        '''HybridDecoder 两个类型都接受并消费 value_residual_state。'''
+        '''HybridDecoder accepts and consumes value_residual_state for both layer types.'''
         torch.manual_seed(5)
         x = torch.randn(B, L, HID)
         for layer_type, family in (('gdn', (NUM_HEADS, DK)), ('gqa', (NUM_KV_HEADS, DK))):
@@ -291,10 +291,10 @@ class TestValueResidualModel(unittest.TestCase):
                 self.assertEqual(tuple(out.shape), (B, L, HID))
                 self.assertEqual(len(state), 1)
                 self.assertIn(family, state.store,
-                              f'{layer_type} 登记的族 key 应为 {family}')
+                              f'{layer_type} should register the family key {family}')
 
     def test_hybrid_stack_registers_both_families(self):
-        '''[gqa, gdn, gdn] 混合栈：只登记 2 个族，GDN 的 V_1 是第一个 GDN 层。'''
+        '''[gqa, gdn, gdn] mixed stack: only 2 families are registered and the GDN V_1 is the first GDN layer.'''
         torch.manual_seed(6)
         x = torch.randn(B, L, HID)
         layers = _build_layers(['gqa', 'gdn', 'gdn'], 'identity')
@@ -308,12 +308,12 @@ class TestValueResidualModel(unittest.TestCase):
         self.assertEqual(set(state.store), {(NUM_HEADS, DK), (NUM_KV_HEADS, DK)})
 
     def test_motif_chord_forward_and_cache(self):
-        '''端到端：MotifChord 建 state、逐层透传、prefill 与 decode 对齐。'''
+        '''End to end: MotifChord builds the state, passes it layer by layer, and prefill aligns with decode.'''
         model = _build_model(value_residual='identity')
         model.eval()
 
         for layer in model.decoder:
-            self.assertIsNotNone(layer.attn.v_res, '每一层都应挂 λ 门')
+            self.assertIsNotNone(layer.attn.v_res, 'every layer should carry a lambda gate')
 
         torch.manual_seed(7)
         ids = torch.randint(0, 64, (1, 10))
@@ -339,7 +339,7 @@ class TestValueResidualModel(unittest.TestCase):
 
 
 class _NoopProjector(nn.Module):
-    '''MotifChord 端到端测试用：跳过重量级视觉 / 音频编码器。'''
+    '''For the MotifChord end-to-end tests: skip the heavyweight vision / audio encoders.'''
 
     def __init__(self, *args, **kwargs):
         super().__init__()

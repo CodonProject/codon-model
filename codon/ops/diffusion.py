@@ -28,7 +28,7 @@ if HAS_TRITON:
 
         batch_idx = row_idx // Seq
         col_offsets = tl.arange(0, BLOCK_N)
-        safe_offsets = tl.where(col_offsets < N, col_offsets, 0)   # 保证偏移在 [0, N-1]
+        safe_offsets = tl.where(col_offsets < N, col_offsets, 0)   # keep the offsets in [0, N-1]
 
         x_ptrs = X_ptr + row_idx * stride_x_m + safe_offsets * stride_x_n
         alpha_ptrs = Alpha_ptr + batch_idx * stride_alpha_b + safe_offsets * stride_alpha_n
@@ -54,9 +54,9 @@ if HAS_TRITON:
 
 def fused_rms_norm_modulation(x, norm_layer, alpha, beta, use_triton=True):
     """
-    融合 RMSNorm 与 Modulation，alpha/beta 形状为 (B, Dim)
+    Fused RMSNorm with Modulation; alpha/beta have shape (B, Dim)
     """
-    # 回退条件：禁用 Triton / 无 Triton / 非 CUDA / ONNX 导出
+    # Fallback conditions: Triton disabled / missing / not CUDA / ONNX export
     if not use_triton or not HAS_TRITON or not x.is_cuda or torch.onnx.is_in_onnx_export():
         x_norm = norm_layer(x)
         return x_norm * alpha.unsqueeze(1) + beta.unsqueeze(1)
@@ -64,7 +64,7 @@ def fused_rms_norm_modulation(x, norm_layer, alpha, beta, use_triton=True):
     B, Seq, Dim = x.shape
     x = x.contiguous()
 
-    # 获取 weight 和 eps
+    # Fetch the weight and eps
     weight = norm_layer.weight if hasattr(norm_layer, 'weight') and norm_layer.weight is not None else torch.ones(Dim, device=x.device, dtype=x.dtype)
     eps = float(norm_layer.eps) if hasattr(norm_layer, 'eps') and norm_layer.eps is not None else 1e-5
 
@@ -73,7 +73,7 @@ def fused_rms_norm_modulation(x, norm_layer, alpha, beta, use_triton=True):
     out = torch.empty_like(x)
 
     BLOCK_N = triton.next_power_of_2(N)
-    if BLOCK_N > 8192:   # 超大维度回退
+    if BLOCK_N > 8192:   # fallback for very large dimensions
         x_norm = norm_layer(x)
         return x_norm * alpha.unsqueeze(1) + beta.unsqueeze(1)
 
@@ -82,10 +82,10 @@ def fused_rms_norm_modulation(x, norm_layer, alpha, beta, use_triton=True):
         x, weight, alpha, beta, out,
         x.stride(0), x.stride(1),
         weight.stride(0),
-        alpha.stride(0), alpha.stride(1),   # alpha 原本就是 (B, Dim)
+        alpha.stride(0), alpha.stride(1),   # alpha is already (B, Dim)
         beta.stride(0), beta.stride(1),
         out.stride(0), out.stride(1),
-        M, N, Seq,                         # 多传 Seq
+        M, N, Seq,                         # Seq is passed separately
         eps,
         BLOCK_N=BLOCK_N,
     )

@@ -14,7 +14,9 @@ from tqdm import tqdm
 
 def run_sanity_check(model_instance, tokenizer, device, eos_id, step, prompt_text='The') -> str:
     tqdm.write(f'\n[*] Interface (Step {step})...')
+    was_training = model_instance.training
     model_instance.eval()
+    generated_text = ''
     with torch.no_grad():
         try:
             if hasattr(tokenizer.fast_tokenizer, 'encode'):
@@ -39,7 +41,9 @@ def run_sanity_check(model_instance, tokenizer, device, eos_id, step, prompt_tex
         except Exception as e:
             tqdm.write(f'[!] Failed: {e}\n')
         finally:
-            model_instance.train()
+            # Restore only if it was training before, so an externally eval-ing model is not switched back to train.
+            if was_training:
+                model_instance.train()
 
         return generated_text
 
@@ -69,9 +73,9 @@ def run_chat_turn(
         tokenizer (PackedTokenizer): The packed tokenizer with chat template.
         device (torch.device | str): Target device for the prompt tensor.
         step (int): Current training step, for log prefix.
-        user_prompt (str | list): 文本，或 codon.j2 风格的多模态内容列表
-            （`{'type': 'image', 'image': <张量 / 路径 / base64>}` / `{'type': 'audio', 'audio': mel}`）；
-            媒体载荷由 `codon.utils.media` 解码，模型没声明该模态能力时抛 UnsupportedModalityError。
+        user_prompt (str | list): text, or a codon.j2 style multimodal content list
+            (`{'type': 'image', 'image': <tensor / path / base64>}` / `{'type': 'audio', 'audio': mel}`);
+            media payloads are decoded by `codon.utils.media`, and a model without that modality capability raises UnsupportedModalityError.
         system_prompt (str): System persona/instruction.
         max_new_tokens (int): Generation budget.
         temperature (float): Sampling temperature.
@@ -86,7 +90,7 @@ def run_chat_turn(
     was_training = model_instance.training
     try:
         # Build the prompt via Session so the chat template is faithfully reproduced.
-        # 多模态占位符参数（patch 尺寸 / 音频池化步长 / mel 维数）按模型推导。
+        # Modality placeholder parameters (patch size / audio pooling stride / mel bins) are derived from the model.
         patch_size, audio_pool_stride, num_mel_bins = modal_config(model_instance)
         capabilities = model_modalities(model_instance)
 
@@ -116,7 +120,7 @@ def run_chat_turn(
         prompt_tensor = tensors['input_ids']
         prompt_len = int(prompt_tensor.shape[1])
 
-        # 模态只在 prefill 注入；模型没声明能力时 normalize_messages 已经拦下。
+        # Modalities are injected at prefill only; normalize_messages has already rejected them when the model lacks the capability.
         modal_kwargs = {}
         if len(tensors['images']) > 0:
             modal_kwargs['images'] = tensors['images']
@@ -132,11 +136,11 @@ def run_chat_turn(
         if modal_kwargs:
             modal_kwargs['mask'] = tensors['attention_mask']
 
-        # 特殊 token 按逻辑名解析：A1 的 [im_end] 与 A2/chord 的 <|im_end|> 都能取到
+        # Special tokens are resolved by logical name: both A1's [im_end] and A2/chord's <|im_end|> can be found
         eos_id = session.token_id(eos_token)
 
         sampler = None
-        if top_k is not None:   # CausalLanguageModel.generate 无 top_k 参数，改用 sampler
+        if top_k is not None:   # CausalLanguageModel.generate has no top_k argument, use the sampler instead
             from codon.model.sampler import Sampler
             sampler = Sampler(temperature=temperature, top_k=top_k)
         with torch.no_grad():

@@ -1,21 +1,21 @@
 '''
-Gated DeltaNet 算子集。
+Gated DeltaNet operator set.
 
-三个实现，数值等价（float32 下 err < 1e-6）：
-  - recurrent_gated_delta_rule：逐 token 递推（decode）
-  - chunk_gated_delta_rule：chunk-wise 并行（训练 / prefill，纯 torch）
-  - chunk_gated_delta_rule_triton：同一实现的历史入口（见下）
+Three implementations, numerically equivalent (err < 1e-6 in float32):
+  - recurrent_gated_delta_rule: token-by-token recurrence (decode)
+  - chunk_gated_delta_rule: chunk-wise parallel (training / prefill, pure torch)
+  - chunk_gated_delta_rule_triton: historical entry point of the same implementation (see below)
 
-跨块状态递推 S_{i+1} = A_tilde_i @ S_i + B_tilde_i 是一阶线性递归（序列依赖）。
-旧版用 python for 循环逐块推进，每块要发 4~5 个 kernel；本机（Windows/WDDM）
-单次 kernel launch ≈ 320 us，L=2048 时仅这一圈循环就要 70 ms。现在改成
-`linalg.linear_recurrence_scan` 的并行前缀 scan（log2(N) 轮批量 matmul），
-整个 chunk 算子在 L=512 上从 27.8 ms 降到 ~5 ms。
+The cross-chunk state recurrence S_{i+1} = A_tilde_i @ S_i + B_tilde_i is a first-order linear recurrence (sequence dependent).
+The old version advanced one chunk at a time in a python for loop, firing 4~5 kernels per chunk; on this machine
+(Windows/WDDM) a single kernel launch costs ~320 us, so at L=2048 that loop alone took 70 ms. It now goes through
+the parallel prefix scan of `linalg.linear_recurrence_scan` (log2(N) rounds of batched matmul), which brought
+the whole chunk operator from 27.8 ms down to ~5 ms at L=512.
 
-`chunk_gated_delta_rule_triton` 不再单独实现：早先的 Triton kernel 把跨迭代
-`tl.dot` 的累加变量降到 tf32，精度退化（见 git 历史里的 _s_scan 注释），
-而纯 torch 的并行 scan 已经把这一步的 kernel 数压到很少，所以两者共用一条路径。
-保留这个名字只是为了让既有 import 继续可用。
+Since then `chunk_gated_delta_rule_triton` is no longer a separate implementation: the old Triton kernel down-cast the
+accumulator of the cross-iteration `tl.dot` to tf32, which degraded accuracy (see the _s_scan notes in git history),
+while the pure-torch parallel scan already reduced the kernel count of this step to very few, so both share one path.
+This name is only kept so that existing imports keep working.
 '''
 import torch
 import torch.nn.functional as F
@@ -31,11 +31,11 @@ except Exception:
 
 
 # ============================================================
-# 逐 token 递推（解码用）
+# Token-by-token recurrence (for decoding)
 # ============================================================
 def recurrent_gated_delta_rule(q, k, v, beta, g, S=None):
     """
-    逐 token 递推（解码用）。
+    Token-by-token recurrence (for decoding).
     q,k: (B,H,L,Dk)  v: (B,H,L,Dv)  beta,g: (B,H,L)  g = log(alpha) <= 0
     S: (B,H,Dk,Dv)
     """
@@ -45,10 +45,10 @@ def recurrent_gated_delta_rule(q, k, v, beta, g, S=None):
         S = q.new_zeros(B, H, Dk, Dv)
     outs = []
     for t in range(L):
-        S = S * g[:, :, t].exp()[..., None, None]                       # 遗忘
+        S = S * g[:, :, t].exp()[..., None, None]                       # forget
         kt, vt = k[:, :, t], v[:, :, t]
         bt = beta[:, :, t, None]
-        v_old = (kt.unsqueeze(-2) @ S).squeeze(-2)                      # 读出旧值 k^T S
+        v_old = (kt.unsqueeze(-2) @ S).squeeze(-2)                      # read out the old value k^T S
         delta = bt * (vt - v_old)                                       # delta rule
         S = S + kt.unsqueeze(-1) * delta.unsqueeze(-2)
         outs.append((q[:, :, t].unsqueeze(-2) @ S).squeeze(-2))
@@ -56,10 +56,10 @@ def recurrent_gated_delta_rule(q, k, v, beta, g, S=None):
 
 
 # ============================================================
-# Chunk-wise 并行（训练 / prefill 用）
+# Chunk-wise parallel (for training / prefill)
 # ============================================================
 def _chunk_gated_delta_rule(q, k, v, beta, g, S=None, chunk_size=64):
-    '''chunk 版的公共实现（fp32 计算，输出回落输入 dtype）。'''
+    '''Common implementation of the chunk version (computed in fp32, output cast back to the input dtype).'''
     orig_dtype = q.dtype
     if orig_dtype != torch.float32:
         q, k, v, beta, g = (t.float() for t in (q, k, v, beta, g))
@@ -78,7 +78,7 @@ def _chunk_gated_delta_rule(q, k, v, beta, g, S=None, chunk_size=64):
     k_beta = k * beta[..., None]
     q, k, v_beta, k_beta = (t.reshape(B, H, N, C, -1) for t in (q, k, v_beta, k_beta))
     v = v.reshape(B, H, N, C, Dv)
-    g = g.reshape(B, H, N, C).cumsum(-1)                                # 块内累计 log-decay γ
+    g = g.reshape(B, H, N, C).cumsum(-1)                                # cumulative in-chunk log-decay gamma
 
     dev = q.device
     tril = torch.tril(torch.ones(C, C, dtype=torch.bool, device=dev))
@@ -86,11 +86,11 @@ def _chunk_gated_delta_rule(q, k, v, beta, g, S=None, chunk_size=64):
     eye_c = torch.eye(C, device=dev)
     eye_k = torch.eye(Dk, device=dev)
 
-    # D_ij = exp(γ_i - γ_j) (i>=j)，上三角为 0；[B,H,N,C,C] 很小，一次算完
+    # D_ij = exp(gamma_i - gamma_j) (i>=j), upper triangle is 0; [B,H,N,C,C] is small, done in one shot
     decay_mask = (g[..., :, None] - g[..., None, :]).masked_fill(~tril, float("-inf")).exp()
 
-    # ---- 块内 WY：一次三角求解同时解出 W / U ----
-    # A 严格下三角（nilpotent），M = I - A 单位下三角；右端按通道拼接后一次解出
+    # ---- in-chunk WY: a single triangular solve yields both W / U ----
+    # A is strictly lower-triangular (nilpotent), M = I - A is unit lower-triangular; concatenate the right-hand sides by channel and solve once
     A = -(k_beta @ k.transpose(-1, -2)) * decay_mask
     A = A.masked_fill(~strict_tril, 0.0)
     M = eye_c - A
@@ -98,7 +98,7 @@ def _chunk_gated_delta_rule(q, k, v, beta, g, S=None, chunk_size=64):
     WU = solve_unit_lower(M, rhs)
     W, U = WU[..., :Dk], WU[..., Dk:]
 
-    # ---- 跨块递推 S_{i+1} = A_tilde_i S_i + B_tilde_i ----
+    # ---- cross-chunk recurrence S_{i+1} = A_tilde_i S_i + B_tilde_i ----
     if S is None:
         S = q.new_zeros(B, H, Dk, Dv)
     Mmat = k * (g[..., -1:] - g).exp()[..., None]                       # K→ = exp(γ_L-γ)⊙k
@@ -108,27 +108,27 @@ def _chunk_gated_delta_rule(q, k, v, beta, g, S=None, chunk_size=64):
     B_tilde = Mmat_t @ U
     P, S_final = linear_recurrence_scan(A_tilde, B_tilde, S)            # P: [B,H,N,Dk,Dv]
 
-    # ---- 输出 ----
+    # ---- output ----
     attn = (q @ k.transpose(-1, -2)) * decay_mask                       # [B,H,N,C,C]
-    u = U - W @ P                                                       # 校正后的写入值
+    u = U - W @ P                                                       # corrected write values
     o = (q * g.exp()[..., None]) @ P + attn @ u
     return o.reshape(B, H, N * C, Dv)[:, :, :L].to(orig_dtype), S_final.to(orig_dtype)
 
 
 def chunk_gated_delta_rule(q, k, v, beta, g, S=None, chunk_size=64):
     """
-    Chunk-wise 并行（训练 / prefill 用），与递推版本数值等价。
-    形状同 recurrent_gated_delta_rule；接受 bf16/fp16 输入（内部 fp32 计算）。
+    Chunk-wise parallel (for training / prefill), numerically equivalent to the recurrent version.
+    Shapes follow recurrent_gated_delta_rule; accepts bf16/fp16 inputs (computed in fp32 internally).
     """
     return _chunk_gated_delta_rule(q, k, v, beta, g, S, chunk_size)
 
 
 def chunk_gated_delta_rule_triton(q, k, v, beta, g, S=None, chunk_size=64):
     """
-    历史入口：与 chunk_gated_delta_rule 同一实现。
+    Historical entry point: same implementation as chunk_gated_delta_rule.
 
-    跨块 scan 已改成纯 torch 的并行前缀 scan（log2(N) 轮批量 matmul），比
-    逐块 python 循环少一到两个数量级的 kernel launch；原 Triton kernel 因
-    跨迭代 `tl.dot` 被降为 tf32、精度退化，已移除。
+    The cross-chunk scan has been replaced by a pure-torch parallel prefix scan (log2(N) rounds of batched matmul),
+    one to two orders of magnitude fewer kernel launches than the per-chunk python loop; the original Triton kernel was removed
+    because the cross-iteration `tl.dot` was reduced to tf32, degrading accuracy.
     """
     return _chunk_gated_delta_rule(q, k, v, beta, g, S, chunk_size)

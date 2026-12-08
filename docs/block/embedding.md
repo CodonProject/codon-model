@@ -111,6 +111,16 @@ def forward(
 - `[Batch, Seq_Len, Dim]`
 - `[Batch, Head, Seq_Len, Head_Dim]`
 
+**Performance notes (KV-cache decoding).** Single-token steps slice the cached
+tables directly (`cos_cached[start_pos:start_pos + 1]`), so there is no
+`arange` / gather / dtype cast per layer per token. Prefill (multi-token with a
+scalar `start_pos`) reuses the sliced cos/sin tensors across layers, cached per
+`(start_pos, seq_len, dtype, device)`; that removed a per-layer
+`arange + gather + cast` from every forward and saved ~2.4% of an A1 8L
+training step. The `positions` argument and tensor `start_pos` keep the
+per-call path (positions are data-dependent). Regression tests live in
+`test/test_block_optimizations.py`.
+
 #### Example Usage
 
 ```python

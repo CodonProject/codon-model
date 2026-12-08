@@ -5,7 +5,7 @@ from codon.dev.hash import hash_target
 from codon.dev.clear import clear_pycache
 
 def handle_hash(args):
-    '''处理 codon hash 命令'''
+    '''Handle the codon hash command'''
     try:
         results = hash_target(args.filename_or_dirname)
         for path, md5_val in results.items():
@@ -13,32 +13,32 @@ def handle_hash(args):
     except ValueError as e:
         print(e)
     except Exception as e:
-        print(f'发生意外错误: {e}')
+        print(f'unexpected error: {e}')
 
 def handle_clear(args):
-    '''处理 codon clear 命令'''
+    '''Handle the codon clear command'''
     if not os.path.isdir(args.target_path):
-        print(f'错误: 目录不存在 - {args.target_path}')
+        print(f'error: directory does not exist - {args.target_path}')
         return
     clear_pycache(args.target_path)
 
 def main():
     parser = argparse.ArgumentParser(
         prog='codon',
-        description='Codon Model 统一命令行工具箱'
+        description='Codon Model unified command-line toolbox'
     )
     
-    subparsers = parser.add_subparsers(title='可用子命令', dest='command', required=True)
+    subparsers = parser.add_subparsers(title='available subcommands', dest='command', required=True)
 
     # codon hash
-    parser_hash = subparsers.add_parser('hash', help='计算文件或目录的 MD5 值')
-    parser_hash.add_argument('filename_or_dirname', type=str, help='需要计算 MD5 的文件或文件夹路径')
+    parser_hash = subparsers.add_parser('hash', help='compute the MD5 of a file or directory')
+    parser_hash.add_argument('filename_or_dirname', type=str, help='path of the file or folder whose MD5 should be computed')
     parser_hash.set_defaults(func=handle_hash)
 
     # codon clear
-    parser_clear = subparsers.add_parser('clear', help='递归清理目录下的所有 __pycache__ 缓存')
+    parser_clear = subparsers.add_parser('clear', help='recursively clean every __pycache__ cache under a directory')
     parser_clear.add_argument('target_path', type=str, nargs='?', default='.', 
-                              help='要清理的根目录路径 (默认为当前所在目录)')
+                               help='root directory to clean (defaults to the current directory)')
     parser_clear.set_defaults(func=handle_clear)
 
     args = parser.parse_args()

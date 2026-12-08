@@ -221,7 +221,7 @@ def apply_hog(
     n_cells_x = W // cell_w
 
     assert n_cells_y >= block_h and n_cells_x >= block_w, \
-        f"图像尺寸 ({H}x{W}) 对于给定的 Cell ({pixels_per_cell}) 和 Block ({cells_per_block}) 太小！"
+        f"the image size ({H}x{W}) is too small for the given cell ({pixels_per_cell}) and block ({cells_per_block})!"
 
     histograms = _compute_cell_histograms(mag, angle, cell_h, cell_w, n_cells_y, n_cells_x, orientations=orientations)
     descriptor = _normalize_blocks(histograms, block_h, block_w)

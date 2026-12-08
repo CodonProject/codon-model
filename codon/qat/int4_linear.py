@@ -1,7 +1,7 @@
 '''
-INT4 权重 + INT8 激活（W4A8）的 Linear 层与 QAT 用的 STE autograd Function。
+Linear layer with INT4 weights + INT8 activations (W4A8), plus the STE autograd Function used by QAT.
 
-用法与 `codon.qat.Int8Linear` 对称：
+Usage mirrors `codon.qat.Int8Linear`:
 
 ```python
 from codon.qat import Int4Linear, apply_int4_qat_by_name
@@ -9,15 +9,15 @@ from codon.qat import Int4Linear, apply_int4_qat_by_name
 layer = Int4Linear.from_linear(nn.Linear(768, 3072))          # per-channel
 layer = Int4Linear.from_linear(nn.Linear(768, 3072), group_size=64)   # group-wise
 ...
-layer.freeze()      # QAT 结束后把权重压成 int4 常量，跳过每步打包
+layer.freeze()      # after QAT, compress weights into int4 constants, skipping the per-step packing
 ```
 
-训练时每步从 bf16 master 权重现做 int4 量化 + 打包（打包本身是纯 elementwise，
-`K=768` 时 ~20 µs），反向走 STE（量化环节视作恒等）。推理/冻结后权重常量是
-`uint8 [N, K//2]`，显存只有 bf16 的 1/4。
+Each training step quantises and packs int4 from the bf16 master weight (packing is pure elementwise,
+`~20 us at `K=768`); backward uses STE (quantisation is treated as identity). After inference/freeze the
+weight constant is `uint8 [N, K//2]`, a quarter of bf16's memory.
 
-`group_size` 只影响权重的 scale 粒度：`None` 是 per-channel（一行一个 scale），
-给 `G` 则每 G 个 K 元素一个 scale（误差更小，GEMM 时按 K 块 float32 累加）。
+`group_size` only affects weight scale granularity: `None` is per-channel (one scale per row);
+`G` means one scale per G K elements (smaller error, float32 accumulation per K block in the GEMM).
 '''
 
 import math
@@ -44,21 +44,21 @@ __all__ = [
     'fused_gate_up_int4',
 ]
 
-# 与 int8 相同的经验门限：输出特征数太小时，int4 的「量化+打包+解包+GEMM」
-# 几次 launch 不如一次 bf16 `F.linear`（实测 N=192 的 k/v 投影最差）。
+# Same empirical floor as int8: when the output size is too small, int4's "quantise + pack + unpack + GEMM"
+# several launches lose to a single bf16 `F.linear` (measured worst for the N=192 k/v projections).
 _INT4_MIN_OUT_FEATURES = 256
 
-# 冻结后小 M 的门限：int4 路径有 2–3 次 launch（解包 + GEMM + 反量化），
-# M 小的时候比 bf16 单次 GEMM 还贵（实测交叉点在 1024 行附近）。
+# Frozen small-M floor: the int4 path has 2-3 launches (unpack + GEMM + dequantisation),
+# and for small M it costs more than a single bf16 GEMM (measured crossover near 1024 rows).
 _INT4_FROZEN_MIN_ROWS = 1024
 
 
 def int4_fast_path_enabled(in_features: int, out_features: int) -> bool:
     '''
-    形状是否适合走 W4A8 GEMM。
+    Whether the shape suits a W4A8 GEMM.
 
-    条件：`out_features >= 256`（否则偏置/激活量化的 launch 占比过高）、
-    `in_features % 16 == 0`（int8 tensor core 的 K 对齐）。
+    Conditions: `out_features >= 256` (otherwise the bias/activation quantisation launches dominate),
+    `in_features % 16 == 0` (int8 tensor-core K alignment).
     '''
     return (
         out_features >= _INT4_MIN_OUT_FEATURES
@@ -68,26 +68,26 @@ def int4_fast_path_enabled(in_features: int, out_features: int) -> bool:
 
 
 def _check_group_size(group_size, in_features: int) -> None:
-    '''校验 `group_size` 与输入维度是否相容（不合法时直接报错，避免静默降级）。'''
+    '''Validate `group_size` against the input dim (raise rather than silently degrade).'''
     if group_size is None:
         return
     group_size = int(group_size)
     if group_size <= 0 or group_size % 2 != 0:
-        raise ValueError(f'Int4Linear.group_size 必须是正偶数，得到 {group_size}')
+        raise ValueError(f'Int4Linear.group_size must be a positive even number, got {group_size}')
     if in_features % group_size != 0:
-        raise ValueError(f'Int4Linear.group_size 必须整除 in_features，'
-                         f'得到 group_size={group_size}, in_features={in_features}')
+        raise ValueError(f'Int4Linear.group_size must divide in_features, '
+                         f'got group_size={group_size}, in_features={in_features}')
 
 
 def _dequant_weight(weight_u4: torch.Tensor, weight_scale: torch.Tensor,
                     dtype: torch.dtype, group_size=None) -> torch.Tensor:
-    '''STE 反向前把打包权重还原成 bf16（per-channel / group-wise 都支持）。'''
+    '''Restore the packed weight to bf16 before the STE backward (per-channel / group-wise both supported).'''
     w = unpack_int4(weight_u4, dtype=torch.float32)
     return _apply_int4_scale(w, weight_scale, dtype, group_size)
 
 
 class _Int4Matmul(torch.autograd.Function):
-    '''`y = x @ Wᵀ` 的 W4A8 前向 + STE 反向。bias 在外部相加（便于 autograd）。'''
+    '''W4A8 forward for `y = x @ W.T` plus STE backward. Bias is added outside (autograd-friendly).'''
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, weight: torch.Tensor, save_int4: bool,
@@ -113,7 +113,7 @@ class _Int4Matmul(torch.autograd.Function):
             x2 = dequantize(xq, sx, dtype=torch.bfloat16)
         else:
             x2 = ctx.saved_tensors[0]
-        # STE：把「量化 + 打包 + 解包」视作恒等，用反量化后的权重算梯度。
+        # STE: treat "quantise + pack + unpack" as identity and use the dequantised weight for gradients.
         weight = _dequant_weight(w4, sw, x2.dtype, ctx.group_size)
         dy = grad_output.reshape(-1, grad_output.shape[-1]).to(weight.dtype)
         grad_weight = dy.transpose(0, 1) @ x2.to(weight.dtype)
@@ -123,7 +123,7 @@ class _Int4Matmul(torch.autograd.Function):
 
 
 class _Int4MatmulFrozen(torch.autograd.Function):
-    '''推理/冻结路径：权重已是打包的 int4 常量，只量化激活，梯度不回传到权重。'''
+    '''Inference / frozen path: weights are packed int4 constants, only activations quantise, no weight gradients.'''
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, weight_u4: torch.Tensor,
@@ -148,11 +148,11 @@ class _Int4MatmulFrozen(torch.autograd.Function):
 
 class _Int4MatmulPair(torch.autograd.Function):
     '''
-    `[gate; up] = x @ cat([Wg, Wu])ᵀ` 的 W4A8 前向 + STE 反向。
+    W4A8 forward for `[gate; up] = x @ cat([Wg, Wu]).T` plus STE backward.
 
-    与两次 `_Int4Matmul` 相比：激活只量化一次、int4 GEMM 只发一次（N 维翻倍）、
-    权重也只打包一次（`cat` 到 `[2H, K//2]`）。这是 MoE 专家 gated-MLP 的融合点：
-    `MoE._expert_forward` 里同一份输入要喂 gate/up 两个投影。
+    Compared with two `_Int4Matmul` calls: activations quantise once, one int4 GEMM is launched (N doubled),
+    and weights are packed once (`cat` into `[2H, K//2]`). This is the fusion point for the MoE expert gated-MLP:
+    `MoE._expert_forward` feeds the same input to both the gate/up projections.
     '''
 
     @staticmethod
@@ -199,7 +199,7 @@ class _Int4MatmulPair(torch.autograd.Function):
 
 
 class _Int4MatmulPairFrozen(torch.autograd.Function):
-    '''冻结版：权重已是 int4 常量，只量化激活；梯度只回传到输入。'''
+    '''Frozen variant: weights are already int4 constants, so only activations quantise; gradients go to the input only.'''
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, packed: torch.Tensor, scale: torch.Tensor,
@@ -231,20 +231,20 @@ class Int4Linear(BasicModel):
     W4A8 quantized linear layer with STE backward.
 
     Args:
-        in_features (int): 输入维度（必须是偶数；group-wise 时还要被 `group_size` 整除）。
-        out_features (int, optional): 输出维度，默认等于 `in_features`。
-        bias (bool, optional): 是否带 bias（bias 以 bf16 相加，不量化）。
-        save_int4_activations (bool, optional): 反向是否只保存 int8 量化后的输入
-            （省激活显存，梯度略微失真）。默认 False。
-        force_int4 (bool, optional): 即使形状不划算也强制走 W4A8 GEMM
-            （默认按 `int4_fast_path_enabled` 自动判断；`freeze()` 后总是走 int4）。
-        group_size (int, optional): 权重 scale 粒度。`None` 为 per-channel（默认）；
-            给 `G` 时每 G 个 K 元素一个 scale（要求 `in_features % G == 0`，
-            `G` 为正偶数），能显著降低 4-bit 量化误差。
+        in_features (int): input dimension (must be even; group-wise also needs it divisible by `group_size`).
+        out_features (int, optional): output dimension, defaults to `in_features`.
+        bias (bool, optional): whether to carry a bias (added in bf16, never quantised).
+        save_int4_activations (bool, optional): whether backward keeps only the int8-quantised input
+            (saves activation memory, slightly distorts gradients). Default False.
+        force_int4 (bool, optional): force the W4A8 GEMM even when the shape is not worthwhile
+            (default decided by `int4_fast_path_enabled`; always int4 after `freeze()`).
+        group_size (int, optional): weight scale granularity. `None` is per-channel (default);
+            `G` means one scale per G K elements (requires `in_features % G == 0` with
+            `G` a positive even number), which markedly lowers 4-bit quantisation error.
 
     Attributes:
-        weight (nn.Parameter): `[out_features, in_features]`，bf16 master 权重。
-        bias (nn.Parameter, optional): `[out_features]`。
+        weight (nn.Parameter): `[out_features, in_features]`, the bf16 master weight.
+        bias (nn.Parameter, optional): `[out_features]`.
     '''
 
     def __init__(
@@ -262,7 +262,7 @@ class Int4Linear(BasicModel):
         self.save_int4_activations = save_int4_activations
         self.force_int4 = bool(force_int4)
         if in_features % 2 != 0:
-            raise ValueError(f'Int4Linear 要求 in_features 为偶数，得到 {in_features}')
+            raise ValueError(f'Int4Linear requires an even in_features, got {in_features}')
         _check_group_size(group_size, in_features)
         self.group_size = None if group_size is None else int(group_size)
         self.weight = nn.Parameter(torch.empty(self.out_features, in_features))
@@ -276,7 +276,7 @@ class Int4Linear(BasicModel):
         self.reset_parameters()
 
     def reset_parameters(self):
-        '''与 `nn.Linear` 相同的初始化。'''
+        '''Same initialisation as `nn.Linear`.'''
         nn.init.kaiming_uniform_(self.weight, a=math.sqrt(5))
         if self.bias is not None:
             bound = 1.0 / math.sqrt(self.in_features)
@@ -286,7 +286,7 @@ class Int4Linear(BasicModel):
         if self._frozen:
             rows = hidden_states.numel() // self.in_features
             if not self.force_int4 and rows < _INT4_FROZEN_MIN_ROWS:
-                # 小 M（decode / 短 prefill）：解包 + GEMM 的多次 launch 比 bf16 贵。
+                # Small M (decode / short prefill): unpack + GEMM costs several launches, more than bf16.
                 out = F.linear(hidden_states, self.weight.detach(), None)
             else:
                 out = _Int4MatmulFrozen.apply(hidden_states, self.weight_u4,
@@ -302,10 +302,10 @@ class Int4Linear(BasicModel):
 
     @torch.no_grad()
     def freeze(self):
-        '''把 bf16 权重量化成 int4 并打包成常量，之后前向跳过权重量化/打包。
+        '''Quantise the bf16 weight to int4, pack it into constants, and skip quantisation/packing afterwards.
 
-        冻结后 `weight` 仍保留：行数小于 `_INT4_FROZEN_MIN_ROWS`（decode /
-        短 prefill）时用它走 bf16 `F.linear`，其余情况只读 `weight_u4`。
+        `weight` is kept after freezing: for row counts below `_INT4_FROZEN_MIN_ROWS` (decode /
+        short prefill) it is used for a bf16 `F.linear`; otherwise only `weight_u4` is read.
         '''
         packed, scale = quantize_weight_int4(self.weight.detach(),
                                              group_size=self.group_size)
@@ -316,7 +316,7 @@ class Int4Linear(BasicModel):
 
     @torch.no_grad()
     def unfreeze(self):
-        '''回到 QAT（每步从 bf16 master 权重做 int4 量化 + 打包）。'''
+        '''Back to QAT (int4 quantisation + packing from the bf16 master weight every step).'''
         self.weight_u4 = None
         self.weight_scale = None
         self._frozen = False
@@ -325,7 +325,7 @@ class Int4Linear(BasicModel):
     @classmethod
     def from_linear(cls, linear: nn.Linear, save_int4_activations: bool = False,
                     force_int4: bool = False, group_size: int = None):
-        '''从已有 `nn.Linear` 拷贝权重构造；随机初始化在 `fork_rng` 里跑，不消耗全局 RNG。'''
+        '''Copy weights from an existing `nn.Linear`; random init runs inside `fork_rng`, consuming no global RNG.'''
         with torch.random.fork_rng(devices=[]):
             layer = cls(
                 linear.in_features,
@@ -352,13 +352,13 @@ class Int4Linear(BasicModel):
 def int4_pair_enabled(gate_proj: 'Int4Linear', up_proj: 'Int4Linear',
                       rows: int = None) -> bool:
     '''
-    两个投影是否都该走 int4 快路径的融合 GEMM（冻结后看行数下限；否则看形状启发式）。
+    Whether both projections should use the fused int4 fast-path GEMM (frozen: row floor; otherwise the shape heuristic).
 
-    两个投影必须同形状、同 `group_size`（否则拼 scale 没有意义）。
+    Both projections must have the same shape and `group_size` (concatenating scales otherwise makes no sense).
 
     Args:
-        rows: 激活的行数（`x.numel() // x.shape[-1]`）；冻结层在 `rows` 小于
-            `_INT4_FROZEN_MIN_ROWS` 时会退回 bf16。
+        rows: number of activation rows (`x.numel() // x.shape[-1]`); frozen layers fall back to bf16
+            below `_INT4_FROZEN_MIN_ROWS`.
     '''
     if not (isinstance(gate_proj, Int4Linear) and isinstance(up_proj, Int4Linear)):
         return False
@@ -380,18 +380,18 @@ def int4_pair_enabled(gate_proj: 'Int4Linear', up_proj: 'Int4Linear',
 def fused_gate_up_int4(gate_proj: 'Int4Linear', up_proj: 'Int4Linear',
                        x: torch.Tensor):
     '''
-    一次 int4 GEMM 同时算 gated-MLP 的 gate / up 两个投影（含 bias）。
+    One int4 GEMM computing both gated-MLP projections (gate / up) including bias.
 
-    激活只量化一次、权重只打包一次（拼接成 `[gate; up]` 后一趟 W4A8 GEMM）。
-    冻结的两个投影在行数过小（见 `_INT4_FROZEN_MIN_ROWS`）时退回 bf16 的拼接
-    GEMM —— 语义相同，只是不走 int4 kernel。
+    Activations quantise once and weights pack once (concatenated into `[gate; up]`, one W4A8 GEMM).
+    When both projections are frozen and the row count is small (see `_INT4_FROZEN_MIN_ROWS`) it falls back to a
+    bf16 concatenated GEMM - same semantics, just no int4 kernel.
 
     Args:
-        gate_proj, up_proj: 同形状、同 `group_size` 的 `Int4Linear`。
-        x: [..., in_features]。
+        gate_proj, up_proj: same-shaped `Int4Linear` with the same `group_size`.
+        x: [..., in_features].
 
     Returns:
-        (gate, up)，形状均为 `[..., out_features]`。
+        (gate, up), both shaped `[..., out_features]`.
     '''
     rows = x.numel() // x.shape[-1]
     grouped_fallback = (gate_proj._frozen and up_proj._frozen
@@ -421,12 +421,12 @@ def fused_gate_up_int4(gate_proj: 'Int4Linear', up_proj: 'Int4Linear',
 
 def export_int4_weight(layer: Int4Linear):
     '''
-    把 bf16 master 权重压成 int4 常量，供推理使用。
+    Compress the bf16 master weight into int4 constants for inference.
 
     Returns:
-        (weight_u4, weight_scale, bias)：`weight_u4` 为 uint8
-        `[out, in // 2]`；`weight_scale` 为 `[out, 1]`（per-channel）或
-        `[out, in // group_size]`（group-wise），float32；`bias` 原样。
+        (weight_u4, weight_scale, bias): `weight_u4` is uint8
+        `[out, in // 2]`; `weight_scale` is `[out, 1]` (per-channel) or
+        `[out, in // group_size]` (group-wise), float32; `bias` unchanged.
     '''
     packed, scale = quantize_weight_int4(layer.weight.detach(),
                                          group_size=layer.group_size)

@@ -1,12 +1,12 @@
 '''
-Engram（arXiv:2601.07372）核心模块测试。
+Core-module tests for Engram (arXiv:2601.07372).
 
-覆盖：tokenizer compression、N-gram 哈希确定性与因果性、查表对拍、
-门控形状、恒等初始化、梯度与稀疏行、多分支共享、prefetch 一致性、
-变长/短序列、参数计数、优化器训练（AdamW 更新与 loss 下降）、
-host offload 与流式推理。
+Covers: tokenizer compression, N-gram hash determinism and causality, table-lookup cross-checks,
+gate shapes, identity initialisation, gradients and sparse rows, multi-branch sharing, prefetch consistency,
+variable-length/short sequences, parameter counting, optimizer training (AdamW updates and loss decrease),
+host offload and streaming inference.
 
-运行：python -m pytest test/test_engram.py -q
+Run: python -m pytest test/test_engram.py -q
 '''
 import os
 import sys

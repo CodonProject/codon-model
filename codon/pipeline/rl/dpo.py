@@ -3,16 +3,19 @@ DPO Pipeline: Direct Preference Optimization (Rafailov et al., 2023)
 with IPO / cDPO variants, optional NLL anchoring, length normalization.
 
 Data flow:
-    PreferencePair → Session 格式化 → padded batch
-    → policy/reference 双前向 × (chosen/rejected)
-    → utils.sequence_logprob → DPOLoss (纯目标函数) → backward
+    PreferencePair -> Session formatting -> padded batch
+    -> policy/reference forwards x (chosen/rejected)
+    -> utils.sequence_logprob -> DPOLoss (pure objective) -> backward
 """
 
 from codon import *
 from codon.config import field, configclass
 from codon.loss.rl.dpo import DPOLoss
 from codon.pipeline.base import BasicPipeline, register_pipeline, Callback
-from codon.pipeline.rl.utils import token_logprobs, sequence_logprob
+from codon.pipeline.rl.utils import (
+    token_logprobs, sequence_logprob, build_lm_optimizers,
+    rl_state_payload, rl_load_state_payload,
+)
 from codon.utils.tokens import PackedTokenizer
 from codon.model.types.language import CausalLanguageModel
 from codon.utils.session import Session, Message, resolve_token_id
@@ -71,6 +74,8 @@ class DPOConfig:
     learning_rate: float = field(default=5e-7, validator=lambda x: x > 0)
     weight_decay: float = field(default=0.0, validator=lambda x: x >= 0)
     max_grad_norm: float = field(default=1.0, validator=lambda x: x > 0)
+    # compile the ref branch (less dispatch on CUDA; stays eager on CPU).
+    compile_ref: bool = field(default=True)
     use_gradient_checkpointing: bool = True
     disable_dropout: bool = True
 
@@ -161,7 +166,7 @@ class DPOPipeline(BasicPipeline):
         if cfg.disable_dropout:
             self.model.eval()
 
-        # --- Reference: clone of INITIAL policy (DPO 语义: ref = SFT init) ---
+        # --- Reference: clone of the INITIAL policy (DPO semantics: ref = SFT init) ---
         if self.raw_ref is not None:
             self.ref_model = self.raw_ref.to_device(str(self.device))
         else:
@@ -169,6 +174,11 @@ class DPOPipeline(BasicPipeline):
         self.ref_model.eval()
         for p in self.ref_model.parameters():
             p.requires_grad_(False)
+
+        # ref forward is 2 of 4 forwards per step and needs no gradients: compiled into one graph on CUDA.
+        self.ref_branch = self._branch_logprobs
+        if cfg.compile_ref and self.device.type == 'cuda':
+            self.ref_branch = torch.compile(self._branch_logprobs, dynamic=True)
 
         # --- Loss module ---
         if self._loss is None:
@@ -183,14 +193,17 @@ class DPOPipeline(BasicPipeline):
         self.loss = self._loss.to(self.device)
         self.loss.smoke_test(self.device)           # fail-fast
 
-        # --- Optimizer ---
-        self.optimizer = torch.optim.AdamW(
-            self.model.parameters(),
+        # --- Optimizer (Engram tables -> RowSparseAdam, dense -> fused AdamW) ---
+        self._optimizers, self._engram_table_ids = build_lm_optimizers(
+            self.model,
             lr=cfg.learning_rate,
             weight_decay=cfg.weight_decay,
+            table_weight_decay=0.0,
         )
+        # legacy compatibility: the loss module / logging read param_groups[0]['lr']
+        self.optimizer = self._optimizers['main']
 
-        # --- Special tokens（按逻辑名解析，兼容 A1 [im_end] 与 A2 <|im_end|> 词表）---
+        # --- Special tokens (resolved by logical name, supporting both A1 [im_end] and A2 <|im_end|> vocabularies) ---
         self.pad_id = resolve_token_id(self.tokenizer, cfg.pad_token_str)
         if self.pad_id is None:
             self.pad_id = 0
@@ -204,7 +217,7 @@ class DPOPipeline(BasicPipeline):
         pass
 
     def optimizers(self) -> Dict[str, Optimizer]:
-        return {'main': self.optimizer}
+        return dict(self._optimizers)
 
     def iterate_epochs(self, dataset: List[PreferencePair]):
         """Yield batches of PreferencePair (base train() treats items as batches)."""
@@ -330,10 +343,10 @@ class DPOPipeline(BasicPipeline):
         pc_lp, pc_ntok, _, _ = self._branch_logprobs(self.model, chosen_batch)
         pr_lp, pr_ntok, _, _ = self._branch_logprobs(self.model, rejected_batch)
 
-        # --- Reference forward (no grad) ---
+            # --- Reference forward (no grad; uses the compiled ref branch on CUDA) ---
         with torch.no_grad():
-            rc_lp, _, _, _ = self._branch_logprobs(self.ref_model, chosen_batch)
-            rr_lp, _, _, _ = self._branch_logprobs(self.ref_model, rejected_batch)
+            rc_lp, _, _, _ = self.ref_branch(self.ref_model, chosen_batch)
+            rr_lp, _, _, _ = self.ref_branch(self.ref_model, rejected_batch)
 
         # --- Loss module (pure objective) ---
         loss_out = self.loss(
@@ -345,13 +358,15 @@ class DPOPipeline(BasicPipeline):
             rejected_token_counts=pr_ntok,
         )
 
-        # --- Backward + optimize ---
+        # --- Backward + optimize (clip only touches dense params; tables are sparse) ---
         loss_out.loss.backward()
-        torch.nn.utils.clip_grad_norm_(
-            self.model.parameters(), cfg.max_grad_norm,
-        )
-        self.optimizer.step()
-        self.optimizer.zero_grad()
+        dense = [p for p in self.model.parameters()
+                 if p.requires_grad and id(p) not in self._engram_table_ids]
+        if dense:
+            torch.nn.utils.clip_grad_norm_(dense, cfg.max_grad_norm)
+        for opt in self._optimizers.values():
+            opt.step()
+            opt.zero_grad()
 
         metrics = dict(loss_out.metrics)
         metrics['lr'] = self.optimizer.param_groups[0]['lr']
@@ -371,10 +386,10 @@ class DPOPipeline(BasicPipeline):
     ) -> Dict[str, float]:
         """
         Validation metrics on held-out pairs:
-        - eval/loss, eval/accuracy: loss module 标准输出
-        - eval/chosen_nll: DPO 已知失效模式监测 — chosen 似然随 rejected
-          一起塌缩时该值持续上升 (Rafailov et al. §5.2, Pal et al. 2024)
-        - eval/lowprob_frac: chosen 中近零概率 token 占比 (退化指示器)
+        - eval/loss, eval/accuracy: standard loss module output
+        - eval/chosen_nll: monitors a known DPO failure mode - chosen likelihood collapsing
+          together with rejected keeps this value rising (Rafailov et al. §5.2, Pal et al. 2024)
+        - eval/lowprob_frac: share of near-zero-probability chosen tokens (degeneration indicator)
         """
         if not dataset:
             return {}
@@ -391,15 +406,15 @@ class DPOPipeline(BasicPipeline):
 
             pc_lp, pc_ntok, pc_tok, pc_mask = self._branch_logprobs(self.model, cb)
             pr_lp, pr_ntok, _, _ = self._branch_logprobs(self.model, rb)
-            rc_lp, _, _, _ = self._branch_logprobs(self.ref_model, cb)
-            rr_lp, _, _, _ = self._branch_logprobs(self.ref_model, rb)
+            rc_lp, _, _, _ = self.ref_branch(self.ref_model, cb)
+            rr_lp, _, _, _ = self.ref_branch(self.ref_model, rb)
 
             out = self.loss(
                 pc_lp, pr_lp, rc_lp, rr_lp, pc_ntok, pr_ntok,
             )
 
-            # Token-level diagnostics on chosen (来自 _branch_logprobs 的
-            # tok_lp/mask, 无额外前向)
+            # Token-level diagnostics on chosen (from _branch_logprobs'
+            # tok_lp/mask, no extra forward)
             chosen_nll = -(pc_tok.sum() / pc_mask.sum().clamp(min=1))
             lowprob = (((pc_tok < cfg.lowprob_threshold) & (pc_mask > 0)).sum()
                        / pc_mask.sum().clamp(min=1))
@@ -464,7 +479,7 @@ class DPOPipeline(BasicPipeline):
         mask: torch.Tensor,         # [1, T-1]
         k: int,
     ) -> List[Dict[str, Any]]:
-        """k 个最低 logprob 的 token (shifted 对齐: tok_lp[:,t-1] ↔ ids[:,t])."""
+        """k lowest-logprob tokens (shifted alignment: tok_lp[:,t-1] <-> ids[:,t])."""
         n_valid = int(mask.sum())
         if n_valid == 0:
             return []
@@ -486,25 +501,10 @@ class DPOPipeline(BasicPipeline):
     # ------------------------------------------------------------------ #
 
     def state_payload(self) -> Dict[str, Any]:
-        # NOTE: reference model intentionally NOT saved — it is defined as
-        # the initial policy (or an explicitly provided frozen model), so it
-        # is rebuilt at setup() and must never absorb trained weights.
-        return {
-            'model': self.model.state_dict(),
-            'optimizer': self.optimizer.state_dict(),
-        }
+        return rl_state_payload(self)
 
     def load_state_payload(self, payload: Dict[str, Any]) -> None:
-        """
-        Setup-on-demand: checkpoint load may arrive before setup() (base
-        train() resumes prior to setup). Order matters — setup() deepcopies
-        the reference model from the INITIAL policy weights, which must
-        happen before trained weights land in self.model.
-        """
-        if not self._setup_done:
-            self.setup()
-        self.model.load_state_dict(payload['model'])
-        self.optimizer.load_state_dict(payload['optimizer'])
+        rl_load_state_payload(self, payload)
 
     # ------------------------------------------------------------------ #
     # Sample printing

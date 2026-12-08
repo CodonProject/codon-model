@@ -29,8 +29,8 @@ from .fusion import (
 )
 from .lora import BasicLoRA, Conv1dLoRA, Conv2dLoRA, EmbeddingLoRA, LinearLoRA
 from .mlp import MLP, MLPMixer, SMLP, ResMLP
-# int8 / QAT 的实现已迁到 `codon.qat`；这里保留 `codon.block.*` 的旧路径，
-# 方便既有模型代码与脚本不改 import。
+# The int8 / QAT implementations have moved to `codon.qat`; the old `codon.block.*` paths are kept here
+# so existing model code and scripts do not need to change their imports.
 from codon.qat import (
     Int8Linear,
     QATPolicy,
@@ -121,7 +121,7 @@ __all__ = [
     'MLPMixer',
     'SMLP',
     'ResMLP',
-    # int8 / QAT（实现在 codon.qat，这里转发以兼容旧路径）
+    # int8 / QAT (implemented in codon.qat, forwarded here for old import paths)
     'Int8Linear',
     'QATPolicy',
     'apply_int8_qat',

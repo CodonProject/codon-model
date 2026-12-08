@@ -1,13 +1,13 @@
 '''
-GQA / attention 链接的回归测试。
+Regression tests for the GQA / attention chain.
 
-覆盖两块改动：
-1. `codon/ops/attention.py::apply_attention`：causal 不再构造 [L, L] 掩码、
-   掩码 dtype 跟随 query（修掉 bf16 下直接抛
-   `RuntimeError: expected scalar type Float but found BFloat16` 的老问题）、
-   原生 GQA（`enable_gqa`）与显式展开头数结果一致。
-2. `codon/model/cache.py::KVLayerCache`：预分配 + 翻倍扩容的实现与旧的
-   `torch.cat` 版本在数值上完全等价，`seq_length` / `capacity` / `to()` / `reset()` 语义不变。
+Covers two changes:
+1. `codon/ops/attention.py::apply_attention`: causal no longer builds an [L, L] mask,
+   the mask dtype follows the query (fixing the old failure that raised outright under bf16:
+   `RuntimeError: expected scalar type Float but found BFloat16`),
+   native GQA (`enable_gqa`) matches explicitly expanding the head count.
+2. `codon/model/cache.py::KVLayerCache`: the pre-allocated, doubling-growth implementation is numerically identical to the old
+   `torch.cat` version, with `seq_length` / `capacity` / `to()` / `reset()` semantics unchanged.
 '''
 import os
 import sys
@@ -23,7 +23,7 @@ from codon.ops.attention import apply_attention
 
 
 def _reference_attention(q, k, v, causal=True, mask=None, group=None):
-    '''fp64 参考实现：可选 GQA 展开 + 右下对齐的因果掩码 + 可选 padding 掩码。'''
+    '''fp64 reference: optional GQA expansion + bottom-right-aligned causal mask + optional padding mask.'''
     if group is not None and group > 1:
         k = k.repeat_interleave(group, dim=1)
         v = v.repeat_interleave(group, dim=1)
@@ -71,17 +71,17 @@ class TestApplyAttentionSemantics(unittest.TestCase):
         plain = apply_attention(self.q, self.k, self.v, is_causal=True).output
         masked = apply_attention(self.q, self.k, self.v, attention_mask=mask, is_causal=True).output
         ref = _reference_attention(self.q, self.k, self.v, causal=True, mask=mask, group=2)
-        # 末位 token 的可用 key 被挖掉 4 个，输出必须变化
+        # Four usable keys for the last token are removed, so the output must change
         self.assertGreater(float((plain[:, :, -1] - masked[:, :, -1]).abs().max()), 1e-3)
         self.assertLess(float((masked.double() - ref).abs().max()), 1e-5)
 
     def test_additive_mask_is_not_rewritten(self):
-        # 已经是加法掩码（含 -inf）时不能被当成 0/1 掩码再翻转一次
+        # An additive mask (containing -inf) must not be treated as a 0/1 mask and inverted again
         additive = torch.zeros(1, 1, 1, self.seq)
         additive[..., :2] = float('-inf')
         out = apply_attention(self.q, self.k, self.v, attention_mask=additive, is_causal=False).output
         keep = torch.ones(self.b, self.seq, dtype=torch.bool)
-        keep[:, :2] = False  # -inf = 屏蔽前两个 key
+        keep[:, :2] = False  # -inf = mask the first two keys
         ref = _reference_attention(self.q, self.k, self.v, causal=False, mask=keep, group=2)
         self.assertLess(float((out.double() - ref).abs().max()), 1e-5)
 
@@ -104,14 +104,14 @@ class TestApplyAttentionSemantics(unittest.TestCase):
         weights = out.attention_weights
         self.assertEqual(tuple(weights.shape), (self.b, self.hq, self.seq, self.seq))
         self.assertTrue(torch.allclose(weights.sum(-1), torch.ones_like(weights.sum(-1)), atol=1e-5))
-        # 严格因果：上三角必须是 0
+        # Strictly causal: the upper triangle must be 0
         upper = torch.triu(torch.ones(self.seq, self.seq, dtype=torch.bool), diagonal=1)
         self.assertEqual(float(weights[:, :, upper].abs().max()), 0.0)
         manual = torch.matmul(weights, self.v.repeat_interleave(2, dim=1))
         self.assertLess(float((out.output - manual).abs().max()), 1e-5)
 
     def test_bf16_does_not_raise(self):
-        # 旧实现在这里抛 RuntimeError（fp32 掩码 + bf16 输入）
+        # The old implementation raised RuntimeError here (fp32 mask + bf16 input)
         q = self.q.bfloat16()
         k = self.k.bfloat16()
         v = self.v.bfloat16()
@@ -120,15 +120,15 @@ class TestApplyAttentionSemantics(unittest.TestCase):
         self.assertTrue(torch.isfinite(out).all())
 
     def test_chunked_prefill_with_cache_alignment(self):
-        # q_len > 1 且 src_len > q_len：PyTorch 的 is_causal 与「右下对齐」的因果掩码等价，
-        # 这里确认我们显式掩码路径的语义没变。
+        # q_len > 1 with src_len > q_len: PyTorch's is_causal equals the bottom-right-aligned causal mask,
+        # confirming here that our explicit-mask path keeps the same semantics.
         q = self.q[:, :, -4:]
         out = apply_attention(q, self.k, self.v, is_causal=True).output
         ref = _reference_attention(q, self.k, self.v, causal=True, group=2)
         self.assertLess(float((out.double() - ref).abs().max()), 1e-5)
 
     def test_batch_mask_broadcasts(self):
-        # 旧实现用 [B, L] 掩码 + [1, 1, L, L] 因果掩码相加，B > 1 时会形状报错
+        # The old implementation added a [B, L] mask to a [1, 1, L, L] causal mask, which broke on shapes when B > 1
         mask = torch.ones(self.b, self.seq, dtype=torch.bool)
         mask[1, -3:] = False
         out = apply_attention(self.q, self.k, self.v, attention_mask=mask, is_causal=True).output
@@ -165,21 +165,21 @@ class TestKVLayerCache(unittest.TestCase):
         cache.update(*self._tensors(2))
         self.assertEqual(cache.k.shape[2], 6)
         self.assertGreaterEqual(cache.capacity, 6)
-        # 逻辑视图之外的容量不应被读到
+        # Capacity beyond the logical view must never be read
         self.assertEqual(cache.k.shape[2], cache.seq_length)
 
     def test_capacity_grows_geometrically(self):
         cache = KVLayerCache()
         cache.update(*self._tensors(64))
         first = cache.capacity
-        self.assertEqual(first, 64)  # 首帧按需分配，不多占
+        self.assertEqual(first, 64)  # allocated on demand, no over-allocation
         cache.update(*self._tensors(1))
-        second = cache.capacity  # 64 -> 128（翻倍），而不是每次 +1
+        second = cache.capacity  # 64 -> 128 (doubling), not +1 per step
         self.assertEqual(second, 128)
         for _ in range(63):
             cache.update(*self._tensors(1))
         self.assertEqual(cache.seq_length, 128)
-        self.assertEqual(cache.capacity, 128)  # 恰好填满，仍不扩容
+        self.assertEqual(cache.capacity, 128)  # exactly full, still no growth
         cache.update(*self._tensors(1))
         self.assertEqual(cache.capacity, 256)
 

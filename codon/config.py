@@ -6,7 +6,7 @@ import hashlib
 import typing as _tp
 from typing import Dict, Set, Any, Union, Callable, Optional
 
-try:  # Python >= 3.11 内置；旧解释器退回 typing_extensions
+try:  # Python >= 3.11 built-in; fall back to typing_extensions on older interpreters
     from typing import dataclass_transform
 except ImportError:
     from typing_extensions import dataclass_transform
@@ -19,11 +19,11 @@ except ImportError:
 
 # Annotation -> schema rule
 def _ann_to_rule(ann: Any) -> Any:
-    """把类型注解转成 BasicConfig schema 规则。
+    """Convert type annotations into BasicConfig schema rules.
 
-    注意：Union 分支保留完整的 get_args（含 NoneType），而不是剥掉 NoneType。
-    因为 BasicConfig._is_optional_rule 靠 'type(None) in tuple' 识别 Optional 语义；
-    _verify_rule 在做 isinstance 检查时会自己把 NoneType 剔除，所以保留它安全。
+    Note: Union branches keep the full get_args (including NoneType) instead of stripping NoneType.
+    BasicConfig._is_optional_rule detects Optional semantics via 'type(None) in tuple';
+    _verify_rule drops NoneType itself during the isinstance check, so keeping it is safe.
     """
     if ann is None or ann is type(None):
         return type(None)
@@ -50,12 +50,12 @@ def _ann_to_rule(ann: Any) -> Any:
 
 
 def _copy_default(val: Any) -> Any:
-    """嵌套 BasicConfig 默认值转 dict。
+    """Convert nested BasicConfig defaults to dict.
 
-    默认值里放 Optim() 这样的实例时，如果不转 dict，这个实例会被所有
-    Trainer() 共享；而 update 对已存在的嵌套节点走就地合并（.update()），
-    一旦某个实例传了 dict 覆盖，就会污染共享默认。转成 dict 后每次构造
-    都按 schema 新建独立节点。
+    When a default holds an instance such as Optim(), leaving it as-is would share that
+    instance across every Trainer(); update() merges nested nodes in place (.update()),
+    so a single dict override would pollute the shared default. Converting defaults to
+    dict makes every construction build independent schema nodes.
     """
     if isinstance(val, BasicConfig):
         return val.to_dict()
@@ -511,19 +511,19 @@ class BasicConfig:
 @dataclass_transform(field_specifiers=(field,))
 def configclass(cls: type) -> type:
     """
-    把带注解的类转成类型化 BasicConfig 子类。
+    Turn an annotated class into a typed BasicConfig subclass.
 
-    - GRPOConfig.load_yaml('file.yaml') -> GRPOConfig 实例（不是 BasicConfig）
-    - 自动推导 schema；load 时 validate()
-    - 缺失的 yaml 键补默认值
-    - 构造后调用 __post_init__()
-    - 支持 @configclass 类之间的继承
+    - GRPOConfig.load_yaml('file.yaml') -> a GRPOConfig instance (not BasicConfig)
+    - derives the schema automatically; validate() on load
+    - fills missing yaml keys with defaults
+    - calls __post_init__() after construction
+    - supports inheritance between @configclass classes
 
-    关键修复：
-    (A) 装饰时会清掉原始类上会遮蔽 __getattr__ 读取 _data 的类级默认值，
-        否则 cfg.batch_size 永远返回类属性里的默认值，kwargs/yaml 覆盖全失效。
-    (B) 嵌套 BasicConfig 默认值经 _copy_default 转 dict，避免共享实例被
-        update 就地合并污染。
+    Key fixes:
+    (A) The decorator strips class-level defaults that would shadow __getattr__ reading _data,
+        otherwise cfg.batch_size always returns the class default and kwargs/yaml overrides are ignored.
+    (B) Nested BasicConfig defaults go through _copy_default into dicts, so shared instances are
+        not polluted by in-place update merges.
     """
 
     annotations: Dict[str, Any] = {}

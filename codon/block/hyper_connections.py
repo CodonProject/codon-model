@@ -17,21 +17,21 @@ def _act(tanh: bool):
 
 class HyperConnection(BasicModel):
     '''
-    一条 Hyper-Connection（对应 decoder block 里的一个残差位置）。
+    A single Hyper-Connection (one residual position inside a decoder block).
 
-    宽度连接把 n 条流加权成一个分支输入，分支算完后深度连接再把输出按 β 加回每一条流
-    （论文 Eq.2-5）。静态 / 动态（论文 Eq.10-13）由 `dynamic` 开关控制；动态参数
-    零初始化 + 小缩放，所以初始化时整层严格等价于 Pre-Norm 残差。
+    The width connection weights the n streams into one branch input; after the branch has run, the depth connection adds its output back to every stream with beta
+    (paper Eq.2-5). Static / dynamic (paper Eq.10-13) is controlled by the `dynamic` switch; the dynamic parameters are
+    zero-initialised with a small scale, so at initialisation the whole layer is exactly a Pre-Norm residual.
 
     Args:
-        dim: 特征维度 d（超隐藏矩阵的每行宽度）。
-        num_streams: 残差流条数 n（论文的 expansion rate）。
-        layer_index: 该连接在层内的序号 k，用来初始化 a_m = e_{k mod n}（论文 Eq.14）。
-        dynamic: 是否启用动态 HC（DHC）。
-        tanh: 动态项是否过 tanh。
-        alpha_scale / beta_scale: 动态宽度 / 深度项的初始缩放 s_α / s_β（论文取 1e-2 量级）。
-        dropout: 分支输出在加回残差前的 dropout。
-        norm: 计算动态参数前的归一化；默认 RMSNorm（论文用 LayerNorm，效果等价）。
+        dim: feature dimension d (width of one row of the hyper hidden matrix).
+        num_streams: number of residual streams n (the paper's expansion rate).
+        layer_index: index k of this connection within the layer, used to initialise a_m = e_{k mod n} (paper Eq.14).
+        dynamic: whether to enable dynamic HC (DHC).
+        tanh: whether the dynamic term goes through tanh.
+        alpha_scale / beta_scale: initial scale of the dynamic width / depth terms, s_alpha / s_beta (the paper uses ~1e-2).
+        dropout: dropout on the branch output before it is added back to the residual.
+        norm: normalisation applied before computing the dynamic parameters; RMSNorm by default (the paper uses LayerNorm, which is equivalent).
     '''
     def __init__(
         self,
@@ -58,11 +58,11 @@ class HyperConnection(BasicModel):
 
         self.norm = norm if norm is not None else RMSNorm(dim)
 
-        # 静态部分（论文 Eq.14）：a_m = e_{k mod n}，a_r = I，β = 1
+        # Static part (paper Eq.14): a_m = e_{k mod n}, a_r = I, beta = 1
         self.static_alpha = nn.Parameter(init_static_alpha(num_streams, self.layer_index))
         self.static_beta = nn.Parameter(torch.ones(num_streams))
 
-        # 动态部分（论文 Eq.10-13）：零初始化，初始化时 tanh(0) = 0，动态项严格为 0
+        # Dynamic part (paper Eq.10-13): zero-initialised, and tanh(0) = 0 at initialisation, so the dynamic term is exactly 0
         if self.dynamic:
             self.dynamic_alpha_fn = nn.Parameter(torch.zeros(dim, num_streams + 1))
             self.dynamic_alpha_scale = nn.Parameter(torch.full((), float(alpha_scale)))
@@ -83,11 +83,11 @@ class HyperConnection(BasicModel):
     ) -> torch.Tensor:
         '''
         Args:
-            streams: [n, B, L, d] 当前超隐藏矩阵。
-            branch: 接受 [B, L, d] 分支输入、返回 [B, L, d] 分支输出。
+            streams: [n, B, L, d] the current hyper hidden matrix.
+            branch: takes the [B, L, d] branch input and returns the [B, L, d] branch output.
 
         Returns:
-            [n, B, L, d] 更新后的超隐藏矩阵。
+            [n, B, L, d] the updated hyper hidden matrix.
         '''
         if streams.shape[0] != self.num_streams:
             raise ValueError(
@@ -116,7 +116,7 @@ class HyperConnection(BasicModel):
 
 @dataclass
 class HyperConnectionOutput:
-    '''超隐藏矩阵形状的输出；字段与 decoder 的 DecoderOutput 对齐，便于模型循环透传。'''
+    '''Output shaped like the hyper hidden matrix; the fields match the decoder's DecoderOutput so the model loop can pass it straight through.'''
     output: torch.Tensor
     past_key_value: Optional[Any] = None
     attention_weights: Optional[torch.Tensor] = None
@@ -125,17 +125,17 @@ class HyperConnectionOutput:
 
 class HyperConnectionBlock(BasicModel):
     '''
-    把一个 decoder block（`GDNDecoder` / `GQADecoder` 等）的两条残差连接
-    （attention 与 FFN）替换成 Hyper-Connections。
+    Replaces the two residual connections (attention and FFN) of a decoder block (`GDNDecoder` / `GQADecoder` etc.)
+    with Hyper-Connections.
 
-    内部结构假设与 chord 的 decoder 一致：
+    The internal structure must match chord's decoder:
         attn_norm -> attn -> dropout -> (+residual)
         ffn_norm  -> ffn  -> dropout -> (+residual)
-    两条连接各有一个 `HyperConnection`，序号按 2·block_index 与 2·block_index + 1 递增，
-    这样 a_m 的初始化会轮流读不同的流（论文 Eq.14 的 k mod n）。
+    Each of the two connections has one `HyperConnection`, with indices advancing as 2*block_index and 2*block_index + 1,
+    so that a_m initialisation cycles through different streams (the paper's Eq.14, k mod n).
 
-    输入输出都是 [n, B, L, d] 的超隐藏矩阵；expand / reduce 由模型在循环外做一次。
-    `attn` 直接暴露内层 attention，`build_cache(layer.attn)` 等既有逻辑无需感知包装。
+    Input and output are both the [n, B, L, d] hyper hidden matrix; expand / reduce happens once in the model, outside the loop.
+    `attn` exposes the inner attention directly, so existing logic such as `build_cache(layer.attn)` needs no awareness of the wrapper.
     '''
     def __init__(
         self,
@@ -151,8 +151,8 @@ class HyperConnectionBlock(BasicModel):
     ):
         super().__init__()
 
-        # 允许传入 HybridDecoder 这类纯委托包装：一直往下拆到真正持有 attn/ffn 的 block，
-        # 这样 checkpoint 里 branch 参数的 key 与不包装时一致（旧权重可直接加载）。
+        # HybridDecoder-style pure-delegation wrappers are allowed: unwrap all the way down to the block that really owns attn/ffn,
+        # so that the branch parameter keys in the checkpoint match the unwrapped case (old weights load directly).
         block = inner
         while not hasattr(block, 'attn_norm'):
             if not hasattr(block, 'inner'):
@@ -207,12 +207,12 @@ class HyperConnectionBlock(BasicModel):
     ) -> HyperConnectionOutput:
         '''
         Args:
-            hidden_states: [n, B, L, d] 超隐藏矩阵（n = num_streams）。
-            其余参数与内层 decoder block 完全一致（attention_mask / position_emb / cache 等）。
+            hidden_states: [n, B, L, d] the hyper hidden matrix (n = num_streams).
+            All other arguments are exactly those of the inner decoder block (attention_mask / position_emb / cache etc.).
 
         Returns:
-            HyperConnectionOutput：output 是 [n, B, L, d]，cache / 注意力权重取自
-            内层 attention 的返回值。
+            HyperConnectionOutput: output is [n, B, L, d]; cache / attention weights come from
+            the inner attention's return value.
         '''
         if hidden_states.shape[0] != self.num_streams:
             raise ValueError(

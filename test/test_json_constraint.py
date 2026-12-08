@@ -25,7 +25,7 @@ from codon.model.sampler import Sampler
 
 
 # ---------------------------------------------------------------------------
-# 一个最小可用的 tokenizer 替身（duck typing），避免测试依赖真实词表文件
+# A minimal duck-typed tokenizer stand-in so the tests do not depend on a real vocab file
 # ---------------------------------------------------------------------------
 
 class _StubFastTokenizer:
@@ -65,7 +65,7 @@ _MULTI_TOKENS = [
     '": "', '", "', '\n  ', '  ', '<|safe_escape|>', '\ufffd',
 ]
 
-#: 词表按顺序编号；特殊 token 与坏 token 放在里面用于验证过滤逻辑
+#: The vocab is numbered in order; special and bad tokens are included to exercise the filtering logic
 _TOKENS = list(dict.fromkeys(_BASE_TOKENS + _MULTI_TOKENS))
 TEXT_TO_ID = {text: index for index, text in enumerate(_TOKENS)}
 BAD_MULTIBYTE_ID = TEXT_TO_ID['\ufffd']
@@ -73,7 +73,7 @@ ESCAPE_ID = TEXT_TO_ID['<|safe_escape|>']
 EOS_ID = len(_TOKENS)
 VOCAB_SIZE = EOS_ID + 1
 
-#: 纯空白 token：随机游走时压低它们的概率，否则容易长时间停在空白上（不是语法问题）
+#: Whitespace-only tokens: lower their probability during the random walk, otherwise it tends to stall on whitespace for a long time (not a grammar issue)
 WHITESPACE_IDS = tuple(
     token_id for token_id, text in enumerate(_TOKENS) if text and text.strip(' \t\n\r') == ''
 )
@@ -96,7 +96,7 @@ def make_vocab():
 
 
 def brute_force_allowed_ids(vocab, grammar):
-    '''每个 token 都真跑一遍 FSM（不做任何剪枝），作为 allowed_ids 的正确性参照。'''
+    '''Run the FSM for every token (no pruning) as the reference for allowed_ids.'''
     out = set()
     for token_id, text in vocab.texts.items():
         probe = grammar.clone(probe=True)
@@ -106,7 +106,7 @@ def brute_force_allowed_ids(vocab, grammar):
 
 
 # ---------------------------------------------------------------------------
-# 测试用的 schema 与极简 schema 校验器（不依赖 jsonschema 包）
+# The test schemas plus a minimal schema validator (no jsonschema dependency)
 # ---------------------------------------------------------------------------
 
 OBJECT_SCHEMA = {
@@ -190,7 +190,7 @@ class TestJSONGrammar(unittest.TestCase):
             grammar = JSONGrammar()
             self.assertFalse(grammar.feed_text(text), f'{text!r} should not be a valid JSON prefix')
 
-        # 被拒的字符会回滚，语法仍然停在最后一个合法前缀上
+        # Rejected characters roll back, so the grammar stays on the last legal prefix
         grammar = JSONGrammar()
         self.assertTrue(grammar.feed_text('{"a": 1'))
         self.assertFalse(grammar.step('x'))
@@ -240,7 +240,7 @@ class TestJSONGrammarSchema(unittest.TestCase):
     def test_strict_object_keys_and_required(self):
         grammar = self.make(OBJECT_SCHEMA)
         self.assertTrue(grammar.feed_text('{"name": "a"'))
-        self.assertFalse(grammar.step('}'))            # 还缺 required 的 kind（状态已回滚）
+        self.assertFalse(grammar.step('}'))            # the required kind is still missing (state rolled back)
         self.assertTrue(grammar.feed_text(', "kind": "speech"'))
         self.assertTrue(grammar.step('}'))
         self.assertTrue(grammar.is_complete)
@@ -250,20 +250,20 @@ class TestJSONGrammarSchema(unittest.TestCase):
         grammar = self.make(OBJECT_SCHEMA)
         self.assertTrue(grammar.step('{'))
         self.assertTrue(grammar.step('"'))
-        self.assertTrue(grammar.step('n'))             # 'name' 的合法前缀
-        self.assertFalse(grammar.step('o'))            # 但没有键名以 'no' 开头（状态回滚）
+        self.assertTrue(grammar.step('n'))             # a legal prefix of 'name'
+        self.assertFalse(grammar.step('o'))            # but no key name starts with 'no' (state rolled back)
         self.assertTrue(grammar.feed_text('ame": "a"'))
         self.assertEqual(grammar.document, '{"name": "a"')
 
     def test_escaped_key_in_strict_object_is_rejected(self):
-        # 严格对象（additionalProperties=false）的键名只接受字面量写法
+        # Strict objects (additionalProperties=false) only accept literal key names
         grammar = self.make(OBJECT_SCHEMA)
         self.assertTrue(grammar.step('{'))
         self.assertFalse(grammar.feed_text('"\\u006eame"'))
-        self.assertTrue(grammar.feed_text('name": "a"'))   # 状态已回滚到键名内部，可继续写
+        self.assertTrue(grammar.feed_text('name": "a"'))   # the state rolled back into the key name, so writing may continue
         self.assertEqual(grammar.document, '{"name": "a"')
 
-        # 自由键名的对象允许转义，且不会被误判成 properties 里出现过的键
+        # Objects with free key names allow escapes and must not mistake them for keys listed in properties
         free = self.make({'type': 'object', 'properties': {'name': {'type': 'string'}}})
         self.assertTrue(free.step('{'))
         self.assertTrue(free.feed_text('"\\u006eame": "a"'))
@@ -281,7 +281,7 @@ class TestJSONGrammarSchema(unittest.TestCase):
         grammar2 = self.make({'type': 'integer'})
         self.assertTrue(grammar2.feed_text('12'))
         self.assertTrue(grammar2.is_complete)
-        self.assertFalse(grammar2.step('.'))           # 已完整，只允许空白
+        self.assertFalse(grammar2.step('.'))           # already complete, only whitespace allowed
 
     def test_enum_values(self):
         grammar = self.make({'enum': ['speech', 'music']})
@@ -310,25 +310,25 @@ class TestJSONGrammarSchema(unittest.TestCase):
 
     def test_array_bounds(self):
         schema = {'type': 'array', 'items': {'type': 'integer'}, 'minItems': 2, 'maxItems': 2}
-        self.assertFalse(self.make(schema).step(']'))   # 顶层不是数组
+        self.assertFalse(self.make(schema).step(']'))   # the top level is not an array
         empty_ok = self.make({'type': 'array', 'items': {'type': 'integer'}})
-        self.assertTrue(empty_ok.feed_text('[]'))       # 没有 minItems 时空数组合法
+        self.assertTrue(empty_ok.feed_text('[]'))       # an empty array is legal without minItems
         self.assertTrue(empty_ok.is_complete)
 
         grammar = self.make(schema)
         self.assertTrue(grammar.feed_text('[1'))
-        self.assertFalse(grammar.step(']'))            # 还差一个
+        self.assertFalse(grammar.step(']'))            # one item is still missing
         self.assertTrue(grammar.feed_text(', 2'))
-        self.assertFalse(grammar.step(','))            # 已经到 maxItems
+        self.assertFalse(grammar.step(','))            # already at maxItems
         self.assertTrue(grammar.step(']'))
         self.assertTrue(grammar.is_complete)
 
     def test_string_length_bounds(self):
         grammar = self.make({'type': 'string', 'minLength': 2, 'maxLength': 3})
         self.assertTrue(grammar.feed_text('"a'))
-        self.assertFalse(grammar.step('"'))            # 太短（状态回滚）
-        self.assertTrue(grammar.feed_text('bc'))       # 正好到 maxLength
-        self.assertFalse(grammar.step('d'))            # 超长
+        self.assertFalse(grammar.step('"'))            # too short (state rolled back)
+        self.assertTrue(grammar.feed_text('bc'))       # exactly reaches maxLength
+        self.assertFalse(grammar.step('d'))            # exceeds the limit
         self.assertTrue(grammar.step('"'))
         self.assertTrue(grammar.is_complete)
 
@@ -396,7 +396,7 @@ class TestJSONGrammarSchema(unittest.TestCase):
 class TestTokenVocab(unittest.TestCase):
     def test_bad_and_special_tokens_filtered(self):
         vocab = make_vocab()
-        self.assertNotIn(BAD_MULTIBYTE_ID, vocab.texts)      # 多字节碎片（\ufffd）
+        self.assertNotIn(BAD_MULTIBYTE_ID, vocab.texts)      # multi-byte fragment (\ufffd)
         self.assertNotIn(ESCAPE_ID, vocab.texts)             # safe_escape
         self.assertNotIn(EOS_ID, vocab.texts)
         self.assertEqual(vocab.vocab_size, VOCAB_SIZE)
@@ -415,8 +415,8 @@ class TestTokenVocab(unittest.TestCase):
         self.assertIn(TEXT_TO_ID['{'], allowed)
         self.assertIn(TEXT_TO_ID[' '], allowed)
         self.assertIn(TEXT_TO_ID['{"'], allowed)
-        self.assertNotIn(TEXT_TO_ID['}'], allowed)           # 还不能直接闭合
-        self.assertNotIn(TEXT_TO_ID['"a"'], allowed)         # 值只能是对象
+        self.assertNotIn(TEXT_TO_ID['}'], allowed)           # cannot close yet
+        self.assertNotIn(TEXT_TO_ID['"a"'], allowed)         # the value must be an object
         self.assertNotIn(EOS_ID, allowed)
 
     def test_string_state_is_fast_path(self):
@@ -426,9 +426,9 @@ class TestTokenVocab(unittest.TestCase):
         grammar = constraint.grammars[0]
         self.assertTrue(grammar.absorbs_plain_text())
         allowed = set(constraint.allowed_token_ids(0))
-        self.assertTrue(set(vocab.plain_ids) <= allowed)     # 纯文字 token 全部合法
-        self.assertIn(TEXT_TO_ID['"'], allowed)              # 可以闭合成字符串
-        self.assertNotIn(TEXT_TO_ID['\n'], allowed)          # 字符串里不允许裸控制字符
+        self.assertTrue(set(vocab.plain_ids) <= allowed)     # all plain-text tokens are legal
+        self.assertIn(TEXT_TO_ID['"'], allowed)              # may close into a string
+        self.assertNotIn(TEXT_TO_ID['\n'], allowed)          # bare control characters are not allowed inside strings
         self.assertEqual(allowed, brute_force_allowed_ids(vocab, grammar))
 
 
@@ -438,13 +438,13 @@ class TestJSONConstraint(unittest.TestCase):
         constraint = JSONConstraint(vocab, mode='object', eos_token_id=EOS_ID)
         sampler = Sampler(temperature=1.0, constraint=constraint)
 
-        # 文档没写完时，即使 eos 的 logits 最高也不能选它
+        # While the document is incomplete eos must not be chosen even with the highest logit
         logits = torch.full((1, VOCAB_SIZE), -10.0)
         logits[0, EOS_ID] = 100.0
         token = int(sampler(logits).item())
         self.assertNotEqual(token, EOS_ID)
 
-        # 写完之后，马上强制 eos
+        # Once complete, force eos immediately
         constraint.reset(1)
         constraint.commit_text('{"a": 1}')
         self.assertTrue(constraint.is_complete)
@@ -499,7 +499,7 @@ class TestJSONConstraint(unittest.TestCase):
 
 
 class TestAllowedIdsExactness(unittest.TestCase):
-    '''剪枝/快路径必须与「逐 token 全量校验」完全一致（否则会悄悄漏掉合法 token）。'''
+    '''Pruning/fast paths must match "validate every token fully" exactly (otherwise legal tokens get silently dropped).'''
 
     def walk_and_compare(self, vocab, constraint, seed, steps=40):
         torch.manual_seed(seed)
@@ -552,7 +552,7 @@ class TestAllowedIdsExactness(unittest.TestCase):
 
 
 class TestForcedJSONFuzz(unittest.TestCase):
-    '''随机 logits 下也必须产出可解析、且符合 schema 的 JSON。'''
+    '''Even with random logits the output must be parseable JSON that satisfies the schema.'''
 
     def run_fuzz(self, schema=None, mode=None, seeds=8, max_steps=512):
         vocab = make_vocab()
@@ -568,7 +568,7 @@ class TestForcedJSONFuzz(unittest.TestCase):
                 pieces.append(vocab.texts.get(token, ''))
             text = ''.join(pieces)
             self.assertTrue(constraint.is_complete, f'seed={seed}: {text!r} never completed')
-            value = json.loads(text)                     # 必须能解析
+            value = json.loads(text)                     # must parse
             if schema is not None:
                 check_schema(value, normalize_schema(schema))
             if mode == 'object':
@@ -584,7 +584,7 @@ class TestForcedJSONFuzz(unittest.TestCase):
     def test_fuzz_schema(self):
         results = list(self.run_fuzz(schema=OBJECT_SCHEMA, seeds=12))
         kinds = {value['kind'] for _, value in results}
-        self.assertTrue(kinds)                           # 至少跑出若干结果
+        self.assertTrue(kinds)                           # at least some results were produced
 
     def test_fuzz_backtracks_into_nested(self):
         schema = {
@@ -596,7 +596,7 @@ class TestForcedJSONFuzz(unittest.TestCase):
         }
         for _, value in self.run_fuzz(schema=schema, seeds=6):
             for item in value.get('a', []):
-                self.assertIn(item, ({}, {'b': 1}))    # properties 里没有 required，空对象也合法
+                self.assertIn(item, ({}, {'b': 1}))    # no required in properties, so an empty object is legal
 
 
 class TestResponseFormat(unittest.TestCase):

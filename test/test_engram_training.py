@@ -480,7 +480,7 @@ class TestPretrainIntegration(unittest.TestCase):
         expected = torch.tensor([[0, 0, 0, 1, 1], [0, 1, 1, 1, 2]])
         self.assertTrue(torch.equal(kwargs['document_ids'], expected))
 
-        # 显式传入的 document_ids 不被覆盖。
+        # Explicitly passed document_ids are not overwritten.
         explicit = torch.zeros_like(ids)
         kept = pipeline._add_document_ids(
             {'input_ids': ids, 'document_ids': explicit})

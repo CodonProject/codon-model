@@ -226,7 +226,7 @@ class MultiHeadAttentionLegacy(BasicModel):
         if self.use_gate:
             G = torch.sigmoid(self.g_proj(hidden_states))
         
-        # 仅在 Prefill 阶段 (q_len > 1) 且显卡支持时启用 Triton Block 算子
+        # Enable the Triton block kernel only in prefill (q_len > 1) and when the GPU supports it
         can_use_triton = self.use_triton and hidden_states.is_cuda and q_len > 1 and not output_attentions
 
         # 1. Query Processing

@@ -70,7 +70,7 @@ class MotifSFT(CodonDataset):
             list(system_prompts) if system_prompts else list(_DEFAULT_SYSTEM_PROMPTS)
         )
         self.seed = seed
-        # 多模态占位符展开参数（需与模型一致：MotifChord+DINOv3 是 16，Whisper 池化 8）
+        # Modality placeholder expansion parameters (must match the model: MotifChord+DINOv3 is 16, Whisper pooling is 8)
         self.patch_size = patch_size
         self.audio_pool_stride = audio_pool_stride
 
@@ -148,7 +148,7 @@ class MotifSFT(CodonDataset):
         tensors = session.to_tensors(pad_to=self.pad_length)
         p = self.pad_length
         if tensors['input_ids'].size(0) > p:
-            # 仅截断张量字段；images 等 list 字段保持原值（纯文本 SFT 为空）。
+            # Truncate tensor fields only; list fields such as images keep their value (empty for text-only SFT).
             tensors = {
                 k: (v[:p].contiguous() if torch.is_tensor(v) else v)
                 for k, v in tensors.items()
@@ -168,8 +168,8 @@ class MotifSFT(CodonDataset):
         start = idx * self.batch_size
         end = start + self.batch_size
         samples = [self._build_sample(g) for g in self.groups[start:end]]
-        # Session.to_tensors 的 images 键是 list[Tensor]（纯文本为空 list），
-        # 不能 torch.stack；只对张量字段做 batch 堆叠，list 字段按样本展平拼接。
+        # The images key of Session.to_tensors is a list[Tensor] (an empty list for text-only input),
+        # so torch.stack cannot be used; only tensor fields are stacked into a batch, list fields are concatenated sample by sample.
         out: dict[str, Any] = {}
         for key in samples[0]:
             vals = [s[key] for s in samples]

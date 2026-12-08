@@ -7,7 +7,7 @@ from tqdm import tqdm
 
 def calculate_md5(file_path: str, chunk_size: int = 8192) -> str:
     '''
-    计算单个文件的 MD5 摘要，带有阅后即焚的进度条。
+    Compute the MD5 digest of a single file, with a self-destructing progress bar.
     '''
     md5_hash = hashlib.md5()
     try:
@@ -33,13 +33,13 @@ def hash_target(target_path: str) -> Dict[str, str]:
                 file_path = os.path.join(root, file)
                 results[file_path] = calculate_md5(file_path)
     else:
-        raise ValueError(f'无效的路径: {target_path}')
+        raise ValueError(f'invalid path: {target_path}')
     
     return results
 
 def main():
-    parser = argparse.ArgumentParser(description='计算文件或目录下所有文件的 MD5 值')
-    parser.add_argument('target', type=str, help='需要计算 MD5 的文件或文件夹路径')
+    parser = argparse.ArgumentParser(description='compute the MD5 of a file or of every file in a directory')
+    parser.add_argument('target', type=str, help='path of the file or folder whose MD5 should be computed')
     args = parser.parse_args()
 
     try:

@@ -62,7 +62,7 @@ class TestQuantize(unittest.TestCase):
 
     def test_triton_quantize_matches_torch(self):
         if not (CUDA and HAS_TRITON):
-            self.skipTest('需要 CUDA + Triton')
+            self.skipTest('requires CUDA + Triton')
         torch.manual_seed(0)
         x = torch.randn(128, 512, device='cuda', dtype=torch.bfloat16)
         q1, s1 = quantize_per_token(x)
@@ -70,13 +70,13 @@ class TestQuantize(unittest.TestCase):
         amax = xx.abs().amax(dim=-1, keepdim=True)
         sc = (amax / 127.0).clamp_min(1e-5)
         q2 = torch.round(xx / sc).clamp_(-127.0, 127.0).to(torch.int8)
-        # 舍入方式（half-even vs 硬件 round）可能有 1 个整数步的差异
+        # Rounding style (half-even vs hardware round) may differ by one integer step
         self.assertLessEqual((q1.int() - q2.int()).abs().max().item(), 1)
         self.assertLess((s1 - sc).abs().max().item(), 1e-6)
 
     def test_triton_quantize_keeps_zero(self):
         if not (CUDA and HAS_TRITON):
-            self.skipTest('需要 CUDA + Triton')
+            self.skipTest('requires CUDA + Triton')
         x = torch.zeros(8, 512, device='cuda', dtype=torch.bfloat16)
         q, s = quantize_per_token(x)
         self.assertEqual(q.abs().max().item(), 0)
@@ -93,22 +93,22 @@ class TestGemm(unittest.TestCase):
         return x, w, xq, sx, wq, sw
 
     def test_fallback_close_to_bf16(self):
-        # CPU 走 torch 退路
-        x, w, xq, sx, wq, sw = self._inputs(K=40)  # K 不满足 16 对齐
+        # CPU takes the torch fallback
+        x, w, xq, sx, wq, sw = self._inputs(K=40)  # K not 16-aligned
         out = int8_gemm(xq, wq, sx, sw)
         self.assertEqual(out.dtype, torch.bfloat16)
         self.assertLess(_rel_err(out, x @ w.t()), 3e-2)
 
     def test_triton_close_to_bf16(self):
         if not (CUDA and HAS_TRITON):
-            self.skipTest('需要 CUDA + Triton')
+            self.skipTest('requires CUDA + Triton')
         x, w, xq, sx, wq, sw = self._inputs(M=512, K=768, N=256)
         out = int8_gemm(xq, wq, sx, sw)
         self.assertLess(_rel_err(out, x @ w.t()), 3e-2)
 
     def test_triton_matches_int_mm(self):
         if not (CUDA and HAS_TRITON):
-            self.skipTest('需要 CUDA + Triton')
+            self.skipTest('requires CUDA + Triton')
         x, w, xq, sx, wq, sw = self._inputs(M=256, K=512, N=128)
         out = int8_gemm(
             xq.cuda(), wq.cuda(), sx.cuda(), sw.cuda()
@@ -191,8 +191,8 @@ class TestInt8Linear(unittest.TestCase):
 
     def test_freeze_is_bit_identical(self):
         torch.manual_seed(0)
-        # 64 → 32 属于窄层：`int8_fast_path_enabled` 会把它打到 bf16 路径，
-        # freeze 前后自然不同；强制 int8 才能验证「冻结只换计算路径、不换数值口径」。
+        # 64 -> 32 is a narrow layer: `int8_fast_path_enabled` sends it to the bf16 path,
+        # so before/after freeze naturally differ; only forcing int8 verifies that freezing changes the compute path but not the numerics.
         layer = Int8Linear(64, 32, force_int8=True)
         x = torch.randn(16, 64)
         before = layer(x)
@@ -200,14 +200,14 @@ class TestInt8Linear(unittest.TestCase):
         self.assertTrue(layer._frozen)
         self.assertEqual(layer.weight_i8.dtype, torch.int8)
         after = layer(x)
-        # 同一份权重、同一量化口径 → 输出应逐位一致
+        # Same weights and quantisation -> outputs must be bit-exact
         self.assertLess(_rel_err(after, before), 1e-6)
         layer.unfreeze()
         self.assertFalse(layer._frozen)
         self.assertIsNone(layer.weight_i8)
 
     def test_narrow_layer_falls_back_to_bf16(self):
-        '''窄层（N < 256）应退化为 bf16 直算，而不是付量化开销。'''
+        '''Narrow layers (N < 256) should degrade to plain bf16 instead of paying quantisation costs.'''
         from codon.qat import int8_fast_path_enabled
 
         self.assertFalse(int8_fast_path_enabled(64, 32))
@@ -217,7 +217,7 @@ class TestInt8Linear(unittest.TestCase):
         layer = Int8Linear(64, 32)
         x = torch.randn(16, 64)
         ref = F.linear(x, layer.weight, layer.bias)
-        # 回落路径就是 `F.linear` + bias，允许 epilogue 的最后一位差异
+        # The fallback is just `F.linear` + bias, allowing last-bit epilogue differences
         self.assertLess(_rel_err(layer(x), ref), 1e-6)
 
     def test_frozen_backward_skips_weight_grad(self):
@@ -241,7 +241,7 @@ class TestApplyQAT(unittest.TestCase):
 
         torch.manual_seed(0)
         moe = MoE(model_dim=16, top_k=2, num_experts=4, num_shared_experts=0)
-        # 先禁掉 dropout，保证数值可比
+        # Disable dropout first so numerics are comparable
         for m in moe.modules():
             if isinstance(m, nn.Dropout):
                 m.p = 0.0
@@ -253,7 +253,7 @@ class TestApplyQAT(unittest.TestCase):
 
         n = apply_int8_qat(moe)
         self.assertGreater(n, 0)
-        self.assertIsInstance(moe.gate, nn.Linear, 'router 必须保持高精度')
+        self.assertIsInstance(moe.gate, nn.Linear, 'router must stay high precision')
         self.assertIsInstance(moe.experts[0].fc1, Int8Linear)
         self.assertIsInstance(moe.experts[0].fc2, Int8Linear)
 

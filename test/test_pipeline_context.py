@@ -1,7 +1,7 @@
-'''PretrainPipeline 的上下文计划默认值测试。
+'''Default-value tests for PretrainPipeline's context plan.
 
-渐进式上下文（Foundation -> Expansion_* -> Stabilization）必须显式开启；
-默认应折叠为 target_context 的单阶段计划。
+Progressive context (Foundation -> Expansion_* -> Stabilization) must be enabled explicitly;
+by default the plan collapses into a single target_context stage.
 '''
 import unittest
 

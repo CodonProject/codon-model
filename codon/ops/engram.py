@@ -22,7 +22,7 @@ mixes all heads of an order with a single broadcast, which is the hot path when
 ``orders=(2, 3)`` and ``num_heads=8``.
 '''
 
-from typing import Optional, Sequence, Union
+from typing import Dict, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn.functional as F
@@ -82,6 +82,28 @@ def make_ngram_salts(
             state = _splitmix64(state)
             finals[n, k] = (state >> 1) & MASK31
     return salts, finals
+
+
+_TABLE_SIZE_CACHE: Dict[Tuple[Tuple[int, ...], str], torch.Tensor] = {}
+
+
+def _size_tensor(table_sizes: Tuple[int, ...], device: torch.device) -> torch.Tensor:
+    '''
+    Cached ``[1, 1, num_tables]`` modulus tensor.
+
+    ``torch.as_tensor(python_tuple, device='cuda')`` is a blocking H2D copy: it
+    drains the device stream on every call, so rebuilding it per Engram layer
+    per forward serializes CPU with the GPU queue. The sizes are static (they
+    come from the config), so cache one copy per (sizes, device).
+    '''
+    key = (tuple(table_sizes), str(device))
+    tensor = _TABLE_SIZE_CACHE.get(key)
+    if tensor is None:
+        if len(_TABLE_SIZE_CACHE) >= 8:
+            _TABLE_SIZE_CACHE.pop(next(iter(_TABLE_SIZE_CACHE)))
+        tensor = torch.as_tensor(table_sizes, dtype=torch.long, device=device).view(1, 1, -1)
+        _TABLE_SIZE_CACHE[key] = tensor
+    return tensor
 
 
 def _mix(x: torch.Tensor, salt: Union[int, torch.Tensor]) -> torch.Tensor:
@@ -259,7 +281,7 @@ def build_ngram_indices(
         tables_out.append(h)
 
     indices = torch.cat(tables_out, dim=-1)  # [B, L, N*K]
-    sizes = torch.as_tensor(table_sizes, dtype=torch.long, device=device).view(1, 1, -1)
+    sizes = _size_tensor(table_sizes, device)
     indices = indices % sizes
     return indices if index_dtype == torch.int64 else indices.to(index_dtype)
 

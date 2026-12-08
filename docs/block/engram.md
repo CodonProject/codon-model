@@ -402,6 +402,14 @@ are dominated by the tiny kernels but still useful for relative comparisons.
 Sharded lookups need a process group, so benchmark them with the distributed
 test or a small script that spawns gloo ranks.
 
+The `[1, 1, num_tables]` modulus tensor used by the hashing kernel is cached per
+`(table_sizes, device)`, so an Engram forward no longer issues a blocking
+`torch.as_tensor(..., device='cuda')` host-to-device copy per layer per step.
+That copy drains the device stream: on an A1 8L/1024-token step with four Engram
+layers it produced a multi-second `as_tensor` bucket in the profile, and removing
+it took the step from 2787 ms to 2574 ms (-7.6%). The cache is bounded (8
+entries); see `test/test_block_optimizations.py` for the regression test.
+
 ## Synthetic demo
 
 ```bash

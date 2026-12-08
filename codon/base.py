@@ -1,14 +1,12 @@
 import torch.nn as nn
-from functools import wraps
 from typing import TypeVar
 
 from codon.mixins import (
     DiagnosticsMixin, ParameterMixin, ExecutionContextMixin, 
     TrainingUtilsMixin, SerializationMixin, FreezeMixin, 
     DeviceDtypeMixin, SnapshotMixin, TraversalMixin,
-    RemoteResourceMixin, BuildMixin
+    RemoteResourceMixin, BuildMixin, SafecodeMixin
 )
-from codon.utils.safecode import safecode as utils_safecode
 
 TBasicModel = TypeVar('TBasicModel', bound='BasicModel')
 
@@ -25,7 +23,8 @@ class BasicModel(
     SnapshotMixin,
     TraversalMixin,
     BuildMixin,
-    RemoteResourceMixin
+    RemoteResourceMixin,
+    SafecodeMixin
 ):
     '''
     Base class for all models. 
@@ -33,7 +32,4 @@ class BasicModel(
     def __init__(self):
         super().__init__()
         self.gradient_checkpointing: bool = False
-        
-    @wraps(utils_safecode)
-    def safecode(self, length: int = 4, exclude_confusing: bool = False) -> str:
-        return utils_safecode(length=length, exclude_confusing=exclude_confusing)
+

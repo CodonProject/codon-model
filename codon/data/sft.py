@@ -42,7 +42,7 @@ _OUTPUT_KEYS = ('output', 'response', 'answer', 'content', 'completion', 'result
 
 
 def _parse_args(v: Any) -> Any:
-    '''把参数尽量解析成结构化对象；已是 str 非 JSON 则原样。'''
+    '''Parse the argument into a structured object where possible; an already-structured non-JSON str is returned as is.'''
     if v is None:
         return ''
     if not isinstance(v, str):
@@ -57,7 +57,7 @@ def _parse_args(v: Any) -> Any:
 
 
 def _content_blocks(content: list) -> tuple:
-    '''按 Anthropic/OpenAI 风格 content 块拆分 -> (texts, thinks, tool_calls)。'''
+    '''Split Anthropic/OpenAI style content blocks -> (texts, thinks, tool_calls).'''
     texts, thinks, calls = [], [], []
     for b in content:
         if isinstance(b, str):
@@ -95,7 +95,7 @@ def _content_blocks(content: list) -> tuple:
 
 
 def _content_to_text(c: Any) -> str:
-    '''content（str / list-of-blocks / dict / 标量）转纯文本，丢弃 think / tool 段。'''
+    '''Convert content (str / list-of-blocks / dict / scalar) to plain text, dropping think / tool segments.'''
     if c is None:
         return ''
     if isinstance(c, str):
@@ -113,7 +113,7 @@ def _content_to_text(c: Any) -> str:
 
 
 def _split_think(content: str):
-    '''把 '<think>...</think>' 段拆出 -> (cot, remaining)。容忍末尾未闭合 <think>。'''
+    '''Split the '<think>...</think>' segment out -> (cot, remaining). Tolerates an unclosed trailing <think>.'''
     if not isinstance(content, str) or '<think>' not in content:
         return '', content
     out, rest = [], content
@@ -131,7 +131,7 @@ def _split_think(content: str):
 
 
 def _extract_tool_calls(m: dict) -> list:
-    '''OpenAI tool_calls / tool_call / 块内工具 -> [{'name','param'}]。'''
+    '''OpenAI tool_calls / tool_call / in-block tools -> [{'name','param'}].'''
     raw = m.get('tool_calls')
     if raw is None:
         raw = m.get('tool_call')
@@ -156,7 +156,7 @@ def _extract_tool_calls(m: dict) -> list:
 
 
 def _normalize_tools(tools: Any) -> list:
-    '''tools 字段（list / JSON str / None）归一化，尽量补 name 提示。'''
+    '''Normalise the tools field (list / JSON str / None), filling in the name hint where possible.'''
     if not tools:
         return []
     if isinstance(tools, str):
@@ -177,7 +177,7 @@ def _normalize_tools(tools: Any) -> list:
 
 
 def _canonicalize_model_content(raw: Any):
-    '''model 的 content（list 块 / str）-> (cot, content_text, tool_calls)。'''
+    '''model content (list blocks / str) -> (cot, content_text, tool_calls).'''
     calls = []
     if isinstance(raw, list):
         texts, thinks, block_calls = _content_blocks(raw)
@@ -191,7 +191,7 @@ def _canonicalize_model_content(raw: Any):
 
 
 def _msg_to_turn(m: dict) -> Optional[dict]:
-    '''原始消息 dict -> 规范 turn（role: human/model/tool_response）。system 返回 None。'''
+    '''Raw message dict -> canonical turn (role: human/model/tool_response). system returns None.'''
     if not isinstance(m, dict):
         return None
     role = str(m.get('role', ''))
@@ -199,11 +199,11 @@ def _msg_to_turn(m: dict) -> Optional[dict]:
         return None
     mapped = _SOURCE_ROLE_MAP.get(role)
     if mapped is None:
-        return None  # 未知 role 忽略
+        return None  # unknown role, ignored
     item: dict = {'role': mapped, 'content': '', 'cot': '', 'tool_call': []}
     calls = _extract_tool_calls(m)
     if mapped == 'model':
-        # dedicated cot 字段优先；再 content 块 thinking；再 <think> 拆分
+        # dedicated cot field first; then thinking content blocks; then <think> splitting
         cot = ''
         for k in _DEDICATED_COT_KEYS:
             v = m.get(k)
@@ -232,7 +232,7 @@ def _msg_to_turn(m: dict) -> Optional[dict]:
 
 
 def _row_to_session_group(row: dict) -> Optional[dict]:
-    '''把 session / messages / conversations / 单轮 形态行 -> 规范 group，失败返回 None。'''
+    '''Turn a session / messages / conversations / single-turn shaped row -> canonical group, None on failure.'''
     if isinstance(row.get('session'), list):
         turns = []
         for t in row['session']:
@@ -314,7 +314,7 @@ def _normalize_tc_list(tc: Any) -> list:
 
 
 def _turn_row_hint(row: dict) -> Optional[str]:
-    '''检测单轮列形态：命中返回 'turn'（供 merge 池），否则 None。'''
+    '''Detect the single-turn column shape: returns 'turn' on a hit (for the merge pool), otherwise None.'''
     if any(k in row for k in _INPUT_KEYS) or any(k in row for k in _OUTPUT_KEYS):
         return 'turn'
     return None
@@ -328,10 +328,10 @@ def _human_from_row(row: dict) -> str:
 
 
 def _model_from_row(row: dict):
-    '''单轮行 -> (human, cot, content)。自动处理 output 内 <think> 与 dedicated cot。'''
+    '''Single-turn row -> (human, cot, content). Handles both <think> inside output and a dedicated cot field.'''
     human = _human_from_row(row)
     out = None
-    # 选一个文本输出列；结构化的（list/dict）优先 content 字段
+    # Pick a text output column; structured (list/dict) values prefer the content field
     for k in _OUTPUT_KEYS:
         if k in row and row.get(k) is not None and k != 'content':
             v = row[k]
@@ -378,24 +378,24 @@ def _render_system(system: Any, tools: list) -> str:
 
 class CodonSFT(CodonDataset):
     '''
-    统一 SFT 数据集：folder 内 jsonl / gzip-jsonl / .json / .parquet 每行自动识别多种格式：
+    Unified SFT dataset: every row of the jsonl / gzip-jsonl / .json / .parquet files inside the folder is auto-detected among several formats:
 
-    1) 新结构 session（完整会话 / 工具对话）::
+    1) New-style session (full conversation / tool conversation)::
 
         {"type":"SFT","system":"...","tool":[...],
          "session":[{"role":"human|model|tool_response","content","cot","tool_call":[...]}]}
 
-    2) OpenAI / agentic ``messages``（或 ShareGPT ``conversations``）：role 可为
-       system/developer/user/assistant/tool/tool_result；content 支持文本或内容块
-       （text / thinking / tool_use…）；assistant 支持 ``tool_calls`` 与 dedicated
-       reasoning 字段；``<think>…</think>`` 自动拆成 cot。
+    2) OpenAI / agentic ``messages`` (or ShareGPT ``conversations``): role may be
+       system/developer/user/assistant/tool/tool_result; content may be text or content blocks
+       (text / thinking / tool_use...); the assistant supports ``tool_calls`` and a dedicated
+       reasoning field; ``<think>...</think>`` is split into cot automatically.
 
-    3) 单轮问答列：``instruction/question/prompt/problem/input`` +
-       ``output/answer/response/completion/content``（含 MotifSFT 的 input/content），
-       answer 内嵌 ``<think>`` 或独立 cot 字段自动拆出思考。这类行默认按
-       ``two/three_turn_prob`` 做伪多对话组群（``merge_turns=False`` 则每条独立）。
+    3) Single-turn QA columns: ``instruction/question/prompt/problem/input`` +
+       ``output/answer/response/completion/content`` (including MotifSFT's input/content),
+       a ``<think>`` embedded in the answer or a dedicated cot field is split out as thinking. These rows are grouped by
+       ``two/three_turn_prob`` into pseudo multi-turn conversations (``merge_turns=False`` keeps each row separate).
 
-    输出与 MotifSFT 一致的预批 dict。会话级 role 统一 human/user / model / tool_response。
+    The output is a pre-batched dict consistent with MotifSFT. Conversation roles are normalised to human/user / model / tool_response.
     '''
 
     def __init__(
@@ -435,7 +435,7 @@ class CodonSFT(CodonDataset):
         self.merge_turns = merge_turns
         self.pattern = pattern
         self.recursive = recursive
-        # 多模态占位符展开参数（需与模型一致：MotifChord+DINOv3 是 16，Whisper 池化 8）
+        # Modality placeholder expansion parameters (must match the model: MotifChord+DINOv3 is 16, Whisper pooling is 8)
         self.patch_size = patch_size
         self.audio_pool_stride = audio_pool_stride
 
@@ -470,7 +470,7 @@ class CodonSFT(CodonDataset):
 
     @staticmethod
     def _iter_json(path: str):
-        '''.json：整文件为单个 dict 或 list[dict]。'''
+        '''.json: the whole file is a single dict or a list[dict].'''
         with open(path, 'r', encoding='utf-8', errors='replace') as fh:
             o = json.load(fh)
         if isinstance(o, list):
@@ -482,7 +482,7 @@ class CodonSFT(CodonDataset):
         try:
             import pyarrow.parquet as pq
         except ImportError:
-            raise ImportError('读取 .parquet 需要 pyarrow，请 pip install pyarrow')
+            raise ImportError('reading .parquet requires pyarrow, please pip install pyarrow')
         pf = pq.ParquetFile(path)
         for batch in pf.iter_batches(batch_size=2048):
             for r in batch.to_pylist(): yield r
@@ -545,7 +545,7 @@ class CodonSFT(CodonDataset):
             i += n
         return groups
 
-    # -------------------------------------------------------------- 编码 / 采样
+    # -------------------------------------------------------------- encoding / sampling
     def _add_turn(self, session: Session, turn: dict) -> None:
         role = turn.get('role')
         if role == 'human':

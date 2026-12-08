@@ -45,9 +45,9 @@ class MMDiTBlock(BasicModel):
 
     def forward(self, x, c, y):
         '''
-        x: 图像特征 [Batch, Seq_img, Dim]
-        c: 文本特征 [Batch, Seq_txt, Dim]
-        y: 全局条件向量 (时间步+池化文本) [Batch, Dim]
+        x: image features [Batch, Seq_img, Dim]
+        c: text features [Batch, Seq_txt, Dim]
+        y: global conditioning vector (timestep + pooled text) [Batch, Dim]
         '''
         (   alpha_x, beta_x, alpha_c, beta_c,
             delta_x, epsilon_x, delta_c, epsilon_c,
@@ -125,9 +125,9 @@ class MMDiTList(BasicModel):
     
     def forward(self, x, c, y):
         '''
-        x: 图像特征 [Batch, Seq_img, Dim]
-        c: 文本特征 [Batch, Seq_txt, Dim]
-        y: 全局条件向量 [Batch, Dim]
+        x: image features [Batch, Seq_img, Dim]
+        c: text features [Batch, Seq_txt, Dim]
+        y: global conditioning vector [Batch, Dim]
         '''
         for block in self.features: x, c = block(x, c, y)
         

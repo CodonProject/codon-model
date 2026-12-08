@@ -3,23 +3,25 @@ GRPO Pipeline: Group Relative Policy Optimization (Shao et al., 2024)
 with Dr.GRPO / DAPO options.
 
 Data flow:
-    prompts → group rollout (每 prompt 生成 G 条, Sampler)
-    → reward_fn (整步单次调用, group-major 顺序)
-    → GRPOLoss.group_advantages (组内归一化, static)
+    prompts -> group rollout (G samples per prompt, Sampler)
+    -> reward_fn (one call per step, group-major order)
+    -> GRPOLoss.group_advantages (within-group normalisation, static)
     → collate [prompt|response|pad] → no-grad old/ref token logprobs
-    → inner iterations: token 级 policy logprobs → GRPOLoss → backward
+    -> inner iterations: token-level policy logprobs -> GRPOLoss -> backward
 
-Alignment convention (关键):
-    utils.token_logprobs 返回 [B, T-1], 位置 i = token i+1 的 logprob。
-    本 pipeline 所有逐 token 张量 (old/ref/policy logprobs, token_mask,
-    advantages) 一律采用该约定; labels 中 -100 标记 prompt/pad。
+Alignment convention (critical):
+    utils.token_logprobs returns [B, T-1], position i = logprob of token i+1.
+    Every per-token tensor in this pipeline (old/ref/policy logprobs, token_mask,
+    advantages) follows that convention; -100 in labels marks prompt/pad.
 """
 
 from codon import *
 from codon.config import field, configclass
 from codon.loss.rl.grpo import GRPOLoss
 from codon.pipeline.base import BasicPipeline, register_pipeline, Callback
-from codon.pipeline.rl.utils import token_logprobs
+from codon.pipeline.rl.utils import (
+    token_logprobs, build_lm_optimizers, rl_state_payload, rl_load_state_payload,
+)
 from codon.utils.tokens import PackedTokenizer
 from codon.model.types.language import CausalLanguageModel
 from codon.utils.session import Session, Message, resolve_token_id
@@ -43,7 +45,7 @@ class GRPOConfig:
     # --- Group sampling ---
     group_size: int = field(
         default=8, validator=lambda x: x >= 2,
-        description='Completions per prompt (G >= 2, 否则组内无信号)',
+        description='Completions per prompt (G >= 2, otherwise the group carries no signal)',
     )
     temperature: float = field(default=1.0, validator=lambda x: x > 0)
     batch_size: int = field(
@@ -59,45 +61,47 @@ class GRPOConfig:
     clip_epsilon: float = field(default=0.2, validator=lambda x: x > 0)
     clip_epsilon_high: Optional[float] = field(
         default=None,
-        description='DAPO clip-higher 上界; None → 与 clip_epsilon 对称',
+        description='DAPO clip-higher upper bound; None -> symmetric with clip_epsilon',
     )
     kl_beta: float = field(
         default=0.001, validator=lambda x: x >= 0,
-        description='KL-to-reference 惩罚系数; 0 关闭 (同时不构建 ref 模型)',
+        description='KL-to-reference penalty; 0 disables it (and no ref model is built)',
     )
     kl_estimator: Literal['k1', 'k3', 'none'] = 'k3'
     token_level_norm: bool = field(
         default=True,
-        description='Token 级归一化; False 复现 sequence 级旧行为',
+        description='Token-level normalisation; False reproduces the old sequence-level behaviour',
     )
 
     # --- Advantage computation ---
     scale_rewards: bool = field(
         default=True,
-        description='False → Dr.GRPO (仅去均值, 不除组内 std)',
+        description='False -> Dr.GRPO (mean-only, no within-group std division)',
     )
     reward_std_eps: float = field(default=1e-6)
     drop_zero_variance_groups: bool = field(
         default=True,
-        description='DAPO dynamic sampling: 全组同奖励的组不参与更新',
+        description='DAPO dynamic sampling: groups with identical rewards are not updated',
     )
     mask_truncated_completions: bool = field(
         default=False,
-        description='DAPO overlong filtering: 未产出 EOS 的截断回复 mask 掉',
+        description='DAPO overlong filtering: mask truncated replies that never emitted EOS',
     )
 
     # --- Inner optimization ---
     num_iterations: int = field(
         default=1, validator=lambda x: x >= 1,
-        description='每个 rollout batch 的内层更新次数',
+        description='Inner update count per rollout batch',
     )
     target_kl: float = field(
         default=0.05, validator=lambda x: x >= 0,
-        description='approx_kl 早停阈值 (loss 模块输出); 0 关闭',
+        description='approx_kl early-stop threshold (loss module output); 0 disables it',
     )
     learning_rate: float = field(default=1e-6, validator=lambda x: x > 0)
     weight_decay: float = field(default=0.0, validator=lambda x: x >= 0)
     max_grad_norm: float = field(default=1.0, validator=lambda x: x > 0)
+    # compile the ref branch (less dispatch on CUDA; stays eager on CPU).
+    compile_ref: bool = field(default=True)
     use_gradient_checkpointing: bool = True
     disable_dropout: bool = True
 
@@ -114,14 +118,14 @@ class GRPOConfig:
         """Cross-field constraints."""
         if self.kl_beta > 0 and self.kl_estimator == 'none':
             raise ValueError(
-                'kl_beta > 0 与 kl_estimator="none" 矛盾: '
-                '要么关闭 kl_beta, 要么选择 k1/k3'
+                'kl_beta > 0 contradicts kl_estimator="none": '
+                'either disable kl_beta or pick k1/k3'
             )
         if (self.clip_epsilon_high is not None
                 and self.clip_epsilon_high < self.clip_epsilon):
             raise ValueError(
-                f'clip_epsilon_high ({self.clip_epsilon_high}) 应 >= '
-                f'clip_epsilon ({self.clip_epsilon}) — DAPO 语义是放宽上界'
+                f'clip_epsilon_high ({self.clip_epsilon_high}) should be >= '
+                f'clip_epsilon ({self.clip_epsilon}) - DAPO semantics loosen the upper bound'
             )
 
 
@@ -135,7 +139,7 @@ class Rollout:
     prompt_ids: List[int]
     response_ids: List[int]
     response_text: str
-    truncated: bool            # 未产出 EOS (hit max_new_tokens)
+    truncated: bool            # never emitted EOS (hit max_new_tokens)
     reward: float = 0.0        # filled by reward_fn
     advantage: float = 0.0     # filled by group normalization
 
@@ -153,8 +157,8 @@ class GRPOPipeline(BasicPipeline):
     - policy (trainable) / reference (frozen, only if kl_beta > 0)
     - GRPOLoss module (clipped surrogate + KL + group advantages static)
     - token-level logprobs via codon.pipeline.rl.utils.token_logprobs
-    - reward_fn contract: 单次调用接收整步全部 completions (group-major
-      顺序), 返回等长 float 列表 — 便于批量奖励模型 / 远程 API
+    - reward_fn contract: one call receives every completion of the step (group-major
+      order) and returns an equally long float list - friendly to batch reward models / remote APIs
     """
 
     def __init__(
@@ -209,22 +213,29 @@ class GRPOPipeline(BasicPipeline):
             if self.raw_ref is not None:
                 self.ref_model = self.raw_ref.to_device(str(self.device))
             else:
-                self.ref_model = copy.deepcopy(self.model)  # 初始 policy
+                self.ref_model = copy.deepcopy(self.model)  # initial policy
             self.ref_model.eval()
-            self.ref_model.gradient_checkpointing = False  # no_grad 下无需重算
+            self.ref_model.gradient_checkpointing = False  # no recompute needed under no_grad
             for p in self.ref_model.parameters():
                 p.requires_grad_(False)
         else:
             self.ref_model = None
 
-        # --- Optimizer ---
-        self.optimizer = torch.optim.AdamW(
-            self.model.parameters(),
+        # ref forward only runs under no_grad: compiled into one graph on CUDA (eager on CPU).
+        self.ref_logprobs = self._token_logprobs_of
+        if self.ref_model is not None and cfg.compile_ref and self.device.type == 'cuda':
+            self.ref_logprobs = torch.compile(self._token_logprobs_of, dynamic=True)
+
+        # --- Optimizer (Engram tables -> RowSparseAdam, dense -> fused AdamW) ---
+        self._optimizers, self._engram_table_ids = build_lm_optimizers(
+            self.model,
             lr=cfg.learning_rate,
             weight_decay=cfg.weight_decay,
+            table_weight_decay=0.0,
         )
+        self.optimizer = self._optimizers['main']
 
-        # --- Special tokens（按逻辑名解析，兼容 A1 [im_end] 与 A2 <|im_end|> 词表）---
+        # --- Special tokens (resolved by logical name, supporting both A1 [im_end] and A2 <|im_end|> vocabularies) ---
         self.pad_id = resolve_token_id(self.tokenizer, cfg.pad_token_str)
         if self.pad_id is None:
             self.pad_id = 0
@@ -238,7 +249,7 @@ class GRPOPipeline(BasicPipeline):
         pass
 
     def optimizers(self) -> Dict[str, Optimizer]:
-        return {'main': self.optimizer}
+        return dict(self._optimizers)
 
     def iterate_epochs(self, dataset: List[Union[str, List[Message]]]):
         """Yield batches of prompts."""
@@ -373,8 +384,8 @@ class GRPOPipeline(BasicPipeline):
         """
         Forward + per-token logprobs [B, T-1].
 
-        Grad mode inherits the caller: train_step 的 policy 分支带梯度,
-        old/ref 分支包在 no_grad 上下文中 — 适配器保持纯转发。
+        Grad mode inherits the caller: the policy branch in train_step carries gradients,
+        old/ref branches sit under no_grad - adapters stay pass-through.
         """
         out = model.forward(
             input_ids=batch['input_ids'],
@@ -403,7 +414,7 @@ class GRPOPipeline(BasicPipeline):
             rollouts.extend(self._rollout_group(prompt))
         num_groups = len(batch)
 
-        # --- Phase 2: rewards — reward_fn 单次调用, 全部 completions ---
+        # --- Phase 2: rewards - one reward_fn call over all completions ---
         rewards = self.reward_fn([r.response_text for r in rollouts])
         assert len(rewards) == len(rollouts), (
             f'reward_fn returned {len(rewards)} rewards for '
@@ -434,7 +445,7 @@ class GRPOPipeline(BasicPipeline):
         kept_groups = int(keep_mask.sum())
 
         if kept_groups == 0:
-            # 全部组零方差: 无梯度信号, 跳过更新 (DAPO dynamic sampling 语义)
+            # every group has zero variance: no gradient signal, skip the update (DAPO dynamic sampling)
             return {
                 **reward_stats,
                 'groups/kept': 0.0,
@@ -458,13 +469,13 @@ class GRPOPipeline(BasicPipeline):
         )
 
         # --- Phase 4: collate + no-grad old/ref logprobs ---
-        # old_logprobs 走 teacher-forced 前向而非采样器逐步记录:
-        # 与训练前向同代码路径 → num_iterations=1 时 ratio 精确为 1
+        # old_logprobs come from a teacher-forced forward, not per-step sampler recording:
+        # same code path as the training forward -> ratio is exactly 1 when num_iterations=1
         bt = self._collate(kept_rollouts, adv_flat)
         with torch.no_grad():
             old_lp = self._token_logprobs_of(self.model, bt)
             ref_lp = (
-                self._token_logprobs_of(self.ref_model, bt)
+                self.ref_logprobs(self.ref_model, bt)
                 if self.ref_model is not None else None
             )
 
@@ -483,15 +494,17 @@ class GRPOPipeline(BasicPipeline):
             )
 
             loss_out.loss.backward()
-            torch.nn.utils.clip_grad_norm_(
-                self.model.parameters(), cfg.max_grad_norm,
-            )
-            self.optimizer.step()
-            self.optimizer.zero_grad()
+            dense = [p for p in self.model.parameters()
+                     if p.requires_grad and id(p) not in self._engram_table_ids]
+            if dense:
+                torch.nn.utils.clip_grad_norm_(dense, cfg.max_grad_norm)
+            for opt in self._optimizers.values():
+                opt.step()
+                opt.zero_grad()
             iterations_run += 1
             it_metrics.append(loss_out.metrics)
 
-            # KL 早停: 消费 loss 模块的 approx_kl, pipeline 不自算 KL
+            # KL early stop: consumes the loss module's approx_kl, the pipeline computes no KL itself
             if (cfg.target_kl > 0
                     and loss_out.metrics['approx_kl'] > 1.5 * cfg.target_kl):
                 break
@@ -528,10 +541,10 @@ class GRPOPipeline(BasicPipeline):
         dataset: Optional[List[Union[str, List[Message]]]] = None,
     ) -> Dict[str, float]:
         """
-        Held-out prompts: mean reward + 组内 std + 回复长度。
+        Held-out prompts: mean reward + within-group std + response length.
 
-        eval/reward_std_within_group → 0 意味着策略塌缩 (组内无差异,
-        归一化失去信号) — GRPO 特有的健康度指标。
+        eval/reward_std_within_group -> 0 means policy collapse (no within-group variation,
+        normalisation carries no signal) - a GRPO-specific health metric.
         """
         if not dataset:
             return {}
@@ -557,7 +570,7 @@ class GRPOPipeline(BasicPipeline):
         }
 
     # ------------------------------------------------------------------ #
-    # Debug: single-group inspection (reward hacking 排查)
+    # Debug: single-group inspection (hunting reward hacking)
     # ------------------------------------------------------------------ #
 
     @torch.no_grad()
@@ -566,8 +579,8 @@ class GRPOPipeline(BasicPipeline):
         prompt: Union[str, List[Message]],
     ) -> Dict[str, Any]:
         """
-        单 prompt 全组报告: 每条 completion 的奖励 + 归一化优势 + 文本。
-        定位 reward hacking (奖励高但文本退化的 completion) 的第一入口。
+        Full-group report for one prompt: reward, normalised advantage and text of each completion.
+        First stop for locating reward hacking (high reward, degraded text).
         """
         if not self._setup_done:
             self.setup()
@@ -603,29 +616,17 @@ class GRPOPipeline(BasicPipeline):
     # ------------------------------------------------------------------ #
 
     def state_payload(self) -> Dict[str, Any]:
-        # Reference model 不入档: 它定义为初始 policy (或显式给定的冻结
-        # 模型), setup() 时重建 — 绝不能吸收训练后的权重
-        return {
-            'model': self.model.state_dict(),
-            'optimizer': self.optimizer.state_dict(),
-        }
+        return rl_state_payload(self)
 
     def load_state_payload(self, payload: Dict[str, Any]) -> None:
-        """
-        Setup-on-demand + 顺序保证: ref model 必须先于 checkpoint 权重
-        从初始 policy deepcopy, 否则 resume 后 KL 锚点漂移。
-        """
-        if not self._setup_done:
-            self.setup()
-        self.model.load_state_dict(payload['model'])
-        self.optimizer.load_state_dict(payload['optimizer'])
+        rl_load_state_payload(self, payload)
 
     # ------------------------------------------------------------------ #
     # Sample printing
     # ------------------------------------------------------------------ #
 
     def _print_samples(self, rollouts: List[Rollout], num_groups: int) -> None:
-        """打印奖励差最大的一组: best vs worst completion."""
+        """Print the group with the largest reward spread: best vs worst completion."""
         cfg = self.config
         if not rollouts:
             return

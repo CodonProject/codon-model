@@ -69,8 +69,8 @@ class MotifA1(CausalLanguageModel):
 
         self.apply(self._init_weights)
 
-        # Engram 在 backbone 初始化之后再建：避免 self.apply(_init_weights)
-        # 覆盖它的零初始化（W_V/conv）和自定义表初始化。
+        # Engram is created after the backbone is initialised: this avoids self.apply(_init_weights)
+        # overwriting its zero initialisation (W_V/conv) and its custom table initialisation.
         self.engram_layers = [int(i) for i in (engram_layers or [])]
         self.engrams = nn.ModuleDict()
         for index in self.engram_layers:
@@ -101,25 +101,25 @@ class MotifA1(CausalLanguageModel):
                 from safetensors.torch import load_file
                 raw = load_file(path)
             except Exception as e:
-                print(f'[MotifA1] 读取 {path} 失败: {e}；回落默认加载')
+                print(f'[MotifA1] failed to read {path}: {e}; falling back to the default load')
                 return super().load(path, strict=strict)
 
             mapped = self._adapt_legacy_state_dict(raw)
             if mapped is not None:
                 missing = [k for k in self.state_dict() if k not in mapped]
                 if missing:
-                    msg = '无法从 checkpoint 解析到权重: ' + ', '.join(missing)
+                    msg = 'could not parse the weights from the checkpoint: ' + ', '.join(missing)
                     if strict:
                         raise RuntimeError(f'[MotifA1] {msg}')
-                    print(f'[MotifA1] 警告: {msg}')
+                    print(f'[MotifA1] warning: {msg}')
                 self.load_state_dict(mapped, strict=strict)
-                print(f'[MotifA1] 已从旧布局 checkpoint 重排加载: {path}')
+                print(f'[MotifA1] reordered and loaded from the legacy checkpoint layout: {path}')
                 return self
         return super().load(path, strict=strict)
 
     def _adapt_legacy_state_dict(self, raw):
-        '''把旧式（gate/up 分离 + decoder norm 用 weight 命名）checkpoint 无损映射到当前结构。
-        若文件已匹配当前结构（融合 gate_up_proj）则返回 None，交由默认加载。'''
+        '''Losslessly map a legacy checkpoint (separate gate/up + decoder norms named weight) onto the current structure.
+        Returns None when the file already matches the current structure (fused gate_up_proj), deferring to the default load.'''
         expected = self.state_dict()
         exp_keys = set(expected)
 
@@ -134,15 +134,15 @@ class MotifA1(CausalLanguageModel):
         def source_for(model_key):
             if model_key in raw:
                 return raw[model_key]
-            # tie 时 token_emb 只落盘一份 proj_out
+            # when tied, token_emb only writes one copy of proj_out
             if model_key == 'token_emb.weight' and 'proj_out.weight' in raw:
                 return raw['proj_out.weight']
-            # decoder 层 RMSNorm: .gamma <- 旧式 .weight（顶层/attention norm 为 torch nn.RMSNorm，key 即 weight，已同名命中）
+            # decoder-layer RMSNorm: .gamma <- legacy .weight (top-level/attention norms are torch nn.RMSNorm, whose key is already weight and matches by name)
             if model_key.endswith('.attn_norm.gamma') or model_key.endswith('.fn_norm.gamma'):
                 alt = model_key.rsplit('.', 1)[0] + '.weight'
                 if alt in raw:
                     return raw[alt]
-            # 融合 MLP: gate_up_proj <- up_proj + gate_proj（up 在前，与 SwiGLU split 语义一致）
+            # fused MLP: gate_up_proj <- up_proj + gate_proj (up first, consistent with the SwiGLU split semantics)
             suf = '.mlp.gate_up_proj.weight'
             if model_key.endswith(suf):
                 pre = model_key[:-len(suf)]

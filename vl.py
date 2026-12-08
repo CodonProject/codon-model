@@ -37,12 +37,12 @@ class MotifA1_VL(BasicModel):
         output_attentions: bool = False
     ) -> CausalLanguageModelOutput:
         '''
-        多模态前向传播。
+        Multimodal forward pass.
         
         Args:
-            input_ids: 文本和占位符序列 [batch_size, seq_len]
-            images: 图像 Tensor 列表
-            image_patch_indices: [batch_size, num_total_patches] 图像占位符在序列中的绝对物理位置
+            input_ids: sequence of text and placeholders [batch_size, seq_len]
+            images: list of image tensors
+            image_patch_indices: [batch_size, num_total_patches] absolute physical positions of the image placeholders in the sequence
         '''
         x = self.language.token_emb(input_ids) # [batch_size, seq_len, hidden_dim]
 
@@ -129,7 +129,7 @@ class MotifA1_VL(BasicModel):
         use_cache: bool = True
     ) -> torch.Tensor:
         '''
-        多模态自回归文本生成方法（首 Token Prefill - 续 Token Decode 管道）
+        Multimodal autoregressive text generation (first-token prefill - continuation decode pipeline)
         '''
         self.eval()
         if sampler is None:

@@ -1,9 +1,9 @@
 '''
-端到端：MotifA1 + 真实 tokenizer，用 CausalLanguageModel.generate(constraint=...) 强制 JSON。
+End to end: MotifA1 + real tokenizer, forcing JSON via CausalLanguageModel.generate(constraint=...).
 
     python test/test_json_e2e.py
 
-会从远端拉 MotifA1-SFT 的权重与词表（首次运行较慢）。
+Pulls MotifA1-SFT weights and vocab from the remote (slow the first run).
 '''
 
 import os
@@ -53,7 +53,7 @@ def main() -> int:
     im_end = tokenizer.token_to_id('[im_end]')
     prompt_len = None
 
-    # ---- 1) 无 schema：只要求是合法 JSON ----
+    # ---- 1) no schema: only legal JSON is required ----
     for mode, schema, instruction in [
         ('object', None, 'Give me a JSON object with a name and an age.'),
         (None, SCHEMA, 'Extract: Aiden is 30 years old and likes python, json.'),
@@ -78,7 +78,7 @@ def main() -> int:
         if schema is not None:
             assert set(value) >= {'name', 'age'}, value
 
-    # ---- 2) 自由采样对照：同样 prompt 下不约束时未必是合法 JSON ----
+    # ---- 2) free-sampling control: the same prompt without constraints need not be legal JSON ----
     session = build_prompt(tokenizer, 'Give me a JSON object with a name and an age.')
     ids = torch.tensor([session.input_ids], dtype=torch.long, device=device)
     with torch.no_grad():
@@ -86,7 +86,7 @@ def main() -> int:
     free_text = tokenizer.decode(free[0, ids.shape[1]:].tolist(), skip_special_tokens=True)
     print(f'[*] unconstrained -> {free_text!r}')
 
-    # ---- 3) chat() 的 response_format 通路（答案段强制 + schema 校验） ----
+    # ---- 3) chat()'s response_format path (enforced answer block + schema validation) ----
     def run_chat(response_format, max_new_tokens, content='Extract: Bob is 41 and likes rust.'):
         chunks = list(chat(
             model=model, tokenizer=tokenizer, device=device,
@@ -103,15 +103,15 @@ def main() -> int:
     print(f'[*] chat(response_format=json_schema) -> finish={reason} {text!r}')
     value = json.loads(text)
     assert set(value) >= {'name', 'age'}, value
-    assert reason == 'stop', 'JSON 完整时应当报 stop'
+    assert reason == 'stop', 'a complete JSON should report stop'
 
-    # 预算不够时：JSON 不完整，但结束原因必须是 length（调用方据此加大预算重试）
+    # Insufficient budget: the JSON is incomplete but the finish reason must be length (callers retry with a bigger budget)
     text, reason = run_chat({'type': 'json_object'}, max_new_tokens=8)
     print(f'[*] chat(json_object, max_new_tokens=8) -> finish={reason} {text!r}')
     self_check = reason == 'length'
-    assert self_check, f'预算用尽应当报 length，实际 {reason}'
+    assert self_check, f'exhausting the budget should report length, got {reason}'
 
-    # text 模式：不做约束
+    # text mode: no constraint
     text_mode, reason = run_chat({'type': 'text'}, max_new_tokens=16, content='hi')
     print(f'[*] chat(response_format=text) -> finish={reason} {text_mode!r}')
     assert reason in ('stop', 'length')

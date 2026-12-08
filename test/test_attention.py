@@ -29,7 +29,7 @@ class TestMultiHeadAttention(unittest.TestCase):
         self.x = torch.randn(self.batch_size, self.seq_len, self.hidden_size, device=self.device)
 
     def test_mutex_hca_csa_error(self):
-        """测试 HCA 和 CSA 的互斥抛错（legacy 多机制类）"""
+        """Tests that HCA and CSA are mutually exclusive (legacy multi-mechanism class)."""
         with self.assertRaises(AssertionError):
             MultiHeadAttentionLegacy(
                 hidden_size=self.hidden_size,
@@ -39,7 +39,7 @@ class TestMultiHeadAttention(unittest.TestCase):
             )
 
     def test_standard_gqa(self):
-        """测试标准 GQA 前向传播与 Cache 更新"""
+        """Tests standard GQA forward and cache updates."""
         model = MultiHeadAttention(
             hidden_size=self.hidden_size,
             num_heads=self.num_heads,
@@ -49,19 +49,19 @@ class TestMultiHeadAttention(unittest.TestCase):
         cache = build_cache(model)
         self.assertIsInstance(cache, KVLayerCache)
 
-        # 1. Prefill 阶段
+        # 1. Prefill phase
         res1 = model(self.x, past_key_value=cache)
         self.assertEqual(res1.output.shape, (self.batch_size, self.seq_len, self.hidden_size))
         self.assertEqual(cache.seq_length, self.seq_len)
 
-        # 2. Decode 单 Step 阶段
+        # 2. Single decode step
         x_next = torch.randn(self.batch_size, 1, self.hidden_size, device=self.device)
         res2 = model(x_next, past_key_value=cache)
         self.assertEqual(res2.output.shape, (self.batch_size, 1, self.hidden_size))
         self.assertEqual(cache.seq_length, self.seq_len + 1)
 
     def test_mla_attention(self):
-        """测试 MLA 机制与 TensorLayerCache（legacy 多机制类）"""
+        """Tests the MLA mechanism with TensorLayerCache (legacy multi-mechanism class)."""
         model = MultiHeadAttentionLegacy(
             hidden_size=self.hidden_size,
             num_heads=self.num_heads,
@@ -79,7 +79,7 @@ class TestMultiHeadAttention(unittest.TestCase):
         self.assertEqual(cache.seq_length, self.seq_len)
 
     def test_hca_attention(self):
-        """测试 HCA (FP4 / FP16) 机制（legacy 多机制类）"""
+        """Tests the HCA (FP4 / FP16) mechanism (legacy multi-mechanism class)."""
         for fp4_option in [True, False]:
             model = MultiHeadAttentionLegacy(
                 hidden_size=self.hidden_size,
@@ -96,12 +96,12 @@ class TestMultiHeadAttention(unittest.TestCase):
             res = model(self.x, past_key_value=cache)
             self.assertEqual(res.output.shape, (self.batch_size, self.seq_len, self.hidden_size))
             
-            # Block 数量验证 (64 / 16 = 4 blocks)
+            # Block count check (64 / 16 = 4 blocks)
             expected_blocks = self.seq_len // 16
             self.assertEqual(cache.seq_length, expected_blocks)
 
     def test_csa_attention(self):
-        """测试 CSA 机制与 Top-K 选择（legacy 多机制类）"""
+        """Tests the CSA mechanism and Top-K selection (legacy multi-mechanism class)."""
         model = MultiHeadAttentionLegacy(
             hidden_size=self.hidden_size,
             num_heads=self.num_heads,
@@ -119,7 +119,7 @@ class TestMultiHeadAttention(unittest.TestCase):
         self.assertEqual(cache.seq_length, self.seq_len // 4)
 
     def test_backward_pass(self):
-        """测试全模式下的训练梯度反向传播（Standard GQA 走纯 MHA，其余走 legacy 多机制类）"""
+        """Tests training gradient backprop across all modes (Standard GQA uses plain MHA, the rest the legacy multi-mechanism class)."""
         configs = [
             {"name": "Standard GQA", "kwargs": {"num_kv_heads": 2}},
             {"name": "MLA", "kwargs": {"q_lora_rank": 64, "kv_lora_rank": 32, "rope_dim": 16}, "legacy": True},

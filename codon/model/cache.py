@@ -17,20 +17,20 @@ class BasicLayerCache:
 
 
 class KVLayerCache(BasicLayerCache):
-    '''标准 MHA/GQA 的 KV 缓存 (K, V 独立存储)
+    '''KV cache for standard MHA/GQA (K and V stored separately)
 
-    底层是「按需指数扩容」的预分配缓冲：每步 decode 只把新的 K/V 写进已有缓冲的
-    尾部切片，而不是像 `torch.cat` 那样每步重新分配并搬运整段 K/V。
+    Backed by an exponentially growing pre-allocated buffer: each decode step writes the new K/V into
+    the tail slice of the existing buffer, instead of `torch.cat`, which reallocates and copies the whole K/V every step.
 
-    `self.k` / `self.v` 始终是逻辑长度 `[..., :seq_length, ...]` 的视图，形状与旧的
-    cat 版本完全一致，调用方（`MultiHeadAttention.forward` 等）无需改动。
+    `self.k` / `self.v` are always views of the logical length `[..., :seq_length, ...]`, with shapes identical to the old
+    cat version, so callers (`MultiHeadAttention.forward` etc.) need no changes.
 
-    为什么值得改：decode 时每层每步都要更新 cache，`torch.cat` 的显存搬运量随序列
-    长度线性增长，累计 O(L^2)；预分配 + 翻倍扩容的累计搬运量是 O(L)，并且省掉每步
-    一次 cudaMalloc/free（本机一次 kernel launch 约 0.32 ms，分配同样不便宜）。
+    Why it matters: during decode every layer updates the cache every step, and `torch.cat`'s copy volume grows linearly with
+    sequence length (O(L^2) in total); pre-allocation + doubling growth copies O(L) in total and also saves one
+    cudaMalloc/free per step (a kernel launch here costs ~0.32 ms, and an allocation is not cheap either).
 
-    扩容策略：需要更多容量时取 `max(2 * capacity, capacity + min_grow)`，与
-    Python `list` 的摊还分析一致；`min_grow` 避免小 prefill 反复扩容。
+    Growth policy: when more capacity is needed, take `max(2 * capacity, capacity + min_grow)`,
+    matching Python list amortisation; `min_grow` avoids repeated growth for small prefills.
     '''
     def __init__(self, grow_factor: float = 2.0, min_grow: int = 64):
         self.k: Optional[torch.Tensor] = None
@@ -47,24 +47,24 @@ class KVLayerCache(BasicLayerCache):
 
     @property
     def is_static(self) -> bool:
-        '''是否为固定窗口模式（`k`/`v` 返回整段容量视图）。'''
+        '''Whether fixed-window mode is on (`k`/`v` return a view of the whole capacity).'''
         return self._static
 
     def enable_static_window(self, capacity: Optional[int] = None) -> 'KVLayerCache':
         '''
-        切到**固定形状 decode 窗口**模式，供 CUDA Graph 使用。
+        Switch to **fixed-shape decode window** mode, for CUDA Graph use.
 
-        普通模式下 `self.k/self.v` 是长度 `seq_length` 的视图，每步 decode 长度 +1，
-        形状随之变化 → 无法 capture。固定窗口模式下：
-        - `k`/`v` 始终返回整段容量 `[..., capacity, ...]` 的视图（形状不变）；
-        - 无效位置由 `attention_mask()` 给出的加法掩码屏蔽；
-        - 每次前向前用 `set_length(pos)` 把写指针设到目标位置（在 graph 外调用）。
+        In normal mode `self.k/self.v` are views of length `seq_length` that grow by one per decode step,
+        so the shape changes every step -> impossible to capture. In fixed-window mode:
+        - `k`/`v` always return a view of the whole capacity `[..., capacity, ...]` (shape constant);
+        - invalid positions are masked by the additive mask from `attention_mask()`;
+        - call `set_length(pos)` before each forward to move the write pointer (outside the graph).
 
         Args:
-            capacity: 期望容量；给定时会先把缓冲扩到至少这么大。
+            capacity: desired capacity; when given, the buffer is grown to at least this size first.
 
         Returns:
-            KVLayerCache: self。
+            KVLayerCache: self.
         '''
         self._static = True
         if capacity is not None and self._k_buf is not None:
@@ -75,7 +75,7 @@ class KVLayerCache(BasicLayerCache):
         return self
 
     def _resize(self, target: int) -> None:
-        '''把缓冲重分配到恰好 `target` 个位置（保留已写入的前缀）。'''
+        '''Reallocate the buffer to exactly `target` positions (keeping the written prefix).'''
         target = max(int(target), self._len)
         if target == self._cap:
             return
@@ -91,16 +91,16 @@ class KVLayerCache(BasicLayerCache):
         self._cap = target
 
     def set_length(self, length: int) -> None:
-        '''把逻辑长度设为 `length`（固定窗口模式下用于把写指针对齐到某个位置）。'''
+        '''Set the logical length to `length` (used in fixed-window mode to align the write pointer to a position).'''
         self._len = int(length)
         self._sync_views()
 
     def attention_mask(self) -> torch.Tensor:
         '''
-        固定窗口模式下给 attention 的加法掩码 `[1, 1, 1, capacity]`：前 `seq_length`
-        位为 0、其余为 `-inf`。
+        In fixed-window mode the additive attention mask passed to attention is `[1, 1, 1, capacity]`:
+        the first `seq_length` positions are 0 and the rest are `-inf`.
 
-        掩码写入是 in-place 的（不重新分配），可以在 graph 外每步更新。
+        The mask is written in place (no reallocation), so it can be refreshed every step outside the graph.
         '''
         if self._k_buf is None:
             raise RuntimeError('attention_mask() called before the cache has any content')
@@ -121,7 +121,7 @@ class KVLayerCache(BasicLayerCache):
 
     @property
     def capacity(self) -> int:
-        '''当前预分配缓冲的序列长度容量（>= seq_length）。'''
+        '''Sequence-length capacity of the current pre-allocated buffer (>= seq_length).'''
         return self._cap
 
     def _grow(self, need: int) -> None:
@@ -178,13 +178,13 @@ class KVLayerCache(BasicLayerCache):
         need = self._len + n
         if need > self._cap:
             if self._static:
-                # 固定窗口不允许重新分配：形状一变 graph 就失效了。
+                # a fixed window forbids reallocation: a shape change invalidates the graph.
                 raise RuntimeError(
                     f'static KV window overflow: need {need} > capacity {self._cap}'
                 )
             self._grow(need)
 
-        # 缓存是推理用的：与旧实现一致，写入不携带梯度图。
+        # Caches are for inference: as in the old implementation, writes carry no gradient graph.
         with torch.no_grad():
             self._k_buf.narrow(self._dim, self._len, n).copy_(k_new)
             self._v_buf.narrow(self._dim, self._len, n).copy_(v_new)
@@ -202,7 +202,7 @@ class KVLayerCache(BasicLayerCache):
         self._mask_buf = None
 
     def to(self, device: torch.device = None, dtype: Optional[torch.dtype] = None) -> 'KVLayerCache':
-        # 兼容 `cache.to(torch.float64)` 这种只给 dtype 的调用
+        # Support dtype-only calls such as `cache.to(torch.float64)`
         if isinstance(device, torch.dtype):
             device, dtype = None, device
         if self._k_buf is not None:
@@ -213,7 +213,7 @@ class KVLayerCache(BasicLayerCache):
 
 
 class TensorLayerCache(BasicLayerCache):
-    '''单张量缓存。适用于 MLA (kv_latent) 和优化后的 KEV (单个 KV 矩阵)'''
+    '''Single-tensor cache. Suits MLA (kv_latent) and the optimised KEV (a single KV matrix)'''
     def __init__(self, concat_dim: int = 1):
         self.tensor: Optional[torch.Tensor] = None
         self.concat_dim = concat_dim
@@ -228,7 +228,7 @@ class TensorLayerCache(BasicLayerCache):
         if self.tensor is None:
             self.tensor = tensor_new.detach()
         else:
-            # 自动检测设备不一致并进行转移
+            # detect a device mismatch and move automatically
             if self.tensor.device != tensor_new.device:
                 self.to(tensor_new.device)
             self.tensor = torch.cat([self.tensor, tensor_new], dim=self.concat_dim)
@@ -244,7 +244,7 @@ class TensorLayerCache(BasicLayerCache):
 
 
 class FourierLayerCache(BasicLayerCache):
-    '''Fourier Mixing 特有的缓存 (卷积状态 + V缓存 + G缓存)'''
+    '''Fourier Mixing specific cache (conv state + V cache + G cache)'''
     def __init__(self):
         self.conv_state: Optional[torch.Tensor] = None
         self.v_cache: Optional[torch.Tensor] = None
@@ -260,7 +260,7 @@ class FourierLayerCache(BasicLayerCache):
             self.v_cache = v_new.detach()
             self.g_cache = g_new.detach()
         else:
-            # 自动检测设备不一致并进行转移
+            # detect a device mismatch and move automatically
             if self.v_cache.device != v_new.device:
                 self.to(v_new.device)
             self.v_cache = torch.cat([self.v_cache, v_new], dim=2)
@@ -283,11 +283,11 @@ class FourierLayerCache(BasicLayerCache):
 
 class LinearAttentionLayerCache(BasicLayerCache):
     '''
-    线性注意力 (Linear Attention / Mamba / Recurrent) 缓存。
+    Linear attention (Linear Attention / Mamba / Recurrent) cache.
 
-    线性注意力的 Cache 是固定大小的状态矩阵，而非变长的 K/V concat：
+    The linear-attention cache is a fixed-size state matrix rather than a variable-length K/V concat:
         numerator  S_t = S_{t-1} + K_t^T * V_t          [Batch, Head, D_k, D_v]
-        normalize  z_t = z_{t-1} + sum(K_t, dim=-1)     [Batch, Head, D_k]  （可选，用于 elu+1 核的归一化）
+        normalize  z_t = z_{t-1} + sum(K_t, dim=-1)     [Batch, Head, D_k]  (optional, normalisation for the elu+1 kernel)
     '''
     def __init__(self):
         self.state: Optional[torch.Tensor] = None    # numerator [B, H, Dk, Dv]
@@ -305,12 +305,12 @@ class LinearAttentionLayerCache(BasicLayerCache):
         norm_increment: torch.Tensor = None,
     ) -> torch.Tensor:
         '''
-        累加线性注意力状态。
+        Accumulate the linear-attention state.
 
         Args:
-            state_increment: numerator 增量 [B, H, Dk, Dv]。
-            steps: 本步推进的 token 数（默认 1，供 seq_length 计数）。
-            norm_increment: 归一化 z 增量 [B, H, Dk]；None 表示不使用归一化分母。
+            state_increment: numerator increment [B, H, Dk, Dv].
+            steps: number of tokens advanced this step (default 1, used for seq_length accounting).
+            norm_increment: normalisation z increment [B, H, Dk]; None means no normalisation denominator.
         '''
         if self.state is None:
             self.state = state_increment.detach()
@@ -345,20 +345,20 @@ class LinearAttentionLayerCache(BasicLayerCache):
 
 class GatedDeltaAttentionLayerCache(BasicLayerCache):
     '''
-    GatedDeltaNet 的固定大小状态缓存。
+    Fixed-size state cache for GatedDeltaNet.
 
-    与 LinearAttentionLayerCache 不同：delta rule 是「先遗忘再写入」
-    S = S·exp(g) + kᵀ(β(v − kᵀS))，不是加法累加，也无需归一化分母；
-    另需三份 depthwise short conv 的历史缓存。
+    Unlike LinearAttentionLayerCache, the delta rule forgets before writing:
+    S = S·exp(g) + k^T(β(v − k^T S)); it is not an additive accumulation and needs no normalisation denominator,
+    but it does need the history of three depthwise short convs.
     '''
     def __init__(self, state=None, conv_state=None, seq_len=0):
-        self.state = state          # [B, H, Dk, Dv] 带遗忘的 delta-rule 状态
-        self.conv_state = conv_state  # (cq, ck, cv) 各 [B, D, conv_size-1]
+        self.state = state          # [B, H, Dk, Dv] delta-rule state with forgetting
+        self.conv_state = conv_state  # (cq, ck, cv), each [B, D, conv_size-1]
         self._seq_len = seq_len
 
     @classmethod
     def from_payload(cls, payload, seq_len=0):
-        '''从 prefill 的 payload 状态构建 cache，供后续 decode 使用。'''
+        '''Build the cache from the prefill payload state for subsequent decoding.'''
         return cls(state=payload['state'], conv_state=payload['conv_state'], seq_len=seq_len)
 
     @property
@@ -366,7 +366,7 @@ class GatedDeltaAttentionLayerCache(BasicLayerCache):
         return self._seq_len
 
     def update(self, state, conv_state, steps=1):
-        '''覆盖式写入：递归状态与 conv 历史整体替换，不累加。'''
+        '''Overwrite semantics: the recurrent state and conv history are replaced wholesale, not accumulated.'''
         self.state = state.detach()
         self.conv_state = tuple(c.detach() for c in conv_state)
         self._seq_len += steps
@@ -387,15 +387,15 @@ class GatedDeltaAttentionLayerCache(BasicLayerCache):
 
 class KimiDeltaAttentionLayerCache(GatedDeltaAttentionLayerCache):
     '''
-    Kimi DeltaNet (KDA) 的固定大小状态缓存。
+    Fixed-size state cache for Kimi DeltaNet (KDA).
 
-    状态布局与 GatedDeltaAttentionLayerCache 完全一致：
-      - state: [B, H, Dk, Dv] 带遗忘的 delta-rule 状态；
-      - conv_state: (cq, ck, cv) 三份 depthwise short conv 历史。
+    The state layout is identical to GatedDeltaAttentionLayerCache:
+      - state: [B, H, Dk, Dv] delta-rule state with forgetting;
+      - conv_state: (cq, ck, cv), the histories of three depthwise short convs.
 
-    KDA 与 GDN 的区别仅在衰减是「每通道对角」而非「每头标量」，状态本身同形，
-    故直接继承其实现（from_payload / update / reset / to 全部沿用）。
-    继承也保证 exp_loop._payload_to_cache 的 isinstance 分派能直接复用。
+    KDA differs from GDN only in that the decay is a per-channel diagonal instead of a per-head scalar; the state itself has the same shape,
+    so this class inherits that implementation directly (from_payload / update / reset / to are all reused).
+    Inheriting also lets exp_loop._payload_to_cache reuse the same isinstance dispatch.
     '''
 
 
@@ -517,23 +517,23 @@ class ModelCache:
 
 def build_cache(layer: object) -> BasicLayerCache:
     '''
-    按 layer 的机制特征创建对应 KV 缓存。
+    Create the matching KV cache from the layer's mechanism features.
 
     - MultiHeadFourier → FourierLayerCache
     - MultiHeadAttentionKEV → TensorLayerCache(concat_dim=2)
-    - MLA（kv_lora_rank > 0）→ TensorLayerCache(concat_dim=1)
-    - HCA（use_hca）→ HCALayerCache
-    - CSA（use_csa）→ CSALayerCache
-    - 标准 MHA / GQA（含纯 MultiHeadAttention 与 legacy 各模式）→ KVLayerCache
+    - MLA(kv_lora_rank > 0)→ TensorLayerCache(concat_dim=1)
+    - HCA(use_hca)→ HCALayerCache
+    - CSA(use_csa)→ CSALayerCache
+    - standard MHA / GQA (plain MultiHeadAttention and every legacy mode) -> KVLayerCache
     - BasicLinearAttention → LinearAttentionLayerCache
 
-    注意：为避免与 codon.block.attention 的模块级 import 环，本函数
-    （而非模块顶层）延迟 import 具体注意力类型。
+    Note: to avoid a module-level import cycle with codon.block.attention, this function imports the
+    concrete attention types lazily instead of at module top level.
     '''
     if hasattr(layer, 'module'):
         layer = layer.module
 
-    # 1) 属性路由（先）：MLA/HCA/CSA 特征可直接由属性判定
+    # 1) attribute routing (first): MLA/HCA/CSA features are detectable straight from attributes
     if getattr(layer, 'use_hca', False):
         return HCALayerCache(fp4_storage=getattr(layer, 'hca_fp4_storage', True))
     if getattr(layer, 'use_csa', False):
@@ -541,8 +541,8 @@ def build_cache(layer: object) -> BasicLayerCache:
     if getattr(layer, 'kv_lora_rank', 0) > 0:
         return TensorLayerCache(concat_dim=1)
 
-    # 2) 声明式路由：若 layer 覆写了 cache_type() 类方法（非契约默认值），优先采用。
-    #    供 BasicAttention 系各机制声明自己的缓存类型（如线性注意力 → LinearAttentionLayerCache）。
+    # 2) declarative routing: prefer a cache_type() class method overridden by the layer (not the contract default).
+    #    Lets BasicAttention mechanisms declare their own cache type (e.g. linear attention -> LinearAttentionLayerCache).
     declared = getattr(type(layer), 'cache_type', None)
     if declared is not None:
         from codon.block.attention.base import BasicAttention as _BasicAttn
@@ -552,7 +552,7 @@ def build_cache(layer: object) -> BasicLayerCache:
                 return LinearAttentionLayerCache()
             return declared_type()
 
-    # 3) 类型路由（后）：标准 MHA/GQA / KEV / Fourier
+    # 3) type routing (last): standard MHA/GQA / KEV / Fourier
     from codon.block.attention.mha import MultiHeadAttention as _MHA
     from codon.block.attention._legacy import MultiHeadAttentionLegacy as _Legacy
     from codon.block.attention._legacy import MultiHeadAttentionKEV as _KEV
@@ -565,7 +565,7 @@ def build_cache(layer: object) -> BasicLayerCache:
     if isinstance(layer, _MHA):
         return KVLayerCache()
     if isinstance(layer, _Legacy):
-        # legacy 多机制实例：无 hca/csa/lora 特征时即标准 MHA/GQA 分支
+        # legacy multi-mechanism instance: no hca/csa/lora features means the standard MHA/GQA branch
         return KVLayerCache()
 
     raise TypeError(f'Unsupported layer type for cache creation: {type(layer).__name__}')

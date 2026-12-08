@@ -28,7 +28,7 @@ def compute_template_matching_map(
 
     N, C, H, W = image_tensor.shape
     _, C_t, h, w = template_tensor.shape
-    assert C == C_t, f"图像通道数 ({C}) 与模板通道数 ({C_t}) 不匹配！"
+    assert C == C_t, f"image channels ({C}) do not match template channels ({C_t})!"
 
     ones_kernel = torch.ones((1, C, h, w), device=device, dtype=torch.float32)
 
@@ -68,7 +68,7 @@ def compute_template_matching_map(
         response_map = numerator / torch.clamp(denominator, min=1e-8)
 
     else:
-        raise ValueError(f"不支持的匹配 method: {method}")
+        raise ValueError(f"unsupported matching method: {method}")
 
     return response_map.squeeze().cpu().numpy()
 

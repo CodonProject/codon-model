@@ -17,12 +17,12 @@ except ImportError:
 
 
 def get_gpu_memory_mb():
-    """获取当前 GPU 已分配的最大显存 (MB)"""
+    """Largest allocated GPU memory so far (MB)."""
     return torch.cuda.max_memory_allocated() / (1024 ** 2)
 
 
 def benchmark_mode(mode_name, model_kwargs, batch_size=2, seq_len=4096, decode_steps=100, device="cuda"):
-    """针对指定模式运行 Prefill 和 Decode Benchmark"""
+    """Runs the prefill and decode benchmark for one mode."""
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
     
@@ -36,7 +36,7 @@ def benchmark_mode(mode_name, model_kwargs, batch_size=2, seq_len=4096, decode_s
             **model_kwargs
         ).to(device).eval()
 
-        # --- 1. Prefill 阶段 ---
+        # --- 1. Prefill phase ---
         x_prefill = torch.randn(batch_size, seq_len, hidden_size, device=device)
         cache = build_cache(model)
 
@@ -58,7 +58,7 @@ def benchmark_mode(mode_name, model_kwargs, batch_size=2, seq_len=4096, decode_s
         prefill_time_ms = start_event.elapsed_time(end_event)
         prefill_mem_mb = get_gpu_memory_mb()
 
-        # --- 2. Decode 阶段 ---
+        # --- 2. Decode phase ---
         x_decode = torch.randn(batch_size, 1, hidden_size, device=device)
         
         for _ in range(5):
@@ -85,7 +85,7 @@ def benchmark_mode(mode_name, model_kwargs, batch_size=2, seq_len=4096, decode_s
         }
 
     except Exception as e:
-        # CUDA 异常隔离：清理失败上下文
+        # CUDA error isolation: clean up the failed context
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
         return {
@@ -99,7 +99,7 @@ def benchmark_mode(mode_name, model_kwargs, batch_size=2, seq_len=4096, decode_s
 
 def run_benchmarks():
     if not torch.cuda.is_available():
-        print("CUDA 不可用，性能基准测试必须在 GPU 上运行。")
+        print("CUDA unavailable; the performance benchmark must run on a GPU.")
         return
 
     device = "cuda"

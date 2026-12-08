@@ -63,7 +63,7 @@ class TestPack(unittest.TestCase):
     def test_triton_matches_torch(self):
         if not (CUDA and hasattr(torch, 'cuda')):
             self.skipTest('CUDA kernel only')
-        # 大于 `_UNPACK_MIN_NUMEL` 才会走 Triton 解包路径。
+        # Only above `_UNPACK_MIN_NUMEL` does unpacking take the Triton path.
         q = torch.randint(-INT4_MAX, INT4_MAX + 1, (512, 512), dtype=torch.int8, device='cuda')
         packed = pack_int4(q)
         fast = unpack_int4(packed)
@@ -95,8 +95,8 @@ class TestWeightQuant(unittest.TestCase):
         self.assertTrue(torch.all(scale > 0))
 
     def test_error_level_is_4bit(self):
-        # per-channel int4 的误差应该落在「几个百分点到十几百分点」，
-        # 而不是 int8 的 ~1%；这条断言同时护栏住未来改坏 scale 的情况。
+        # per-channel int4 error should land in the 'a few to a dozen percent' range,
+        # not int8's ~1%; this assertion also guards against future scale breakage.
         w = torch.randn(64, 128) * 0.02
         packed, scale = quantize_weight_int4(w)
         err = _rel_err(dequantize_int4(packed, scale), w)
@@ -110,7 +110,7 @@ class TestWeightQuant(unittest.TestCase):
         self.assertEqual(out.dtype, torch.bfloat16)
 
     def test_group_wise_shapes_and_error(self):
-        # group-wise 的 scale 每个 K/G 一组：误差应该严格小于 per-channel。
+        # group-wise scales are one per K/G group: error must be strictly lower than per-channel.
         w = torch.randn(64, 256) * 0.02
         packed_c, scale_c = quantize_weight_int4(w)
         packed_g, scale_g = quantize_weight_int4(w, group_size=64)
@@ -123,7 +123,7 @@ class TestWeightQuant(unittest.TestCase):
     def test_group_size_validation(self):
         w = torch.randn(8, 64)
         with self.assertRaises(ValueError):
-            quantize_weight_int4(w, group_size=48)  # 不整除 K
+            quantize_weight_int4(w, group_size=48)  # does not divide K
         with self.assertRaises(ValueError):
             quantize_weight_int4(w, group_size=0)
         with self.assertRaises(ValueError):
@@ -163,7 +163,7 @@ class TestInt4Gemm(unittest.TestCase):
         bias = torch.randn(256, **_dev(torch.bfloat16))
         a = int4_gemm(xq, w4, sx, s4)
         b = int4_gemm(xq, w4, sx, s4, bias=bias)
-        # 减回去时 bias 已是 bf16 结果的一部分，误差按 bf16 舍入放宽。
+        # Subtracting back, the bias is already part of the bf16 result, so tolerance is relaxed to bf16 rounding.
         self.assertLess(_rel_err(b - bias, a), 2e-2)
 
     def test_w4a8_linear_close_to_bf16(self):
@@ -171,20 +171,20 @@ class TestInt4Gemm(unittest.TestCase):
         x = torch.randn(64, 128, **_dev(torch.bfloat16))
         out = w4a8_linear(x, w)
         ref = F.linear(x, w, None)
-        # 4-bit 权重 + 8-bit 激活：相对误差在 10% 量级，cos 仍然很高。
+        # 4-bit weights + 8-bit activations: relative error around 10% while cosine stays high.
         self.assertLess(_rel_err(out, ref), 0.2)
         cos = F.cosine_similarity(out.float().flatten(), ref.float().flatten(), dim=0)
         self.assertGreater(cos.item(), 0.98)
 
     def test_group_wise_matches_reference(self):
-        # group-wise 走「解包 + 按组 scale」，结果应与 float32 反量化参考一致。
+        # group-wise goes 'unpack + per-group scale' and must match the float32 dequant reference.
         xq, sx, w4, s4 = self._inputs(64, 256, 256)[2:]
         ref = (xq.float() * sx.float()) @ dequantize_int4(w4, s4, dtype=torch.float32).T
         out = int4_gemm(xq, w4, sx, s4, group_size=64)
         self.assertLess(_rel_err(out, ref), 5e-3)
 
     def test_small_group_falls_back_but_stays_correct(self):
-        # GROUP < 32 时 tl.dot 的收缩维不够，只能走 torch 退路：慢但结果要对。
+        # GROUP < 32 leaves tl.dot's contraction dim too small, so it falls back to torch: slow but correct.
         xq, sx, w4, s4 = self._inputs(32, 128, 128)[2:]
         packed, scale = quantize_weight_int4(
             dequantize_int4(w4, s4, dtype=torch.float32), group_size=16)
@@ -247,7 +247,7 @@ class TestInt4Linear(unittest.TestCase):
         self.assertFalse(torch.equal(layer(x), F.linear(x, layer.weight, layer.bias)))
 
     def test_frozen_small_rows_falls_back_to_master(self):
-        # 不用 force_int4：`force_int4` 的语义就是「冻结后也强制走量化」（与 int8 一致）。
+        # No force_int4: its semantics are 'force quantisation even when frozen' (same as int8).
         torch.manual_seed(0)
         lin = nn.Linear(256, 512, bias=True, **_dev(torch.bfloat16))
         layer = Int4Linear.from_linear(lin).to(**_dev(torch.bfloat16))
@@ -263,7 +263,7 @@ class TestInt4Linear(unittest.TestCase):
         out = layer(x)
         ref = F.linear(x, layer.weight.detach(), layer.bias)
         rel = _rel_err(out, ref)
-        self.assertGreater(rel, 1e-4)   # 确实走了量化路径
+        self.assertGreater(rel, 1e-4)   # the quantised path really ran
         self.assertLess(rel, 0.2)
 
     def test_unfreeze_restores_qat(self):
@@ -281,7 +281,7 @@ class TestInt4Linear(unittest.TestCase):
         torch.manual_seed(1234)
         first = torch.randn(4)
         second = torch.randn(4)
-        # 重置同一 seed 后再走一遍：中间插入 `from_linear` 不应改变第二次取值。
+        # Re-run after resetting the same seed: inserting `from_linear` in between must not change the second draw.
         torch.manual_seed(1234)
         again_first = torch.randn(4)
         Int4Linear.from_linear(lin)
@@ -353,13 +353,13 @@ class TestInt4Policy(unittest.TestCase):
         layers = [l for l in m.modules() if isinstance(l, Int4Linear)]
         self.assertEqual(len(layers), 2)
         self.assertTrue(all(l.group_size == 64 for l in layers))
-        # 冻结时才落成 `[out, in // group]` 的 scale：in=64、group=64 → 每行一个。
+        # Only on freeze does the scale become `[out, in // group]`: in=64, group=64 -> one per row.
         layers[0].freeze()
         self.assertEqual(tuple(layers[0].weight_scale.shape), (128, 1))
 
 
 class TestInt4PairFusion(unittest.TestCase):
-    '''MoE 专家的 gate/up 两条 int4 投影合成一次 GEMM。'''
+    '''The gate/up int4 projections of an MoE expert fuse into one GEMM.'''
 
     def _layers(self, in_features=256, out_features=512, group_size=None, seed=0):
         torch.manual_seed(seed)
@@ -405,19 +405,19 @@ class TestInt4PairFusion(unittest.TestCase):
         self.assertTrue(int4_pair_enabled(g_same, u_same))
         g64, _ = self._layers(group_size=64)
         _, u_chan = self._layers()
-        self.assertFalse(int4_pair_enabled(g64, u_chan))  # group 不一致
+        self.assertFalse(int4_pair_enabled(g64, u_chan))  # group mismatch
 
     def test_pair_enabled_rejects_mixed_layers(self):
         g, u = self._layers()
         u8 = Int8Linear.from_linear(
             nn.Linear(256, 512, bias=False, **_dev(torch.bfloat16)), force_int8=True)
-        self.assertFalse(int4_pair_enabled(g, u8))  # int4 + int8 不行
+        self.assertFalse(int4_pair_enabled(g, u8))  # int4 + int8 is not allowed
         plain = nn.Linear(256, 512, bias=False, **_dev(torch.bfloat16))
         self.assertFalse(int4_pair_enabled(g, plain))
 
 
 class TestMoEInt4Experts(unittest.TestCase):
-    '''`codon.block.moe.MoE` 的专家在 int4 QAT 下走「gate/up 一次 GEMM」的路径。'''
+    '''Under int4 QAT the experts of `codon.block.moe.MoE` take the 'gate/up in one GEMM' path.'''
 
     def _moe(self):
         from codon.block.moe import MoE
@@ -433,7 +433,7 @@ class TestMoEInt4Experts(unittest.TestCase):
         import codon.qat as qat_pkg
 
         moe, ref = self._moe()
-        # MoE 的专家名是 `experts.<i>.gate_proj`，没有 'ffn' 字样，这里显式替换。
+        # MoE expert names are `experts.<i>.gate_proj` with no 'ffn', so replace explicitly here.
         for expert in moe.experts:
             expert.gate_proj = Int4Linear.from_linear(
                 expert.gate_proj, force_int4=True, group_size=64)
@@ -455,7 +455,7 @@ class TestMoEInt4Experts(unittest.TestCase):
             out = moe(x.reshape(-1, 64)).output
         finally:
             qat_pkg.fused_gate_up_int4 = original
-        self.assertGreater(len(calls), 0, 'int4 专家的 gate/up 没有走融合路径')
+        self.assertGreater(len(calls), 0, 'the gate/up of int4 experts did not take the fused path')
         ref_out = ref(x.reshape(-1, 64)).output
         self.assertLess(_rel_err(out, ref_out), 0.25)
         cos = F.cosine_similarity(out.float().flatten(), ref_out.float().flatten(), dim=0)

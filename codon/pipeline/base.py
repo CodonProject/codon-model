@@ -1,5 +1,5 @@
-from codon.pipeline.callback import *
-from codon.utils.safecode import safecode as utils_safecode
+from codon.pipeline.callback import Callback
+from codon.mixins import SafecodeMixin
 from torch.optim import Optimizer
 
 import random
@@ -10,15 +10,16 @@ import os
 import inspect
 
 from abc import abstractmethod
+from dataclasses import dataclass
 from enum import Enum, auto
-from functools import wraps
-from typing import Optional, List, Dict, Callable, Iterator
+from typing import Optional, List, Dict, Callable, Iterator, Any, Type, Union
 
 import torch
+import torch.nn as nn
 
 
-#: 训练步里可以从 batch dict 直接透传给 `forward` 的多模态 / 结构字段。
-#: `input_ids` 之外的都是可选字段：纯文本 batch 只会挑到 input_ids（+ attention_mask）。
+#: Multimodal / structural batch fields a training step may pass straight to ``forward``.
+#: Everything besides ``input_ids`` is optional: text batches only yield input_ids (+ attention_mask).
 MODEL_BATCH_KEYS: tuple = (
     'input_ids',
     'images', 'image_patch_indices', 'image_patch_id',
@@ -29,15 +30,15 @@ MODEL_BATCH_KEYS: tuple = (
     'attention_mask',
 )
 
-#: batch 字段名 -> `forward` 形参名（Session/数据集沿用 HF 的 attention_mask 叫法）
+#: batch field name -> ``forward`` parameter name (Session/datasets follow HF's attention_mask naming)
 MODEL_BATCH_ALIASES: Dict[str, str] = {'attention_mask': 'mask'}
 
 
 def move_to_device(value, device):
-    '''递归把（可能嵌套的）张量搬到 device。
+    '''Recursively move (possibly nested) tensors to the device.
 
-    多模态的 `images` 既可能是扁平列表，也可能是「每 batch 行一个子列表」，压平会丢掉
-    batch 归属，因此这里逐层重建容器而不是 flatten。
+    Multimodal ``images`` may be a flat list or one sub-list per batch row; flattening would lose
+    batch ownership, so containers are rebuilt level by level instead of flattened.
     '''
     if isinstance(value, torch.Tensor):
         return value.to(device)
@@ -45,12 +46,49 @@ def move_to_device(value, device):
         return [move_to_device(v, device) for v in value]
     if isinstance(value, tuple):
         return tuple(move_to_device(v, device) for v in value)
+    if isinstance(value, dict):
+        return {k: move_to_device(v, device) for k, v in value.items()}
     return value
 
 
+def split_chunk_slices(size: int, chunks: int) -> List[slice]:
+    '''Split ``[0, size)`` as evenly as possible into at most ``chunks`` slices (for gradient accumulation).'''
+    chunks = max(1, min(int(chunks), int(size)))
+    if chunks <= 1:
+        return [slice(0, size)]
+    bounds = [i * size // chunks for i in range(chunks + 1)]
+    return [slice(bounds[i], bounds[i + 1]) for i in range(chunks)]
+
+
+def slice_batch_value(value, chunk: slice, batch_size: int):
+    '''Split model inputs along the batch dim (only when dim 0 equals ``batch_size``; shared constants pass through).'''
+    if isinstance(value, torch.Tensor):
+        if value.dim() > 0 and value.shape[0] == batch_size:
+            return value[chunk]
+        return value
+    if isinstance(value, (list, tuple)):
+        if len(value) == batch_size:
+            return type(value)(slice_batch_value(v, chunk, batch_size) for v in value)
+        return value
+    if isinstance(value, dict):
+        return {k: slice_batch_value(v, chunk, batch_size) for k, v in value.items()}
+    return value
+
+
+_ACCEPTED_KWARGS_UNSET = object()
+
+
 def forward_accepted_kwargs(model) -> Optional[set]:
-    '''`forward` 接受的形参名集合；签名收 `**kwargs` 或不可检视时返回 None（表示「照单全收」）。'''
-    target = getattr(model, '_orig_mod', model)          # 解开 torch.compile 包装
+    '''Set of parameter names ``forward`` accepts; None when the signature takes ``**kwargs`` or is not inspectable (accept anything).
+
+    Cached on the model instance: ``inspect.signature`` costs tens of microseconds and this sits on
+    the hot path of every training step. ``forward``'s signature never changes during the instance lifetime,
+    so the cache is safe; ``None`` (accept anything) is cached too.
+    '''
+    target = getattr(model, '_orig_mod', model)          # unwrap torch.compile
+    cached = getattr(target, '_codon_accepted_kwargs', _ACCEPTED_KWARGS_UNSET)
+    if cached is not _ACCEPTED_KWARGS_UNSET:
+        return cached
     forward = getattr(target, 'forward', None)
     if forward is None:
         return None
@@ -58,16 +96,21 @@ def forward_accepted_kwargs(model) -> Optional[set]:
         params = inspect.signature(forward).parameters
     except (TypeError, ValueError):
         return None
-    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
-        return None
-    return set(params)
+    accepted = None
+    if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        accepted = set(params)
+    try:
+        target._codon_accepted_kwargs = accepted
+    except (AttributeError, TypeError):
+        pass
+    return accepted
 
 
 def select_model_kwargs(model, batch: Dict) -> Dict:
-    '''从 batch dict 里挑出 `forward` 真正接受的字段（并做 `attention_mask` -> `mask` 改名）。
+    '''Pick the fields ``forward`` actually accepts from a batch dict (renaming ``attention_mask`` -> ``mask``).
 
-    这样纯文本模型 / 自定义模型不会被多模态字段弄出 `TypeError`，
-    而 `MotifChord` 这类多模态模型能拿到 images / audios / *_patch_indices / mask。
+    This keeps text / custom models free of ``TypeError`` from multimodal fields,
+    while multimodal models such as ``MotifChord`` receive images / audios / *_patch_indices / mask.
     '''
     accepted = forward_accepted_kwargs(model)
     picked: Dict = {}
@@ -174,7 +217,7 @@ def build_pipeline(name: str, **kwargs) -> 'BasicPipeline':
     return _PIPELINE_REGISTRY[name](**kwargs)
 
 
-class BasicPipeline:
+class BasicPipeline(SafecodeMixin):
     '''
     Base class for all training pipelines.
 
@@ -212,12 +255,6 @@ class BasicPipeline:
             seed_everything(self.seed)
 
         self._setup_done = False
-
-    # Identity (mirrors BasicModel.safecode convention)
-
-    @wraps(utils_safecode)
-    def safecode(self, length: int = 4, exclude_confusing: bool = False) -> str:
-        return utils_safecode(length=length, exclude_confusing=exclude_confusing)
 
     @property
     def name(self) -> str:
@@ -280,6 +317,19 @@ class BasicPipeline:
             return type(obj)(self.to_device(v) for v in obj)
         return obj
 
+    def _amp_dtype(self):
+        '''dtype for autocast / bf16 compute: follows the model weights (fp16/bf16), else bf16.
+
+        Fused kernels such as RMSNorm require input and weight dtypes to match; autocasting an fp16/bf16
+        model to another dtype only adds casts and falls back to slow kernels, so weights win.
+        '''
+        model = getattr(self, '_model', None)
+        if model is not None:
+            for param in model.parameters():
+                if param.dtype in (torch.float16, torch.bfloat16):
+                    return param.dtype
+        return torch.bfloat16
+
     def _callback(self, hook: str, *args) -> None:
         for cb in self.callbacks:
             getattr(cb, hook)(self, *args)
@@ -291,7 +341,7 @@ class BasicPipeline:
 
     # Checkpointing (atomic write)
 
-    def save_checkpoint(self, path: str) -> None:
+    def save_checkpoint(self, path: str) -> str:
         payload = {
             '__pipeline__': self.name,
             '__version__': self.__pipeline_version__,
@@ -312,6 +362,7 @@ class BasicPipeline:
             os.unlink(tmp)
             raise
         self._callback('on_checkpoint', path)
+        return path
 
     def load_checkpoint(self, path: str, strict: bool = True) -> None:
         ckpt = torch.load(path, map_location=self.device, weights_only=False)
@@ -324,8 +375,21 @@ class BasicPipeline:
         self.state.phase = PipelinePhase.INIT
         self.load_state_payload(ckpt['payload'])
         for i, s in ckpt.get('callbacks', {}).items():
-            if i < len(self.callbacks):
-                self.callbacks[i].load_state_dict(s)
+            idx = int(i)
+            if 0 <= idx < len(self.callbacks):
+                self.callbacks[idx].load_state_dict(s)
+
+    def _exit_safety_save(self) -> None:
+        '''exit_manager safety net: save last.pt once more on process exit (SIGTERM / crash).'''
+        try:
+            config = getattr(self, '_config', None)
+            optimizer = getattr(self, '_optimizer', None)
+            if optimizer is not None and config is not None:
+                path = os.path.join(config.ckpt_dir, 'last.pt')
+                self.save_checkpoint(path)
+                print(f'[*] Exit safety checkpoint saved to {path}')
+        except Exception as e:
+            print(f'[!] Exit safety save failed: {e}')
 
     # Training loop (template method)
 
@@ -335,9 +399,7 @@ class BasicPipeline:
         num_epochs: int = 1,
         steps_per_epoch: Optional[int] = None,
         batch_fn: Optional[Callable[[List[Any]], Iterator[Any]]] = None,
-        grad_accum_steps: int = 1,
         use_amp: bool = False,
-        max_grad_norm: Optional[float] = None,
         eval_every_epochs: Optional[int] = None,
         eval_dataset: Optional[List[Any]] = None,
         resume_from: Optional[str] = None,
@@ -350,11 +412,13 @@ class BasicPipeline:
             num_epochs: Epoch budget.
             steps_per_epoch: Cap steps per epoch (None = dataset length).
             batch_fn: Optional batcher; default treats dataset items as batches.
-            grad_accum_steps: Accumulate gradients N steps before optimizer.step().
             use_amp: Enable torch autocast.
-            max_grad_norm: Global norm clipping (None disables).
             eval_every_epochs: Run evaluate() + on_evaluate every N epochs.
             resume_from: Checkpoint path to restore before training.
+
+        Gradient accumulation and clipping belong to the pipeline's train_step
+        (e.g. PretrainConfig / SFTConfig own the clip norm); the base loop runs
+        exactly one optimizer iteration per `train_step` call.
         '''
         # --- Resume ---
         if resume_from is not None:
@@ -372,7 +436,9 @@ class BasicPipeline:
         self._callback('on_train_start')
 
         amp_ctx = torch.autocast(
-            device_type=self.device.type, enabled=use_amp and self.device.type != 'cpu'
+            device_type=self.device.type,
+            dtype=self._amp_dtype(),
+            enabled=use_amp and self.device.type != 'cpu',
         )
 
         stop = False
@@ -408,11 +474,15 @@ class BasicPipeline:
                 if eval_every_epochs and eval_dataset is not None:
                     if self.state.epoch % eval_every_epochs == 0:
                         self.state.phase = PipelinePhase.EVALUATING
-                        eval_metrics = self.evaluate(eval_dataset)
+                        try:
+                            eval_metrics = self.evaluate(eval_dataset)
+                        finally:
+                            # restore the training phase: even when evaluate raises, stay in TRAINING so
+                            # callbacks / on_train_end never observe a stale EVALUATING.
+                            self.state.phase = PipelinePhase.TRAINING
                         self._track_best(eval_metrics)
                         self.log(eval_metrics)
                         self._callback('on_evaluate', eval_metrics)
-                        self.state.phase = PipelinePhase.TRAINING
 
                 if self._should_stop():
                     stop = True
@@ -423,7 +493,6 @@ class BasicPipeline:
             self.state.elapsed = time.time() - self.state.start_time
             print(f'\nInterrupted at step {self.state.global_step}. Saving emergency checkpoint...')
             self._callback('on_interrupt')
-            self.state.phase = PipelinePhase.FINISHED
 
         else:
             self.state.phase = PipelinePhase.FINISHED

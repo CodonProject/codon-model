@@ -1,16 +1,16 @@
 '''
-新词表（codon/res 风格，如仓库里的 chord.zip）下的强制 JSON 兼容性测试。
+Forced-JSON compatibility tests under the new vocab (codon/res style, e.g. chord.zip in the repo).
 
-chord.zip 是 A2 词表：所有特殊 token 都是 `<|...|>` 风格（`<|thought_end|>` /
-`<|tool_name_divider|>` / `<|im_end|>`…），**没有** A1 的 `[cot_end]` / `[im_end]`。
+chord.zip is an A2 vocab: every special token uses the `<|...|>` style (`<|thought_end|>` /
+`<|tool_name_divider|>` / `<|im_end|>`...), and **no** A1-style `[cot_end]` / `[im_end]`.
 
     python test/test_json_chord_vocab.py
 
-覆盖：
-1. Session / resolve_token_id 能按逻辑名解析两种风格的 token；
-2. 强制 JSON 的词表里剔除了全部 codon/res 保留 token（含 <|tool_name_divider|>）；
-3. chat() 在 chord 词表下能正确定位思考段结束 -> 只在答案段强制 JSON，
-   并且不会把结构 token 泄漏成正文，最后用 <|im_end|> 收尾。
+Covered:
+1. Session / resolve_token_id resolve both token styles by logical name;
+2. the forced-JSON vocab excludes all codon/res reserved tokens (including <|tool_name_divider|>);
+3. under the chord vocab chat() locates the end of the thinking block correctly -> JSON is forced only in the answer block,
+   structure tokens never leak into the text, and the reply ends with <|im_end|>.
 '''
 
 import os
@@ -51,7 +51,7 @@ def load_tokenizer():
 
 
 class _ScriptedModel:
-    '''按脚本给出 logits 的假模型：第 n 次 forward 抬高 script[n] 的 logits。'''
+    '''A fake model that emits logits from a script: the n-th forward boosts script[n].'''
 
     def __init__(self, script, vocab_size):
         self.script = list(script)
@@ -86,16 +86,16 @@ class TestChordTokenResolution(unittest.TestCase):
     def test_both_spellings_and_aliases(self):
         session = Session(self.tokenizer)
         im_end = self.tokenizer.token_to_id('<|im_end|>')
-        # 逻辑名 / A1 写法 / A2 写法 都能查到同一个 token
+        # Logical names, A1 form and A2 form all resolve to the same token
         for name in ['im_end', '[im_end]', '<|im_end|>']:
             self.assertEqual(session.token_id(name), im_end, name)
         thought_end = self.tokenizer.token_to_id('<|thought_end|>')
         for name in ['cot_end', '[cot_end]', '<|thought_end|>', 'thought_end']:
             self.assertEqual(session.token_id(name), thought_end, name)
-        # 取不到的名字返回 None，而不是抛错
+        # Unknown names return None instead of raising
         self.assertIsNone(session.token_id('[unused_42]'))
         self.assertIsNone(session.token_id('nonexistent_token'))
-        # 既不是逻辑名也不是别名的字符串，退化为「词表里恰好有这个名字的 token」
+        # A string that is neither a logical name nor an alias degrades to "a vocab token happens to have this text"
         self.assertEqual(session.token_id('the'), self.tokenizer.token_to_id('the'))
 
     def test_module_level_helpers(self):
@@ -129,7 +129,7 @@ class TestChordForcedJSON(unittest.TestCase):
         for name in SPEC_TOKENS:
             token_id = self.tokenizer.token_to_id(name)
             self.assertNotIn(token_id, self.vocab.texts, name)
-        # 模型词表大小 16384，可用 token 应当是绝大多数
+        # The model vocab has 16384 entries, so most tokens should be available
         self.assertEqual(self.vocab.vocab_size, self.tokenizer.vocab_size)
         self.assertGreater(len(self.vocab.texts), 15000)
 
@@ -144,7 +144,7 @@ class TestChordForcedJSON(unittest.TestCase):
         self.assertEqual(token, eos_id)
 
     def test_forced_json_walk_on_chord(self):
-        '''真实 chord 词表下随机 logits 也必须产出合法 JSON。'''
+        '''Even with random logits the real chord vocab must produce legal JSON.'''
         eos_id = self.tokenizer.token_to_id('<|im_end|>')
         closers = [
             token_id for token_id, text in self.vocab.texts.items()
@@ -173,12 +173,12 @@ class TestChordForcedJSON(unittest.TestCase):
 
 @unittest.skipUnless(os.path.exists(CHORD_PATH), 'chord.zip not found')
 class TestChordChatGating(unittest.TestCase):
-    '''chat() 在 chord 词表下：思考段自由、<|thought_end|> 之后才强制 JSON。'''
+    '''chat() under the chord vocab: free thinking, JSON enforced only after <|thought_end|>.'''
 
     def setUp(self):
         self.tokenizer = load_tokenizer()
         self.vocab_size = self.tokenizer.vocab_size
-        # chord 是 byte-level BPE：挑一个词表里真实存在的词 token 来当「自由生成」的内容
+        # chord is a byte-level BPE: pick a real word token from the vocab as the "free generation" content
         self.word_id = self.tokenizer.token_to_id('the')
         self.word = self.tokenizer.decode([self.word_id], skip_special_tokens=True)
 
@@ -207,28 +207,28 @@ class TestChordChatGating(unittest.TestCase):
         return cot, content, chunks[-1].finish_reason
 
     def test_thought_end_triggers_constraint(self):
-        '''思考段可以随便写；<|thought_end|> 之后的第一个 token 必须服从 JSON 语法。'''
+        '''The thinking block is free; the first token after <|thought_end|> must obey the JSON grammar.'''
         word, object_start = self.word_id, self.token('{')
         script = [
-            word,                        # 思考段：自由生成
+            word,                        # thinking block: free generation
             self.token('<|thought_end|>'),
-            word,                        # 答案段：非法 JSON，必须被屏蔽
-            object_start,                # 于是只能从这里开始写 JSON
+            word,                        # answer block: illegal JSON, must be masked
+            object_start,                # so JSON can only start here
         ]
         cot, content, finish = self.run_chat(script, max_new_tokens=8,
                                             response_format={'type': 'json_object'})
-        self.assertEqual(cot.strip(), self.word.strip())    # 思考段未被约束
+        self.assertEqual(cot.strip(), self.word.strip())    # the thinking block was unconstrained
         self.assertTrue(content.lstrip().startswith('{'), repr(content))
         self.assertIn(finish, ('stop', 'length'))
 
     def test_tool_tokens_do_not_leak_into_answer(self):
-        '''工具/分隔符 token 在 JSON 模式下既不出现，也不会被当成正文输出。'''
+        '''Tool/divider tokens neither appear in JSON mode nor get emitted as text.'''
         word = self.word_id
         script = [
             word,
             self.token('<|thought_end|>'),
-            self.token('<|tool_call_start|>'),      # 约束下不可选
-            self.token('<|tool_name_divider|>'),    # 约束下不可选
+            self.token('<|tool_call_start|>'),      # not selectable under the constraint
+            self.token('<|tool_name_divider|>'),    # not selectable under the constraint
             self.token('{'),
             self.token('"'),
             self.token('a'),
@@ -246,15 +246,15 @@ class TestChordChatGating(unittest.TestCase):
             self.assertEqual(json.loads(content), {'a': 1})
 
     def test_im_end_is_forced_only_when_complete(self):
-        '''JSON 没写完时 <|im_end|> 被屏蔽；写完以后被强制。'''
+        '''While the JSON is incomplete <|im_end|> is masked; once complete it is forced.'''
         word, im_end = self.word_id, self.token('<|im_end|>')
         script = [
             word,
             self.token('<|thought_end|>'),
-            im_end,                # 想在答案开头就结束 -> 被屏蔽
+            im_end,                # trying to stop at the start of the answer -> masked
             self.token('{'),
-            self.token('}'),       # {} 写完了
-            im_end,                # 现在被强制
+            self.token('}'),       # the {} object is complete
+            im_end,                # now forced
         ]
         _, content, finish = self.run_chat(script, max_new_tokens=16,
                                            response_format={'type': 'json_object'})
@@ -262,7 +262,7 @@ class TestChordChatGating(unittest.TestCase):
         self.assertEqual(json.loads(content), {})
 
     def test_text_mode_is_unconstrained(self):
-        '''response_format 不开启时，答案段照旧自由生成（不会被 JSON 语法拦）。'''
+        '''Without response_format the answer block stays free (the JSON grammar does not block it).'''
         word = self.word_id
         script = [word, self.token('<|thought_end|>'), word, word]
         cot, content, _ = self.run_chat(script, max_new_tokens=5)
@@ -270,7 +270,7 @@ class TestChordChatGating(unittest.TestCase):
         self.assertEqual(content.strip(), (self.word * 2).strip())
 
     def test_thinking_disabled_starts_from_answer(self):
-        '''enable_thinking=False 时不存在思考段，约束从第一个 token 起生效。'''
+        '''With enable_thinking=False there is no thinking block, so the constraint applies from the first token.'''
         model = _ScriptedModel(
             [self.word_id, self.token('{'), self.token('}')], self.vocab_size
         )

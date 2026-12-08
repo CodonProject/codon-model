@@ -12,7 +12,7 @@ from codon.utils.service import ChatCompletionRequest, ModelCard, Service
 
 
 class _StubModel:
-    '''只需要能放进 ModelCard：response_format 校验发生在真正生成之前。'''
+    '''Only needs to fit a ModelCard: response_format is validated before any generation.'''
 
     def eval(self):
         return self

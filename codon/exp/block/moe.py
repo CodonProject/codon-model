@@ -6,24 +6,24 @@ import copy
 
 class ParallelExpert(nn.Module):
     '''
-    把一组 routed expert 的权重堆叠成稠密张量，用一次 batched GEMM 算完。
+    Stack a group of routed experts' weights into dense tensors and compute them with one batched GEMM.
 
-    与 `codon/block/moe.py::MoE` 里逐专家 Python 循环相比，同样的数学，GPU 利用率高
-    2~3 倍（实测见 `docs/block/moe_memory.md`）。权重布局：
-        weight1 [E, in, inter]，inter = 2*hidden（use_gate）或 hidden
+    Compared with the per-expert Python loop in `codon/block/moe.py::MoE`, same math but 2-3x higher
+    GPU utilisation (measurements in `docs/block/moe_memory.md`). Weight layout:
+        weight1 [E, in, inter], inter = 2*hidden (use_gate) or hidden
         weight2 [E, hidden, out]
-    `use_gate=True` 时 weight1 内部前一半是 gate_proj、后一半是 up_proj（与
-    `MLP.forward` 的 gate 分支一致：`down(act(gate(x)) * up(x))`）。
+    With `use_gate=True`, the first half of weight1 is gate_proj and the second half up_proj (consistent with
+    `MLP.forward`'s gate branch: `down(act(gate(x)) * up(x))`).
 
     Attributes:
-        use_gate (bool): 是否使用门控 MLP（SwiGLU 风格）。
-        num_experts (int): 专家数。
-        weight1 (nn.Parameter): [E, in_features, inter_dim]。
-        bias1 (Optional[nn.Parameter]): [E, inter_dim]。
-        weight2 (nn.Parameter): [E, hidden_features, out_features]。
-        bias2 (Optional[nn.Parameter]): [E, out_features]。
-        act (nn.Module): 激活函数（从源专家复制，保证数值一致）。
-        dropout (nn.Dropout): dropout（与 `MLP` 普通分支一致，作用在 act 之后）。
+        use_gate (bool): whether to use a gated MLP (SwiGLU style).
+        num_experts (int): number of experts.
+        weight1 (nn.Parameter): [E, in_features, inter_dim].
+        bias1 (Optional[nn.Parameter]): [E, inter_dim].
+        weight2 (nn.Parameter): [E, hidden_features, out_features].
+        bias2 (Optional[nn.Parameter]): [E, out_features].
+        act (nn.Module): activation (copied from the source experts for numerical identity).
+        dropout (nn.Dropout): dropout (same as the plain `MLP` branch, applied after act).
     '''
 
     def __init__(
@@ -36,15 +36,15 @@ class ParallelExpert(nn.Module):
         bias: bool = True,
     ) -> None:
         '''
-        初始化堆叠专家权重。
+        Initialise the stacked expert weights.
 
         Args:
-            num_experts (int): 专家数。
-            in_features (int): 输入维度。
-            hidden_features (int): 每个专家的中间维度。
-            out_features (int): 输出维度。
-            use_gate (bool): 是否使用门控 MLP。
-            bias (bool): 线性层是否带 bias。
+            num_experts (int): number of experts.
+            in_features (int): input dimension.
+            hidden_features (int): intermediate dim of each expert.
+            out_features (int): output dimension.
+            use_gate (bool): whether to use a gated MLP.
+            bias (bool): whether the linear layers carry a bias.
         '''
         super().__init__()
         self.use_gate = use_gate
@@ -70,7 +70,7 @@ class ParallelExpert(nn.Module):
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
-        '''按 `nn.Linear` 的默认策略（Kaiming uniform）初始化每个专家。'''
+        '''Initialise each expert with `nn.Linear`'s default policy (Kaiming uniform).'''
         for i in range(self.num_experts):
             nn.init.kaiming_uniform_(self.weight1[i], a=math.sqrt(5))
             nn.init.kaiming_uniform_(self.weight2[i], a=math.sqrt(5))
@@ -82,13 +82,13 @@ class ParallelExpert(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         '''
-        并行计算所有专家。
+        Compute all experts in parallel.
 
         Args:
-            x (torch.Tensor): [E, capacity, in_features]，第 e 行是第 e 个专家的输入。
+            x (torch.Tensor): [E, capacity, in_features]; row e is expert e's input.
 
         Returns:
-            torch.Tensor: [E, capacity, out_features]。
+            torch.Tensor: [E, capacity, out_features].
         '''
         h = torch.bmm(x, self.weight1)
         if self.bias1 is not None:
@@ -108,30 +108,30 @@ class ParallelExpert(nn.Module):
 
 class ParallelMoE(BasicModel):
     '''
-    细粒度(大量专家)MoE 的显存/速度友好实现。
+    Memory/speed-friendly implementation of fine-grained (many-expert) MoE.
 
-    与 `codon/block/moe.py::MoE` 数学等价（可用 `ParallelMoE.from_moe(moe)` 迁移权重），
-    但把「逐专家循环 + E 次 `torch.where`」换成「一次 argsort → 打包 → 单次 batched GEMM
-    → `index_add_` 回散」，并提供三个显存开关：
+    Mathematically equivalent to `codon/block/moe.py::MoE` (weights migrate via `ParallelMoE.from_moe(moe)`),
+    but replaces "per-expert loop + E times `torch.where`" with "one argsort -> pack -> a single batched GEMM
+    -> scatter back with `index_add_`", and offers three memory switches:
 
-    - `capacity_factor=None`（默认）：dropless，按该 batch 各专家真实最大 token 数开缓冲，
-      不丢 token；设为浮点（如 1.25）则按 `T*top_k/E*factor` 截断，丢超出容量的 token。
-    - `chunk_size`：把 token 切成若干块逐块做专家计算，把「专家 FFN 激活」峰值从
-      `T*top_k` 降到 `chunk_size*top_k`（路由只算一次）。
-    - `recompute`：用 activation checkpoint 包住每块的专家计算，反向重算前向，
-      用 ~30% 时间换掉这部分激活（Megatron 的 `--recompute-modules moe_act` 思路）。
+    - `capacity_factor=None` (default): dropless, sizing the buffer by each expert's real max token count in the batch,
+      dropping no tokens; a float (e.g. 1.25) truncates to `T*top_k/E*factor`, dropping tokens beyond capacity.
+    - `chunk_size`: splits tokens into chunks and runs experts chunk by chunk, lowering the peak "expert FFN activation"
+      from `T*top_k` to `chunk_size*top_k` (routing still computed once).
+    - `recompute`: wraps each chunk's expert compute in activation checkpointing, recomputing the forward
+      on backward and trading ~30% time for those activations (Megatron's `--recompute-modules moe_act` idea).
 
     Attributes:
-        model_dim (int): 模型维度。
-        top_k (int): 每个 token 路由到的专家数。
-        num_experts (int): routed 专家数。
-        hidden_features (int): 每个专家的中间维度（不再写死 `model_dim * 4`）。
-        capacity_factor (Optional[float]): None = dropless；浮点 = 容量截断。
-        chunk_size (Optional[int]): 专家计算的 token 分块大小；None = 不分块。
-        recompute (bool): 是否对专家计算做 activation checkpoint。
-        gate (nn.Linear): 路由网络。
-        parallel_experts (ParallelExpert): 堆叠权重的并行专家。
-        shared_experts (Optional[nn.ModuleList]): 共享专家（每个 token 都过）。
+        model_dim (int): model dimension.
+        top_k (int): experts routed per token.
+        num_experts (int): number of routed experts.
+        hidden_features (int): intermediate dim of each expert (no longer hard-coded `model_dim * 4`).
+        capacity_factor (Optional[float]): None = dropless; float = capacity truncation.
+        chunk_size (Optional[int]): token chunk size for the expert compute; None = no chunking.
+        recompute (bool): whether to activation-checkpoint the expert compute.
+        gate (nn.Linear): routing network.
+        parallel_experts (ParallelExpert): parallel experts with stacked weights.
+        shared_experts (Optional[nn.ModuleList]): shared experts (every token passes through).
     '''
 
     def __init__(
@@ -150,21 +150,21 @@ class ParallelMoE(BasicModel):
         dropout: float = 0.1,
     ) -> None:
         '''
-        初始化 ParallelMoE。
+        Initialise ParallelMoE.
 
         Args:
-            model_dim (int): 模型维度。
-            top_k (int): 每个 token 路由到的专家数。
-            num_experts (int): routed 专家数。
-            num_shared_experts (int): 共享专家数。
-            use_aux_loss (bool): 是否在训练时计算 load-balancing aux loss。
-            use_gate (bool): 专家是否使用门控 MLP。
-            hidden_features (int, optional): 每个专家的中间维度，默认 `model_dim * 4`。
-            capacity_factor (float, optional): None 表示 dropless；否则按容量截断。
-            chunk_size (int, optional): 专家计算分块大小。
-            recompute (bool): 是否对专家计算做 activation checkpoint。
-            bias (bool): 专家线性层是否带 bias。
-            dropout (float): 专家 dropout。
+            model_dim (int): model dimension.
+            top_k (int): experts routed per token.
+            num_experts (int): number of routed experts.
+            num_shared_experts (int): number of shared experts.
+            use_aux_loss (bool): whether to compute the load-balancing aux loss in training.
+            use_gate (bool): whether experts use a gated MLP.
+            hidden_features (int, optional): intermediate dim of each expert, default `model_dim * 4`.
+            capacity_factor (float, optional): None means dropless; otherwise capacity truncation.
+            chunk_size (int, optional): chunk size of the expert compute.
+            recompute (bool): whether to activation-checkpoint the expert compute.
+            bias (bool): whether the expert linear layers carry a bias.
+            dropout (float): expert dropout.
         '''
         super().__init__()
         self.model_dim = model_dim
@@ -205,15 +205,15 @@ class ParallelMoE(BasicModel):
     @classmethod
     def from_moe(cls, moe: MoE, **kwargs) -> 'ParallelMoE':
         '''
-        从等价的 `MoE`（逐专家循环实现）迁移权重，用于把已有 checkpoint 切到并行实现。
+        Migrate weights from an equivalent `MoE` (the per-expert loop implementation) to move existing checkpoints to the parallel one.
 
         Args:
-            moe (MoE): 源 MoE 模块（`codon/block/moe.py`）。
-            **kwargs: 覆盖 `ParallelMoE.__init__` 的其余参数
-                      （常用：`capacity_factor`、`chunk_size`、`recompute`）。
+            moe (MoE): source MoE module (`codon/block/moe.py`).
+            **kwargs: overrides for the remaining `ParallelMoE.__init__` parameters
+                      (commonly `capacity_factor`, `chunk_size`, `recompute`).
 
         Returns:
-            ParallelMoE: 与 `moe` 数学等价的并行实现（dropout / 激活函数一并复制）。
+            ParallelMoE: the parallel implementation, mathematically equivalent to `moe` (dropout / activation copied too).
         '''
         expert0 = moe.experts[0]
         hidden_features = kwargs.pop('hidden_features', expert0.hidden_features)
@@ -235,14 +235,14 @@ class ParallelMoE(BasicModel):
         with torch.no_grad():
             for i, expert in enumerate(moe.experts):
                 if moe.use_gate:
-                    # MLP 门控分支：down(act(gate_proj(x)) * up_proj(x))
+                    # MLP gated branch: down(act(gate_proj(x)) * up_proj(x))
                     pe.weight1[i].copy_(torch.cat([expert.gate_proj.weight, expert.up_proj.weight], dim=0).T)
                     pe.weight2[i].copy_(expert.down_proj.weight.T)
                     if pe.bias1 is not None:
                         pe.bias1[i].copy_(torch.cat([expert.gate_proj.bias, expert.up_proj.bias], dim=0))
                         pe.bias2[i].copy_(expert.down_proj.bias)
                 else:
-                    # MLP 普通分支：fc2(dropout(act(fc1(x))))
+                    # MLP plain branch: fc2(dropout(act(fc1(x))))
                     pe.weight1[i].copy_(expert.fc1.weight.T)
                     pe.weight2[i].copy_(expert.fc2.weight.T)
                     if pe.bias1 is not None:
@@ -254,13 +254,13 @@ class ParallelMoE(BasicModel):
             if model.shared_experts is not None:
                 model.shared_experts.load_state_dict(moe.shared_experts.state_dict())
 
-        # 激活函数 / dropout 直接复制，保证与源专家逐位一致
+        # activation / dropout are copied straight so experts stay bit-identical to the source
         pe.act = copy.deepcopy(expert0.act)
         pe.dropout = copy.deepcopy(expert0.dropout)
         return model
 
     def count_params(self, trainable_only: bool = False, active_only: bool = False, **kwargs) -> Union[int, str]:
-        '''统计参数量；`active_only=True` 时 routed 专家按 `top_k` 折算。'''
+        '''Count parameters; with `active_only=True` routed experts are scaled by `top_k`.'''
         if not active_only:
             return super().count_params(trainable_only=trainable_only, active_only=False, **kwargs)
 
@@ -273,7 +273,7 @@ class ParallelMoE(BasicModel):
 
     @property
     def info(self) -> MoEInfo:
-        '''总参数 / 激活参数。'''
+        '''Total / active parameters.'''
         return MoEInfo(
             total_count=self.count_params(active_only=False),
             active_count=self.count_params(active_only=True),
@@ -286,17 +286,17 @@ class ParallelMoE(BasicModel):
         flat_tokens: torch.Tensor,
     ):
         '''
-        对一段 token 的 (token, expert) 对做 dropless 打包 + 并行专家计算 + 回散。
+        Dropless packing + parallel expert compute + scatter-back for one chunk of (token, expert) pairs.
 
         Args:
-            x_flat (torch.Tensor): [T, dim] 全部 token。
-            flat_indices (torch.Tensor): [P] 每个对被路由到的专家 id。
-            flat_tokens (torch.Tensor): [P] 每个对所属 token 的全局下标。
+            x_flat (torch.Tensor): [T, dim], all tokens.
+            flat_indices (torch.Tensor): [P], expert id routed for each pair.
+            flat_tokens (torch.Tensor): [P], global index of the token each pair belongs to.
 
         Returns:
-            Tuple[torch.Tensor, torch.Tensor]: `(pair_outputs, original_indices)`，
-            `pair_outputs` 是 [P', dim] 未加权的专家输出，`original_indices` 是它们的
-            局部对下标（容量截断时 P' < P）。
+            Tuple[torch.Tensor, torch.Tensor]: `(pair_outputs, original_indices)`,
+            `pair_outputs` is the [P', dim] unweighted expert output and `original_indices` their
+            local pair indices (P' < P under capacity truncation).
         '''
         num_pairs = flat_indices.numel()
         num_experts = self.num_experts
@@ -322,7 +322,7 @@ class ParallelMoE(BasicModel):
 
         buffer = x_flat.new_zeros(num_experts, capacity, self.model_dim)
         if self.recompute and self.training:
-            # 让 buffer 带梯度历史，`torch.utils.checkpoint` 才认为输入需要梯度并真正重算
+            # Give the buffer gradient history so `torch.utils.checkpoint` treats the input as requiring grad and really recomputes
             buffer = buffer + self.parallel_experts.weight1.sum() * 0.0
         buffer[sorted_experts, positions] = x_flat.index_select(0, sorted_tokens)
 
@@ -340,13 +340,13 @@ class ParallelMoE(BasicModel):
 
     def forward(self, x: torch.Tensor) -> MoEOutput:
         '''
-        前向：路由 → （按 token 分块）并行专家 → 加权回散 → 加共享专家。
+        Forward: routing -> (chunked) parallel experts -> weighted scatter-back -> plus shared experts.
 
         Args:
-            x (torch.Tensor): [Batch, Seq, Dim]。
+            x (torch.Tensor): [Batch, Seq, Dim].
 
         Returns:
-            MoEOutput: 输出与可选 aux loss。
+            MoEOutput: output plus optional aux loss.
         '''
         original_shape = x.shape
         model_dim = self.model_dim

@@ -1,12 +1,12 @@
 '''
-多模态链路接入 utils/generate + utils/service 的测试。
+Tests for the multimodal path through utils/generate + utils/service.
 
-用一个「假多模态 LM」而不是真实 MotifChord（后者 __init__ 要拉远程权重），
-假模型把每次 forward 的模态参数记下来，于是可以断言：
-    1. 图片 / 音频载荷（data URL、mel 张量、npy）被解码成正确形状的张量；
-    2. chat() 只在 prefill 注入模态，decode 步不带模态，且 mask 一并传下去；
-    3. 模型没声明模态能力时抛 UnsupportedModalityError / 返回 400；
-    4. 服务端 400 分类正确（unsupported_modality vs invalid_content）。
+A fake multimodal LM is used instead of the real MotifChord (whose __init__ pulls remote weights);
+the fake model records the modality arguments of every forward, so tests can assert:
+    1. image / audio payloads (data URL, mel tensor, npy) decode into correctly shaped tensors;
+    2. chat() injects modalities only at prefill, decode carries none, and the mask is passed down;
+    3. models without the modality capability raise UnsupportedModalityError / return 400;
+    4. the server classifies 400s correctly (unsupported_modality vs invalid_content).
 '''
 
 import asyncio
@@ -47,7 +47,7 @@ from codon.utils.session import Session
 from codon.utils.tokens import PackedTokenizer
 
 
-# ---------------------------------------------------------------- 最小 tokenizer
+# ---------------------------------------------------------------- minimal tokenizer
 
 SPECIALS = [
     '<|unk|>', '<|im_start|>', '<|im_end|>', '<|system|>', '<|user|>', '<|model|>',
@@ -74,10 +74,10 @@ def build_tokenizer() -> PackedTokenizer:
     return tok
 
 
-# ---------------------------------------------------------------- 假模型
+# ---------------------------------------------------------------- fake model
 
 class _FakeMultimodalLM(CausalLanguageModel):
-    '''只做嵌入 + 线性头，并把每次 forward 的模态参数记录下来。'''
+    '''Embedding + linear head only, recording the modality arguments of every forward.'''
 
     supports_image = True
     supports_audio = True
@@ -117,17 +117,17 @@ class _FakeMultimodalLM(CausalLanguageModel):
             for b in range(x.shape[0]):
                 idx = image_patch_indices[b]
                 idx = idx[idx >= 0]
-                x[b, idx] = 0.5                     # 标记图像占位符
+                x[b, idx] = 0.5                     # mark image placeholders
         if audios is not None:
             for b in range(x.shape[0]):
                 idx = audio_patch_indices[b]
                 idx = idx[idx >= 0]
-                x[b, idx] = -0.5                    # 标记音频占位符
+                x[b, idx] = -0.5                    # mark audio placeholders
         return CausalLanguageModelOutput(logits=self.proj_out(x))
 
 
 class _TextOnlyLM(CausalLanguageModel):
-    '''未声明任何模态能力。'''
+    '''Declares no modality capability at all.'''
 
     def __init__(self, vocab_size: int, model_dim: int = 16):
         super().__init__()
@@ -140,7 +140,7 @@ class _TextOnlyLM(CausalLanguageModel):
         return CausalLanguageModelOutput(logits=self.proj_out(self.token_emb(input_ids)))
 
 
-# ---------------------------------------------------------------- 媒体载荷构造
+# ---------------------------------------------------------------- media payload construction
 
 def png_bytes(width: int = 32, height: int = 32, color=(255, 0, 0)) -> bytes:
     buffer = io.BytesIO()
@@ -165,10 +165,10 @@ def wav_bytes(seconds: float = 0.4, sample_rate: int = 16000, freq: float = 440.
 
 
 class TestMediaDecoding(unittest.TestCase):
-    '''codon/utils/media.py：载荷 -> 张量'''
+    '''codon/utils/media.py: payload -> tensor'''
 
     def test_load_image_forms_agree(self):
-        expected = torch.full((3, 32, 32), 1.0)      # 纯红
+        expected = torch.full((3, 32, 32), 1.0)      # pure red
         expected[1:] = 0.0
 
         forms = {
@@ -227,15 +227,15 @@ class TestMediaDecoding(unittest.TestCase):
     def test_load_mel_from_waveform(self):
         try:
             import torchaudio  # noqa: F401
-        except ImportError:                          # pragma: no cover - 取决于环境
+        except ImportError:                          # pragma: no cover - environment dependent
             self.skipTest('torchaudio not installed')
 
         mel = load_mel(wav_bytes(seconds=1.0))
         self.assertEqual(mel.shape[0], 80)
-        # 1s / hop 160 -> 100 帧左右（centered STFT 允许 ±1 帧）
+        # 1s / hop 160 -> about 100 frames (centered STFT allows +/-1 frame)
         self.assertLess(abs(mel.shape[1] - 100), 3)
 
-        # 与 Session 的占位符展开口径一致
+        # consistent with how Session expands placeholders
         session = Session(build_tokenizer(), audio_pool_stride=8)
         expected = ((mel.shape[1] - 1) // 2 + 1) // 8
         self.assertEqual(session._audio_token_count(mel), max(1, expected))
@@ -286,7 +286,7 @@ class TestMediaDecoding(unittest.TestCase):
 
 
 class TestModelModalConfig(unittest.TestCase):
-    '''模型侧契约：patch 尺寸 / 池化步长 / mel 维数'''
+    '''Model-side contract: patch size / pooling stride / mel bins'''
 
     def test_text_model_falls_back_to_defaults(self):
         model = _TextOnlyLM(32)
@@ -313,7 +313,7 @@ class TestModelModalConfig(unittest.TestCase):
 
 
 class TestChatMultimodal(unittest.TestCase):
-    '''codon/utils/generate.py：chat() 的多模态通路'''
+    '''codon/utils/generate.py: chat()'s multimodal path'''
 
     def setUp(self):
         self.tokenizer = build_tokenizer()
@@ -346,7 +346,7 @@ class TestChatMultimodal(unittest.TestCase):
         self.assertEqual(len(prefill['audios']), 1)
         self.assertEqual(tuple(prefill['audios'][0].shape), (80, 64))
 
-        # 32/16 -> 4 个图像占位符、((64-1)//2+1)//8 = 4 个音频占位符，位置连续
+        # 32/16 -> 4 image placeholders, ((64-1)//2+1)//8 = 4 audio placeholders, in contiguous positions
         image_positions = prefill['image_patch_indices'][0].tolist()
         audio_positions = prefill['audio_patch_indices'][0].tolist()
         self.assertEqual(len(image_positions), 4)
@@ -356,14 +356,14 @@ class TestChatMultimodal(unittest.TestCase):
         self.assertIsNotNone(prefill['mask'])
         self.assertEqual(int(prefill['mask'].sum()), prefill['seq_len'])
 
-        # decode 步：只喂 1 个 token，不带模态
+        # Decode steps: one token only, no modalities
         self.assertGreaterEqual(len(self.model.calls), 2)
         for call in self.model.calls[1:]:
             self.assertEqual(call['seq_len'], 1)
             self.assertIsNone(call['images'])
             self.assertIsNone(call['audios'])
 
-        # 假模型是随机初始化的，可能提前采到 im_end / pad -> 'stop'，两种结束原因都合法
+        # The fake model is randomly initialised, so it may sample im_end / pad early -> 'stop'; both finish reasons are legal
         self.assertIn(chunks[-1].finish_reason, ('stop', 'length'))
         self.assertTrue(all(chunk.finish_reason is None for chunk in chunks[:-1]))
 
@@ -415,7 +415,7 @@ class TestChatMultimodal(unittest.TestCase):
 
 
 class TestServiceMultimodal(unittest.TestCase):
-    '''codon/utils/service.py：HTTP 侧的多模态请求'''
+    '''codon/utils/service.py: multimodal requests over HTTP'''
 
     def setUp(self):
         self.tokenizer = build_tokenizer()

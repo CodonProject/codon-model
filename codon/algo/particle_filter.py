@@ -270,7 +270,7 @@ class StratifiedResampler(ResampleModel):
                 i += 1
             else:
                 j += 1
-                if j >= N:  # 边界防御
+                if j >= N:  # boundary guard
                     indexes[i:] = N - 1
                     break
                 
@@ -473,7 +473,7 @@ class ParticleSmoother:
             x_next = history[t+1].particles       # x_{t+1}, (N, state_dim)
             w_smooth_next = smoothed_weights[t+1] # w_{t+1|T}, (N,)
 
-            # P[i, j] = p(x_{t+1}^{(j)} | x_t^{(i)})，(N, N)
+            # P[i, j] = p(x_{t+1}^{(j)} | x_t^{(i)}),(N, N)
             P = self.transition_model.transition_density(x_next, x_curr)
 
             # sum_k (w_t^{(k)} * p(x_{t+1}^{(j)} | x_t^{(k)}))

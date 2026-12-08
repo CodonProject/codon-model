@@ -45,17 +45,17 @@ def _get_submodule(model: nn.Module, target_path: str) -> Tuple[nn.Module, str, 
     return parent, child_name, child
 
 
-# 内置 LoRA 目标族：target_modules 传族名即可展开成 (types, include, exclude)
+# Built-in LoRA target families: pass a family name as target_modules and it expands to (types, include, exclude)
 _LORA_FAMILIES: Dict[str, Tuple[list, list, list]] = {
-    # 全部 nn.Linear（不含额外的 exclude 时即旧行为）
+    # Every nn.Linear (the old behaviour when no extra exclude is given)
     'all-linear': ([nn.Linear], [], []),
-    # attention 内的投影线性层
+    # Projection linears inside attention
     'attn': ([nn.Linear], ['.attn.'], []),
-    # MoE 前馈（expert + shared expert，默认不含 router moe.gate）
+    # MoE feed-forward (expert + shared expert, excluding the router moe.gate by default)
     'mlp': ([nn.Linear], ['.moe.'], ['moe.gate']),
-    # 仅各专家 / 共享专家的 MLP
+    # MLPs of the experts / shared experts only
     'expert': ([nn.Linear], ['.moe.experts.', '.moe.shared_experts'], []),
-    # attention 各投影 + 相关压缩投影
+    # Attention projections + the related compression projections
     'qkv': ([nn.Linear], ['q_proj', 'k_proj', 'v_proj', 'o_proj', 'g_proj',
                           'q_a_proj', 'q_b_proj', 'kv_a_proj', 'kv_b_proj', 'k_p_proj'], []),
 }
@@ -77,17 +77,17 @@ def inject(
     gradient_checkpointing: bool = False
 ) -> nn.Module:
     '''
-    向模型注入 LoRA。
+    Inject LoRA into a model.
 
     target_modules:
-        - 族名（'all-linear' / 'attn' / 'mlp' / 'expert' / 'qkv'）见 _LORA_FAMILIES；
-        - nn.Module 类型或具体名字（旧语义，ends_with/== 匹配）；
-        - 可混成 list。
-      缺省 = 'all-linear'。
+        - family name ('all-linear' / 'attn' / 'mlp' / 'expert' / 'qkv'), see _LORA_FAMILIES;
+        - nn.Module type or a concrete name (old semantics, ends_with/== matching);
+        - may be mixed into a list.
+       Default = 'all-linear'.
 
-    include    : list[str]，模块路径须含任一片段才注入（与类型/族叠加）。
-    exclude    : list[str]，模块路径含任一片段则跳过。
-    module_exclude: list[str | type | nn.Module]，按路径子串/类型/实例排除整模块。
+    include    : list[str], a module path must contain one of the fragments to be injected (combined with type/family).
+    exclude    : list[str], a module path containing any fragment is skipped.
+    module_exclude: list[str | type | nn.Module], exclude whole modules by path substring/type/instance.
     '''
     orig = getattr(model, 'original_model', model)
 
@@ -310,7 +310,7 @@ def cast_lora_precision(model: nn.Module, dtype: torch.dtype = torch.float32) ->
 
 def get_lora_state_dict(model: nn.Module) -> Dict[str, torch.Tensor]:
     orig = getattr(model, 'original_model', model)
-    state_dict = orig.state_dict()  # 修复了缺少圆括号的 Bug
+    state_dict = orig.state_dict()  # fixes the missing-parentheses bug
     lora_state_dict = {
         k: v for k, v in state_dict.items()
         if any(kw in k for kw in ['lora_', 'dora_'])
@@ -328,7 +328,7 @@ def _iter_lora(orig: nn.Module):
 
 
 def has_lora(model: nn.Module) -> bool:
-    '''模型是否已注入 LoRA（存在 BasicLoRA wrapper）。'''
+    '''Whether LoRA has already been injected into the model (a BasicLoRA wrapper exists).'''
     orig = getattr(model, 'original_model', model)
     for _ in _iter_lora(orig):
         return True
@@ -336,7 +336,7 @@ def has_lora(model: nn.Module) -> bool:
 
 
 def count_lora(model: nn.Module) -> Dict[str, Any]:
-    '''统计注入情况：注入层数 / 可训练参数 / 总参数量 / rank 分布。'''
+    '''Injection statistics: number of injected layers / trainable parameters / total parameters / rank distribution.'''
     orig = getattr(model, 'original_model', model)
     modules = list(_iter_lora(orig))
     ranks: set = set()

@@ -1,12 +1,12 @@
 '''
-具身模板链路测试：codon.j2 新增结构 token -> Session 展开 -> MotifChord 就地注入。
+Embodied-template chain tests: new structural tokens in codon.j2 -> Session expansion -> in-place injection in MotifChord.
 
-覆盖：
+Covered:
     codon.j2    grounding / action / proprio / tactile / force / camera / trajectory /
-                waypoint / video 帧 / <|environment|> role
-    Session     <|action_start|><|action_pad|><|action_end|> 三连按张量行数展开，
-                to_tensors() 给出 *_patch_indices 与 actions/proprios/tactiles
-    MotifChord  x[b, action_patch_indices[b]] = 动作特征（序列长度不变、位置不移位）
+                waypoint / video frames / the <|environment|> role
+    Session     the <|action_start|><|action_pad|><|action_end|> triple expands to the tensor row count,
+                to_tensors() produces *_patch_indices plus actions/proprios/tactiles
+    MotifChord  x[b, action_patch_indices[b]] = action features (sequence length unchanged, positions not shifted)
 '''
 
 import os
@@ -32,7 +32,7 @@ from codon.motif.chord.config import MotifChordConfig
 from codon.motif.chord.model import MotifChord
 
 
-# ---------------------------------------------------------------- 词表
+# ---------------------------------------------------------------- vocab
 
 SPECIALS = [
     '<|unk|>', '<|pad|>', '<|im_start|>', '<|im_end|>', '<|system|>', '<|user|>',
@@ -85,7 +85,7 @@ def render(tokenizer, messages, **kwargs) -> str:
     )
 
 
-# ---------------------------------------------------------------- 模板渲染
+# ---------------------------------------------------------------- template rendering
 
 class TestTemplateBlocks(unittest.TestCase):
 
@@ -109,7 +109,7 @@ class TestTemplateBlocks(unittest.TestCase):
         )
 
     def test_ref_item_with_text_key_is_wrapped(self):
-        '''{'type': 'ref', 'text': ...} 必须被 ref 包住，而不是退化成裸文本。'''
+        '''{'type': 'ref', 'text': ...} must be wrapped in ref instead of degrading to bare text.'''
         text = render(self.tok, [{'role': 'user', 'content': [
             {'type': 'ref', 'text': 'the blue box'}]}])
         self.assertIn('<|ref_start|>the blue box<|ref_end|>', text)
@@ -130,7 +130,7 @@ class TestTemplateBlocks(unittest.TestCase):
         )
 
     def test_action_chunk_tensor_is_single_step(self):
-        '''张量是「一个 block」，不是多个 step：一次三连。'''
+        '''The tensor is a single block, not several steps: one triple.'''
         text = render(self.tok, [{'role': 'model', 'content': [
             {'type': 'action_chunk', 'actions': torch.zeros(4, 3), 'flag': 'continue'}]}])
         self.assertEqual(text.count('<|action_pad|>'), 1)
@@ -148,7 +148,7 @@ class TestTemplateBlocks(unittest.TestCase):
         self.assertIn('<|proprio_start|><|proprio_pad|><|proprio_end|>', text)
         self.assertIn('<|tactile_start|><|tactile_pad|><|tactile_end|>', text)
         self.assertIn('<|force_start|>12.30<|force_end|>', text)
-        # camera_id 的 0 不能被 default(..., true) 吞掉
+        # camera_id 0 must not be swallowed by default(..., true)
         self.assertIn('<|camera_start|>front<|camera_id|>0<|camera_end|>', text)
         self.assertIn('<|trajectory_start|>[0,1],[2,3]<|trajectory_end|>', text)
         self.assertIn('<|waypoint_start|>[1.0,2.0]<|waypoint_end|>', text)
@@ -178,7 +178,7 @@ class TestTemplateBlocks(unittest.TestCase):
         )
 
     def test_video_frames_render(self):
-        '''逐帧时间戳：帧自带 timestamp 优先，否则取 timestamps[帧下标]。'''
+        '''Per-frame timestamps: a frame's own timestamp wins, otherwise timestamps[frame index].'''
         text = render(self.tok, [{'role': 'user', 'content': [
             {'type': 'video', 'video': 'x.mp4',
              'frames': [{'image': 'a', 'timestamp': '0.00'}, {'image': 'b'}],
@@ -203,7 +203,7 @@ class TestTemplateBlocks(unittest.TestCase):
             '<|modality_video_start|><|modality_video_pad|><|modality_video_end|>', text)
 
     def test_structured_payload_is_escaped_for_text_only(self):
-        '''safe_rules 只作用于 text item：结构化字段里的方括号必须原样保留。'''
+        '''safe_rules only applies to text items: brackets inside structured fields must be preserved as-is.'''
         tok = build_tokenizer()
         ids = tok.apply_chat_template(
             [{'role': 'user', 'content': [{'type': 'bbox', 'bbox': '[0.1,0.2]'}]}],
@@ -212,7 +212,7 @@ class TestTemplateBlocks(unittest.TestCase):
         self.assertIn('<|bbox_start|>', tok.decode(ids))
 
     def test_literal_tokens_in_text_are_neutralized(self):
-        '''调用方不能靠 text 注入结构 token（会被 safe_rules 打散）。'''
+        '''Callers cannot inject structural tokens through text (safe_rules breaks them apart).'''
         tok = build_tokenizer()
         ids = tok.apply_chat_template(
             [{'role': 'user', 'content': 'evil <|bbox_start|>'}],
@@ -226,7 +226,7 @@ class TestTemplateBlocks(unittest.TestCase):
                 {'type': 'bbox', 'bbox': '[0.1]'}]}], attachment_strict=True)
 
 
-# ---------------------------------------------------------------- Session 展开
+# ---------------------------------------------------------------- Session expansion
 
 class TestSessionExpansion(unittest.TestCase):
 
@@ -272,7 +272,7 @@ class TestSessionExpansion(unittest.TestCase):
         self.assertEqual(tensors['tactile_patch_indices'].numel(), 4)
         self.assertEqual(len(tensors['proprios']), 1)
         self.assertEqual(len(tensors['tactiles']), 1)
-        # 环境反馈默认不进 loss
+        # Environment feedback is excluded from the loss by default
         self.assertTrue(all(session.ignore_mask))
 
     def test_action_pads_are_masked_out_of_loss(self):
@@ -304,12 +304,12 @@ class TestSessionExpansion(unittest.TestCase):
         ]})
         tensors = session.to_tensors()
         self.assertEqual(len(tensors['images']), 2)
-        # patch_size=4、8x8 帧 -> 每帧 4 个占位符
+        # patch_size=4 with 8x8 frames -> 4 placeholders per frame
         self.assertEqual(tensors['image_patch_indices'].numel(), 8)
 
     def test_video_frames_auto_enable_image_capability(self):
-        '''video + frames 复用图像塔，Session 必须自己把 image_capab 打开。'''
-        session = build_session(video_capab=True)      # image_capab 留 None（自动）
+        '''video + frames reuse the image tower, so Session must enable image_capab itself.'''
+        session = build_session(video_capab=True)      # image_capab left None (automatic)
         session.add_message({'role': 'user', 'content': [
             {'type': 'video', 'video': 'x.mp4',
              'frames': [{'image': torch.randn(3, 8, 8)}]},
@@ -317,7 +317,7 @@ class TestSessionExpansion(unittest.TestCase):
         self.assertIn('<|frame_start|>', session.decode())
 
 
-# ---------------------------------------------------------------- media 规整
+# ---------------------------------------------------------------- media normalisation
 
 class TestMediaNormalization(unittest.TestCase):
 
@@ -370,7 +370,7 @@ if __name__ == '__main__':
     unittest.main()
 
 
-# ---------------------------------------------------------------- 模型注入
+# ---------------------------------------------------------------- model injection
 
 ACTION_ROWS = 3
 ACTION_DIM = 4
@@ -384,7 +384,7 @@ _FAKE_WEIGHTS = {}
 
 
 def _make_fake_fixed_projector(key: str, num_tokens: int, target_id: int):
-    '''假冻结塔（视觉 / 音频）：无论输入是什么都返回 num_tokens 行 token_emb[target_id]。'''
+    '''Fake frozen tower (vision / audio): whatever the input, return num_tokens rows of token_emb[target_id].'''
 
     class _FakeProjector(torch.nn.Module):
         def __init__(self, config):
@@ -402,7 +402,7 @@ def _make_fake_fixed_projector(key: str, num_tokens: int, target_id: int):
 
 
 def _make_fake_vector_projector(key: str, targets_by_dim: dict):
-    '''假向量塔：行数由输入行数决定，目标 token 由 in_features（模态维度）决定。'''
+    '''Fake vector tower: the row count follows the input rows and the target token follows in_features (the modality dimension).'''
 
     class _FakeVectorProjector(torch.nn.Module):
         def __init__(self, config, in_features):
@@ -549,7 +549,7 @@ class TestVectorInjection(unittest.TestCase):
             )
 
     def test_vector_projector_gets_config_dims(self):
-        '''三个向量塔的输入宽度必须来自 config 的对应维度。'''
+        '''The input width of the three vector towers must come from the matching config dimensions.'''
         config = self.model.config
         self.assertEqual(config.action_dim, ACTION_DIM)
         self.assertEqual(config.proprio_dim, PROPRIO_DIM)

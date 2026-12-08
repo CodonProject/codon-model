@@ -4,10 +4,8 @@ from typing import Dict, Type
 from dataclasses import dataclass, field
 
 import torch.nn as nn
-from functools import wraps
 
-from codon.mixins import ParameterMixin, DeviceDtypeMixin, SnapshotMixin, TraversalMixin
-from codon.utils.safecode import safecode as utils_safecode
+from codon.mixins import ParameterMixin, DeviceDtypeMixin, SnapshotMixin, TraversalMixin, SafecodeMixin
 
 @dataclass
 class LossOutput:
@@ -21,14 +19,11 @@ class BasicLoss(
     DeviceDtypeMixin,
     ParameterMixin,
     TraversalMixin,
-    SnapshotMixin
+    SnapshotMixin,
+    SafecodeMixin
 ):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        
-        @wraps(utils_safecode)
-        def safecode(self, length: int = 4, exclude_confusing: bool = False) -> str:
-            return utils_safecode(length=length, exclude_confusing=exclude_confusing)
 
     def __call__(self, *args, **kwds) -> LossOutput:
         return super().__call__(*args, **kwds)

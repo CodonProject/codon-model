@@ -186,7 +186,7 @@ def extract_template_shape_features(
 
     edge_y, edge_x = np.where(mag >= mag_thresh)
     if len(edge_x) == 0:
-        raise ValueError("模板中未提取到有效边缘，请降低 mag_thresh！")
+        raise ValueError("no valid edges extracted from the template, please lower mag_thresh!")
 
     if len(edge_x) > max_points:
         step = len(edge_x) // max_points

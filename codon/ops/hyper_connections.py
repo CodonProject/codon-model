@@ -1,28 +1,28 @@
 '''
 From Hyper-Connections [arXiv:2409.19606]
 
-一条超级连接（HC）把「一条残差流」扩成 n 条，用三个矩阵定义一层内部各连接端的强度：
+A single hyper-connection (HC) expands "one residual stream" into n streams, using three matrices to define the strength of each connection endpoint inside a layer:
 
-    H ∈ R^{n×d}                               超隐藏矩阵（n 条残差流）
-    h_in = Σ_s a_m[s] · H[s]                  宽度连接：进分支的输入（论文 A_m ∈ R^{n×1}）
-    H'[t] = Σ_s a_r[s, t] · H[s]              宽度连接：流间混合（论文 A_r ∈ R^{n×n}）
-    H_new[t] = H'[t] + b[t] · T(h_in)         深度连接（论文 B ∈ R^{1×n}）
+    H in R^{n x d}                             hyper hidden matrix (n residual streams)
+    h_in = sum_s a_m[s] * H[s]                 width connection: input to the branch (paper A_m in R^{n x 1})
+    H'[t] = sum_s a_r[s, t] * H[s]             width connection: mixing between streams (paper A_r in R^{n x n})
+    H_new[t] = H'[t] + b[t] * T(h_in)          depth connection (paper B in R^{1 x n})
 
-即论文 Eq.1-5：Ĥ = B^T T(H^T A_m)^T + A_r^T H。
+i.e. paper Eq.1-5: H_hat = B^T T(H^T A_m)^T + A_r^T H.
 
-初始化（论文 Eq.14，k = 该连接在层内的序号）：
+Initialisation (paper Eq.14, k = index of this connection within the layer):
 
-    a_m = e_{k mod n}，a_r = I_n，b = 1_n
+    a_m = e_{k mod n},a_r = I_n,b = 1_n
 
-于是初始化时 a_m 只读一条流、a_r 原样保留各流、b = 1 —— 严格等价于 Pre-Norm 残差；
-n = 1 时更是逐位相同（lucidrains/hyper-connections 的默认初始化）。
+so at initialisation a_m reads a single stream, a_r keeps every stream as is, and b = 1 -- exactly a Pre-Norm residual;
+with n = 1 they are bit-identical (the default initialisation of lucidrains/hyper-connections).
 
-动态版本（论文 Eq.10-13）用 norm(H) 过零初始化线性层 + tanh、再乘一个小的可学初值 s：
-因为线性层初始为 0，tanh(0)=0，所以初始化时动态项严格为 0，训练中才逐步学到
-与输入相关的连接强度。
+The dynamic version (paper Eq.10-13) sends norm(H) through a zero-initialised linear layer + tanh, then multiplies by a small learnable initial value s:
+because the linear layer starts at 0 and tanh(0) = 0, the dynamic term is exactly 0 at initialisation, and the input-dependent
+connection strengths are only learned during training.
 
-布局约定：H 用「流在最前」的 [n, B, L, d]（不引入 einops），B/L/d 与普通
-hidden_states [B, L, d] 一致，因此 attention / cache 全部无需感知残差流。
+Layout convention: H keeps the stream first, [n, B, L, d] (no einops), while B/L/d match ordinary
+hidden_states [B, L, d], so attention / cache never needs to know about the residual streams.
 '''
 from dataclasses import dataclass
 from typing import Callable, Optional, Tuple
@@ -32,7 +32,7 @@ import torch.nn as nn
 
 
 def expand_streams(x: torch.Tensor, num_streams: int) -> torch.Tensor:
-    '''[B, L, d] -> [n, B, L, d]：网络入口把 H^0 复制 n 份（论文 §2.1）。'''
+    '''[B, L, d] -> [n, B, L, d]: the network entry copies H^0 n times (paper section 2.1).'''
     if num_streams < 1:
         raise ValueError(f'num_streams must be >= 1, got {num_streams}')
     if num_streams == 1:
@@ -41,12 +41,12 @@ def expand_streams(x: torch.Tensor, num_streams: int) -> torch.Tensor:
 
 
 def reduce_streams(streams: torch.Tensor) -> torch.Tensor:
-    '''[n, B, L, d] -> [B, L, d]：出口按行求和（论文 §2.1 末段），再进 final norm。'''
+    '''[n, B, L, d] -> [B, L, d]: the exit sums over rows (last paragraph of paper section 2.1), then goes through the final norm.'''
     return streams.sum(dim=0)
 
 
 def init_static_alpha(num_streams: int, layer_index: int = 0) -> torch.Tensor:
-    '''论文 Eq.14 的静态 [A_m | A_r]：形状 [n, n+1]，第 0 列是 a_m，其余是 a_r = I_n。'''
+    '''Static [A_m | A_r] of paper Eq.14: shape [n, n+1], column 0 is a_m and the rest is a_r = I_n.'''
     if num_streams < 1:
         raise ValueError(f'num_streams must be >= 1, got {num_streams}')
     alpha = torch.zeros(num_streams, num_streams + 1)
@@ -67,21 +67,21 @@ def hyper_width_connection(
     dynamic_beta_scale: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     '''
-    宽度连接 + 深度连接权重。
+    Width connection + depth connection weights.
 
     Args:
-        streams: [n, B, L, d]，当前超隐藏矩阵。
-        normed: [n, B, L, d]，norm(streams)，只用来预测动态参数。
-        static_alpha: [n, n+1]，第 0 列 a_m，第 1..n 列 a_r。
-        dynamic_alpha_fn: [d, n+1]，零初始化；None 表示纯静态 HC。
-        dynamic_alpha_scale: 标量，动态项缩放。
-        tanh: 动态项是否过 tanh（论文默认）。
-        static_beta: [n]，深度连接权重，论文初始化为 1。
-        dynamic_beta_fn: [d]，零初始化；None 表示 β 纯静态。
-        dynamic_beta_scale: 标量。
+        streams: [n, B, L, d], the current hyper hidden matrix.
+        normed: [n, B, L, d], norm(streams), only used to predict the dynamic parameters.
+        static_alpha: [n, n+1], column 0 is a_m, columns 1..n are a_r.
+        dynamic_alpha_fn: [d, n+1], zero-initialised; None means a purely static HC.
+        dynamic_alpha_scale: scalar, scale of the dynamic term.
+        tanh: whether the dynamic term goes through tanh (the paper default).
+        static_beta: [n], depth connection weights, initialised to 1 as in the paper.
+        dynamic_beta_fn: [d], zero-initialised; None means beta is purely static.
+        dynamic_beta_scale: scalar.
 
     Returns:
-        (branch_input [B, L, d], residual_streams [n, B, L, d], beta [n, 1, 1, 1] 或 None)
+        (branch_input [B, L, d], residual_streams [n, B, L, d], beta [n, 1, 1, 1] or None)
     '''
     num_streams = streams.shape[0]
     dtype = normed.dtype
@@ -101,7 +101,7 @@ def hyper_width_connection(
 
     beta = None
     if static_beta is not None:
-        # [n, 1, 1, 1]：可直接与 [1, B, L, d] 的分支输出广播相乘
+        # [n, 1, 1, 1]: can be broadcast directly against the [1, B, L, d] branch output
         beta = static_beta.to(dtype).reshape(num_streams, 1, 1, 1)
         if dynamic_beta_fn is not None:
             dynamic = normed @ dynamic_beta_fn.to(dtype)       # [n, B, L]
@@ -117,5 +117,5 @@ def hyper_depth_connection(
     branch_output: torch.Tensor,
     beta: torch.Tensor,
 ) -> torch.Tensor:
-    '''深度连接：H_new[t] = H'[t] + b[t] · T(h_in)，逐流加回分支输出。'''
+    '''Depth connection: H_new[t] = H'[t] + b[t] * T(h_in), adding the branch output back stream by stream.'''
     return residual_streams + beta * branch_output.unsqueeze(0)

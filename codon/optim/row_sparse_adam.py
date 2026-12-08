@@ -144,7 +144,9 @@ class RowSparseAdam(BasicOptimizer):
             # 3-D COO ``(table, row, head)``: scatter scalar values into the
             # per-row ``[head_dim]`` gradient vectors.
             row_id = indices[0] * rows_per_table + indices[1]
-            unique, inverse = torch.unique(row_id, return_inverse=True)
+            # coalesce() already sorts by flat index, so the row numbers are non-decreasing: unique_consecutive
+            # is semantically equivalent but scans once (unique needs a sort, which is hot when U is large).
+            unique, inverse = torch.unique_consecutive(row_id, return_inverse=True)
             aggregated = values.new_zeros((unique.numel(), head_dim))
             aggregated.index_put_(
                 (inverse, indices[2]), values, accumulate=True
@@ -155,7 +157,7 @@ class RowSparseAdam(BasicOptimizer):
             # head coordinate.
             table_idx, row_idx = indices[0], indices[1]
             row_id = table_idx * rows_per_table + row_idx
-            unique, inverse = torch.unique(row_id, return_inverse=True)
+            unique, inverse = torch.unique_consecutive(row_id, return_inverse=True)
             aggregated = values.new_zeros((unique.numel(), head_dim))
             aggregated.index_add_(0, inverse, values)
         if unique.numel() == 0:

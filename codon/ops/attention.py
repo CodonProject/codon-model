@@ -18,8 +18,8 @@ class AttentionOutput:
     payload: Optional[dict] = None
 
 
-# torch >= 2.5 的 SDPA 原生支持 GQA（`enable_gqa`），省掉把 K/V 复制到 query 头数。
-# 这里用一次极小张量的调用探测，而不是 inspect.signature（该 builtin 在部分平台没有签名）。
+# torch >= 2.5 SDPA natively supports GQA (`enable_gqa`), avoiding the copy of K/V to the query head count.
+# Probe it with one tiny-tensor call instead of inspect.signature (that builtin has no signature on some platforms).
 def _probe_gqa_sdpa() -> bool:
     try:
         q = torch.zeros(1, 2, 1, 4)
@@ -35,7 +35,7 @@ _SUPPORTS_GQA_SDPA = _probe_gqa_sdpa()
 
 
 def _additive_causal_mask(tgt_len: int, src_len: int, dtype, device) -> torch.Tensor:
-    '''右下对齐的加法因果掩码 [1, 1, tgt_len, src_len]，dtype 与 query 一致。'''
+    '''Right-bottom aligned additive causal mask [1, 1, tgt_len, src_len], dtype matching query.'''
     causal = torch.tril(
         torch.ones((tgt_len, src_len), device=device, dtype=torch.bool),
         diagonal=src_len - tgt_len,
@@ -44,7 +44,7 @@ def _additive_causal_mask(tgt_len: int, src_len: int, dtype, device) -> torch.Te
 
 
 def _expand_gqa_heads(key_states, value_states, num_q_heads: int):
-    '''把 [B, Hk, L, D] 的 K/V 复制到 Hq 个头（每个 KV 头服务连续的 Hq/Hk 个 query 头）。'''
+    '''Copy [B, Hk, L, D] K/V to Hq heads (each KV head serves the consecutive Hq/Hk query heads).'''
     group = num_q_heads // key_states.shape[1]
     if group <= 1:
         return key_states, value_states
@@ -68,33 +68,33 @@ def apply_attention(
     ''' 
     Compute scaled dot-product attention.
 
-    性能要点（本机单次 kernel launch ≈ 320 us，所以「少发 kernel」比「少算」更重要）：
+    Performance notes (one kernel launch costs ~320 us here, so "fewer kernels" matters more than "less math"):
 
-    1. **causal 不建掩码**：`attention_mask is None` 且 `tgt_len > 1` 时直接把
-       `is_causal=True` 交给 SDPA，由 flash/mem-efficient 后端处理；旧实现无论
-       如何都先 `torch.tril` 出一个 [L, L] 掩码（L=2048 时 16 MB + 2 次 launch），
-       并且掩码存在会让后端无法选 flash kernel。
-    2. **decode 不需要掩码**：`tgt_len == 1` 时单 query 可见全部 K，掩码是空操作。
-    3. **GQA 默认复制 K/V**：`enable_gqa=True` 时直接把少头 K/V 交给 SDPA 的 GQA 路径，
-       但它只在后端有融合 GQA 核时是净收益；没有时 SDPA 静默退回 math 路径（本机实测
-       bf16 `[2,8,2048,96]`：expand + causal 1.13 ms / 58 MB vs enable_gqa 11.47 ms /
-       683 MB）。所以 `MultiHeadAttention` 默认 `native_gqa=False`，先 expand 再进 SDPA。
-    4. 掩码的 dtype 跟随 query（旧实现用 python float 构造，fp32 掩码 + bf16 输入时
-       SDPA 会抛 RuntimeError，随后被吞掉落到手写路径，再在 matmul 处炸掉）。
+    1. **No mask for causal**: when `attention_mask is None` and `tgt_len > 1`, pass
+       `is_causal=True` straight to SDPA and let the flash/mem-efficient backend deal with it; the old implementation
+       always built an [L, L] mask with `torch.tril` first (16 MB and 2 launches at L=2048),
+       and having a mask also prevents the backend from choosing the flash kernel.
+    2. **Decode needs no mask**: with `tgt_len == 1` the single query sees all K, so a mask is a no-op.
+    3. **GQA copies K/V by default**: `enable_gqa=True` hands the fewer-head K/V to SDPA's GQA path,
+       but that only pays off when the backend has a fused GQA kernel; otherwise SDPA silently falls back to the math path (measured here
+       bf16 `[2,8,2048,96]`:expand + causal 1.13 ms / 58 MB vs enable_gqa 11.47 ms /
+       683 MB). Hence `MultiHeadAttention` defaults to `native_gqa=False`: expand first, then call SDPA.
+    4. The mask dtype follows query (the old implementation built it from a python float, so an fp32 mask with bf16 inputs made
+       SDPA raise RuntimeError, which was swallowed and fell through to the hand-written path, where the matmul then failed).
 
     Args:
         query_states (torch.Tensor): [B, Hq, L, D]
-        key_states (torch.Tensor): [B, Hk, S, D]（Hk 可小于 Hq，见 enable_gqa）
+        key_states (torch.Tensor): [B, Hk, S, D] (Hk may be smaller than Hq, see enable_gqa)
         value_states (torch.Tensor): [B, Hk, S, D]
-        attention_mask (torch.Tensor, optional): 2D padding mask [B, S] 或加法掩码。
-        output_attentions (bool, optional): 是否返回注意力权重（返回时必须走手写路径）。
-        is_causal (bool, optional): 是否施加因果掩码。
-        dropout (float, optional): dropout 概率。
-        enable_gqa (bool, optional): K/V 头数少于 query 头数时，交给 SDPA 原生 GQA。
-        additive_mask (bool, optional): 已知 `attention_mask` 是加法掩码时置 True，跳过
-            「0/1 还是加法」的判别。该判别要在 host 上读 `mask.max()/min()`（D2H 同步），
-            CUDA Graph capture 期间是非法的；固定窗口 decode 的掩码由 cache 生成，调用方
-            直接声明它是加法掩码。
+        attention_mask (torch.Tensor, optional): 2D padding mask [B, S] or an additive mask.
+        output_attentions (bool, optional): whether to return attention weights (forces the hand-written path).
+        is_causal (bool, optional): whether to apply the causal mask.
+        dropout (float, optional): dropout probability.
+        enable_gqa (bool, optional): hand K/V with fewer heads than queries to SDPA's native GQA.
+        additive_mask (bool, optional): set True when `attention_mask` is known to be additive, skipping
+            the "0/1 or additive" detection. That detection reads `mask.max()/min()` on the host (a D2H sync),
+            which is illegal during CUDA Graph capture; the fixed-window decode mask comes from the cache, so the caller
+            simply declares it additive.
 
     Returns:
         AttentionOutput: Object containing attention output and optional weights.
@@ -105,23 +105,23 @@ def apply_attention(
     tgt_len = query_states.size(-2)
     src_len = key_states.size(-2)
 
-    # 混合精度下 K/V 可能是 fp32（投影层 / cache），统一到 query dtype，避免后端拒绝
+    # Under mixed precision K/V may be fp32 (projection layers / cache); unify to the query dtype so the backend accepts it
     if key_states.dtype != query_states.dtype:
         key_states = key_states.to(query_states.dtype)
     if value_states.dtype != query_states.dtype:
         value_states = value_states.to(query_states.dtype)
 
-    # K/V 头数少于 query（GQA / MQA）且没有走原生 GQA 时，先复制到同头数：否则 SDPA
-    # 会直接抛 RuntimeError 再落到手写路径（本机实测 math 路径慢 4-10 倍）。
+    # When the K/V head count is below query (GQA / MQA) and native GQA is not used, expand to the same head count first: otherwise SDPA
+    # raises RuntimeError and falls back to the hand-written path (measured here: the math path is 4-10x slower).
     if not enable_gqa and key_states.shape[1] != query_states.shape[1]:
         key_states, value_states = _expand_gqa_heads(
             key_states, value_states, query_states.shape[1]
         )
 
     if attention_mask is not None:
-        # [B, L]（Session / HF 风格的 padding mask：0 = padding）-> [B, 1, 1, L]，
-        # 这样才能与 causal mask [1, 1, L, L] 广播。B == 1 时结果与原来的隐式广播一致，
-        # B > 1 时原来会在 `attention_mask + causal_mask` 处直接报形状错。
+        # [B, L] (Session / HF style padding mask: 0 = padding) -> [B, 1, 1, L],
+        # so it can broadcast against the causal mask [1, 1, L, L]. With B == 1 the result matches the old implicit broadcast;
+        # with B > 1 the old code raised a shape error at `attention_mask + causal_mask`.
         if attention_mask.dim() == 2:
             attention_mask = attention_mask.view(
                 attention_mask.size(0), 1, 1, attention_mask.size(-1)
@@ -133,7 +133,7 @@ def apply_attention(
             attention_mask = attention_mask.to(query_states.dtype)
 
         if not additive_mask and attention_mask.max() <= 1.0 and attention_mask.min() >= 0:
-            # 0/1（含 bool）掩码：0 = 屏蔽 → -inf；加法掩码（含 -inf / 大负数）原样保留。
+            # 0/1 (incl. bool) mask: 0 = masked -> -inf; additive masks (with -inf / large negatives) are kept as is.
             neg_inf = torch.tensor(
                 float('-inf'), dtype=attention_mask.dtype, device=attention_mask.device
             )
@@ -142,12 +142,12 @@ def apply_attention(
             )
             attention_mask = torch.where(attention_mask == 0, neg_inf, zero)
 
-    # ---- 快路径：能交给后端的就不自己构造掩码 ----
-    # 目标是让 flash / mem-efficient 后端吃到 `is_causal=True`（无掩码、走融合核）。
-    # 只有两种情况需要显式加法掩码：
-    #   (a) 调用方给了掩码；
-    #   (b) causal 且 `tgt_len != src_len`（带 cache 的 chunked prefill）——不同后端对
-    #       q_len != kv_len 的对齐约定不完全一致，显式右下对齐最稳。
+    # ---- fast path: hand what the backend can take without building a mask ourselves ----
+    # The goal is to let the flash / mem-efficient backend receive `is_causal=True` (no mask, fused kernel).
+    # An explicit additive mask is needed in only two cases:
+    #   (a) the caller supplied a mask;
+    #   (b) causal with `tgt_len != src_len` (chunked prefill with cache) - backends disagree on the alignment
+    #       convention when q_len != kv_len, so explicit right-bottom alignment is the safest.
     if not output_attentions:
         needs_explicit_mask = attention_mask is not None or (
             bool(is_causal) and tgt_len > 1 and src_len != tgt_len
@@ -173,7 +173,7 @@ def apply_attention(
                     **kwargs,
                 )
             else:
-                # tgt_len == 1（decode）不需要掩码；纯 prefill 用 is_causal。
+                # tgt_len == 1 (decode) needs no mask; pure prefill uses is_causal.
                 use_causal_flag = bool(is_causal) and tgt_len > 1 and src_len == tgt_len
                 output = F.scaled_dot_product_attention(
                     query_states,
@@ -188,7 +188,7 @@ def apply_attention(
         except (RuntimeError, TypeError):
             pass
 
-    # ---- 手写路径：需要 attention weights，或后端拒绝了上面的调用 ----
+    # ---- hand-written path: attention weights are needed, or the backend rejected the call above ----
     if key_states.shape[1] != query_states.shape[1]:
         key_states, value_states = _expand_gqa_heads(
             key_states, value_states, query_states.shape[1]

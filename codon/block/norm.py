@@ -20,7 +20,7 @@ class _RMSNormFunc(torch.autograd.Function):
         orig_dtype = x.dtype
         x_f32 = x.float()
         
-        # 计算均方根 (RMS)
+        # compute the root mean square (RMS)
         ms = x_f32.pow(2).mean(dim=dim, keepdim=True)
         rsqrt_ms = torch.rsqrt(ms + eps)
         x_normed = x_f32 * rsqrt_ms
@@ -30,10 +30,10 @@ class _RMSNormFunc(torch.autograd.Function):
         ctx.orig_dtype = orig_dtype
         ctx.zero_centered = zero_centered
         
-        # 调整 gamma 形状
+        # adjust the gamma shape
         gamma_reshaped = _reshape_parameter(gamma, x.ndim, dim == 1 or dim == -(x.ndim - 1))
         
-        # ZCRMS 使用 (1 + gamma)，普通 RMS 直接使用 gamma
+        # ZCRMS uses (1 + gamma); plain RMS uses gamma directly
         scale = (1.0 + gamma_reshaped) if zero_centered else gamma_reshaped
         return (x_normed * scale).to(orig_dtype)
 
@@ -53,12 +53,12 @@ class _RMSNormFunc(torch.autograd.Function):
         norm_dim = dim if dim >= 0 else ndim + dim
         channel_first = (norm_dim == 1 and ndim > 2)
         
-        # 1. 计算对 gamma 的梯度
+        # 1. gradient with respect to gamma
         reduce_dims = list(range(ndim))
         reduce_dims.remove(norm_dim)
         d_gamma = (grad_output * x_normed).sum(dim=reduce_dims)
         
-        # 2. 计算对输入 x 的梯度
+        # 2. gradient with respect to the input x
         gamma_reshaped = _reshape_parameter(gamma, ndim, channel_first)
         scale = (1.0 + gamma_reshaped) if zero_centered else gamma_reshaped
         d_x_normed = grad_output * scale
@@ -75,7 +75,7 @@ class _L1RMSNormFunc(torch.autograd.Function):
         orig_dtype = x.dtype
         x_f32 = x.float()
         
-        # 使用 L1-Norm (绝对值的平均) 代替 L2-Norm
+        # use the L1 norm (mean of absolute values) instead of the L2 norm
         mean_abs = x_f32.abs().mean(dim=dim, keepdim=True)
         scale = 1.0 / (mean_abs + eps)
         x_normed = x_f32 * scale
@@ -111,7 +111,7 @@ class _L1RMSNormFunc(torch.autograd.Function):
         gamma_reshaped = _reshape_parameter(gamma, ndim, channel_first)
         d_x_normed = grad_output * gamma_reshaped
         
-        # L1 梯度的导数项 (包含 sign 激活)
+        # derivative term of the L1 gradient (including the sign activation)
         d_mean_abs = (d_x_normed * x_normed).mean(dim=dim, keepdim=True)
         dx = scale * (d_x_normed - torch.sign(x) * d_mean_abs)
         
@@ -141,9 +141,33 @@ class RMSNorm(BasicModel):
             return x_normed * gamma.to(orig_dtype)
         
         if HAS_NATIVE_RMSNORM and not self.channel_first:
-            return F.rms_norm(x, self.gamma.shape, weight=self.gamma, eps=self.eps)
+            # the fused kernels (rms_norm) require input and weight to share a dtype; when the model is fp32 and the input bf16
+            # (autocast), cast gamma to x.dtype to avoid "Mismatch dtype ... Cannot
+            # dispatch to fused implementation" and a silent fallback to the slow path. Gradients still flow back to
+            # the original fp32 parameter (the cast's backward is identity plus a dtype conversion).
+            weight = self.gamma if self.gamma.dtype == x.dtype else self.gamma.to(x.dtype)
+            return F.rms_norm(x, self.gamma.shape, weight=weight, eps=self.eps)
         else:
             return _RMSNormFunc.apply(x, self.gamma, self.eps, dim, False)
+
+
+if HAS_NATIVE_RMSNORM:
+    class NativeRMSNorm(nn.RMSNorm):
+        '''`nn.RMSNorm` + dtype alignment.
+
+        Under autocast, per-head QK-norm gets bf16/fp16 inputs with fp32 weights; PyTorch's fused
+        `rms_norm` requires both to share a dtype, otherwise it prints "Mismatch dtype ... Cannot dispatch to
+        fused implementation" and silently falls back to a slow implementation. Here the weight is cast to the input
+        dtype before the call (the parameter itself stays fp32 and gradients pass back through the cast), keeping the `weight`
+        parameter name for checkpoint compatibility.
+        '''
+        def forward(self, x):
+            weight = self.weight
+            if weight is not None and weight.dtype != x.dtype:
+                weight = weight.to(x.dtype)
+            return F.rms_norm(x, self.normalized_shape, weight, self.eps)
+else:
+    NativeRMSNorm = RMSNorm
 
 
 class ZCRMSNorm(BasicModel):
@@ -172,7 +196,7 @@ class ZCRMSNorm(BasicModel):
 
 
 class LayerNorm(BasicModel):
-    """标准 LayerNorm (支持 Channel-First 和 ONNX 导出自动回退)"""
+    """Standard LayerNorm (supports Channel-First and automatic fallback for ONNX export)"""
     def __init__(self, d_model: int, eps: float = 1e-5, channel_first: bool = False):
         super().__init__()
         self.eps = eps
@@ -184,7 +208,10 @@ class LayerNorm(BasicModel):
         dim = 1 if self.channel_first else -1
         
         if not self.channel_first and not is_exporting():
-            return F.layer_norm(x, (x.size(-1),), self.weight, self.bias, self.eps)
+            # As with RMSNorm: the fused layer_norm requires weight and input to share a dtype.
+            weight = self.weight if self.weight.dtype == x.dtype else self.weight.to(x.dtype)
+            bias = self.bias if self.bias.dtype == x.dtype else self.bias.to(x.dtype)
+            return F.layer_norm(x, (x.size(-1),), weight, bias, self.eps)
             
         orig_dtype = x.dtype
         x_f32 = x.float()
@@ -199,7 +226,7 @@ class LayerNorm(BasicModel):
 
 
 class ZCLayerNorm(BasicModel):
-    """零中心化 LayerNorm (初始化权重为0，残差连接更稳定)"""
+    """Zero-centred LayerNorm (weights initialised to 0, more stable residual connections)"""
     def __init__(self, d_model: int, eps: float = 1e-5, channel_first: bool = False):
         super().__init__()
         self.eps = eps
@@ -222,7 +249,7 @@ class ZCLayerNorm(BasicModel):
 
 
 class ScaleNorm(BasicModel):
-    """极简缩放归一化 (仅单标量参数进行L2归一化)"""
+    """Minimal scaling normalisation (L2 normalisation with a single scalar parameter)"""
     def __init__(self, d_model: int, eps: float = 1e-5, channel_first: bool = False):
         super().__init__()
         self.eps = eps
@@ -243,8 +270,8 @@ class ScaleNorm(BasicModel):
 
 class L1RMSNorm(BasicModel):
     """
-    L1-Norm Based RMSNorm (端侧 NPU/FPGA 部署极速版).
-    无开根与乘方，推理友好。
+    L1-Norm Based RMSNorm (ultra-fast version for NPU/FPGA edge deployment).
+    No roots and no powers, inference-friendly.
     """
     def __init__(self, d_model: int, eps: float = 1e-6, channel_first: bool = False):
         super().__init__()
@@ -269,14 +296,14 @@ class L1RMSNorm(BasicModel):
 class FRN(BasicModel):
     """
     Filter Response Normalization (FRN).
-    最适合小 Batch Size 的 CV 模型，在通道内的空间维度独立归一化。
+    Best suited to CV models with small batch sizes; normalises independently over the spatial dims inside each channel.
     """
     def __init__(self, num_features: int, eps: float = 1e-6):
         super().__init__()
         self.eps = eps
         self.gamma = nn.Parameter(torch.ones(1, num_features, 1, 1))
         self.beta = nn.Parameter(torch.zeros(1, num_features, 1, 1))
-        self.tau = nn.Parameter(torch.zeros(1, num_features, 1, 1))  # 阈值激活参数 (TLU)
+        self.tau = nn.Parameter(torch.zeros(1, num_features, 1, 1))  # threshold activation parameter (TLU)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         ndim = x.ndim
@@ -306,7 +333,7 @@ class FRN(BasicModel):
 class EvoNormS0(BasicModel):
     """
     Evolving Normalization (EvoNorm-S0).
-    融合了激活函数与归一化，只支持 Channel First 格式 [B, C, H, W]。
+    Fuses the activation and the normalisation; supports Channel First layout [B, C, H, W] only.
     """
     def __init__(self, num_features: int, eps: float = 1e-5):
         super().__init__()
@@ -325,7 +352,7 @@ class EvoNormS0(BasicModel):
         var = x_f32.pow(2).mean(dim=(2, 3), keepdim=True)
         denominator = torch.sqrt(var + self.eps)
         
-        # 分子引入基于可学习参数 v 的 Sigmoid 门控机制
+        # the numerator introduces a sigmoid gating mechanism based on the learnable parameter v
         numerator = x_f32 * torch.sigmoid(x_f32 * self.v)
         
         x_normed = (numerator / denominator).to(orig_dtype)
@@ -335,8 +362,8 @@ class EvoNormS0(BasicModel):
 
 class FlexibleGroupNorm(BasicModel):
     """
-    Flexible Group Normalization (自适应 GroupNorm).
-    自动进行轴转换和尺寸重塑，完美支持 Channel-First 和 Channel-Last。
+    Flexible Group Normalization (adaptive GroupNorm).
+    Handles axis conversion and reshaping automatically, supporting both Channel-First and Channel-Last.
     """
     def __init__(self, num_groups: int, num_channels: int, eps: float = 1e-5, channel_first: bool = False):
         super().__init__()
@@ -361,7 +388,7 @@ class FlexibleGroupNorm(BasicModel):
             x_trans = x
             
         b_trans, c_trans = x_trans.size(0), x_trans.size(1)
-        x_norm_input = x_trans.view(b_trans, c_trans, -1)  # 扁平化空间维度以支持 1D/2D/3D
+        x_norm_input = x_trans.view(b_trans, c_trans, -1)  # flatten the spatial dims to support 1D/2D/3D
         
         y_flat = F.group_norm(
             x_norm_input, 
@@ -380,8 +407,8 @@ class FlexibleGroupNorm(BasicModel):
 
 class FusedInstanceNorm2d(BasicModel):
     """
-    ONNX 融合加速的 InstanceNorm2d。
-    利用等价的 GroupNorm 算子，防止在 ONNX 导出时被拆散成细粒度小算子。
+    InstanceNorm2d with ONNX fusion acceleration.
+    Uses the equivalent GroupNorm operator to avoid being split into many small operators during ONNX export.
     """
     def __init__(self, num_features: int, eps: float = 1e-5, affine: bool = True):
         super().__init__()
@@ -409,7 +436,7 @@ class FusedInstanceNorm2d(BasicModel):
 
 class ExportableSpectralNorm(BasicModel):
     """
-    无 Hook 且对 JIT / ONNX 导出友好的谱归一化 (Spectral Normalization)。
+    Hook-free spectral normalisation (Spectral Normalization) that is JIT / ONNX export friendly.
     """
     def __init__(self, module: Union[nn.Module, BasicModel], name: str = 'weight', n_power_iterations: int = 1, eps: float = 1e-12):
         super().__init__()
@@ -460,8 +487,8 @@ class ExportableSpectralNorm(BasicModel):
 
 class WSConv2d(nn.Conv2d):
     """
-    权重标准化卷积 (Weight Standardization Convolution)。
-    在卷积计算前对 Filter 进行归一化，通常与 GroupNorm 组合使用。
+    Weight Standardization Convolution.
+    Normalises the filters before the convolution; usually combined with GroupNorm.
     """
     def __init__(self, in_channels, out_channels, kernel_size, stride=1,
                  padding=0, dilation=1, groups=1, bias=True, eps=1e-5):

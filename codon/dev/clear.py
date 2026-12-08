@@ -4,15 +4,15 @@ import argparse
 
 def clear_pycache(target_dir: str):
     '''
-    递归遍历并删除目标路径下的所有 __pycache__ 文件夹。
+    Recursively walk the target path and delete every __pycache__ folder.
     
-    参数:
-        target_dir (str): 需要清理的根目录路径。
+    Parameters:
+        target_dir (str): root directory to clean.
     '''
     deleted_count = 0
     target_dir = os.path.abspath(target_dir)
 
-    print(f'开始清理 {target_dir} 下的 __pycache__ ...')
+    print(f'Cleaning __pycache__ under {target_dir} ...')
     
     for root, dirs, files in os.walk(target_dir):
         if '__pycache__' in dirs:
@@ -26,16 +26,16 @@ def clear_pycache(target_dir: str):
             except Exception as e:
                 print(f'Error deleting {cache_dir}: {e}')
                 
-    print(f'清理完成。共移除了 {deleted_count} 个 __pycache__ 缓存目录。')
+    print(f'Done. Removed {deleted_count} __pycache__ cache directories.')
 
 def main():
-    parser = argparse.ArgumentParser(description='递归清理目标路径下的所有 __pycache__ 文件夹')
+    parser = argparse.ArgumentParser(description='Recursively clean every __pycache__ folder under the target path')
     parser.add_argument('target_path', type=str, nargs='?', default='.', 
-                        help='要清理的根目录路径 (默认为当前所在目录)')
+                        help='root directory to clean (defaults to the current directory)')
     args = parser.parse_args()
 
     if not os.path.isdir(args.target_path):
-        print(f'错误: 目录不存在 - {args.target_path}')
+        print(f'error: directory does not exist - {args.target_path}')
         return
 
     clear_pycache(args.target_path)

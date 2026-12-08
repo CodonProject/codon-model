@@ -1,22 +1,22 @@
 '''
-QAT / 量化工具箱：INT8（W8A8）与 INT4 权重（W4A8，INT8 激活）。
+QAT / quantisation toolbox: INT8 (W8A8) and INT4 weights (W4A8, INT8 activations).
 
-三个层次，从底层到上层：
+Three layers, bottom to top:
 
-- `codon.qat.int8` / `codon.qat.int4`：Triton kernel 与量化辅助
-  （`quantize_per_token` / `quantize_per_channel` / `dequantize` / `int8_gemm` /
-  `pack_int4` / `unpack_int4` / `quantize_weight_int4` / `int4_gemm` / `w8a8_linear`），
-  不依赖任何 `nn.Module`；
-- `codon.qat.int8_linear` / `codon.qat.int4_linear`：`Int8Linear` / `Int4Linear`
-  （QAT 线性层，STE 反向）与几个融合 matmul（pairwise gate/up 融合、冻结快路径）；
-- `codon.qat.policy`：`QATPolicy`（`bits=8|4`）与 `apply_qat*` / `qat_summary`，
-  负责「哪些层量化、怎么替换、替换后统计」。
+- `codon.qat.int8` / `codon.qat.int4`: Triton kernels and quantisation helpers,
+  (`quantize_per_token` / `quantize_per_channel` / `dequantize` / `int8_gemm` /
+  `pack_int4` / `unpack_int4` / `quantize_weight_int4` / `int4_gemm` / `w8a8_linear`),
+  with no `nn.Module` dependency;
+- `codon.qat.int8_linear` / `codon.qat.int4_linear`:`Int8Linear` / `Int4Linear`
+  (QAT linear layers with STE backward) and a few fused matmuls (pairwise gate/up fusion, frozen fast path);
+- `codon.qat.policy`: `QATPolicy` (`bits=8|4`) plus `apply_qat*` / `qat_summary`,
+  deciding which layers to quantise, how to replace them, and reporting coverage.
 
-用法：
+Usage:
 
     from codon.qat import QATPolicy, apply_qat_by_name, qat_summary
 
-    apply_qat_by_name(model, QATPolicy.ffn(bits=4))   # W4A8，只量化 FFN
+    apply_qat_by_name(model, QATPolicy.ffn(bits=4))   # W4A8, quantise FFN only
     print(qat_summary(model))
 '''
 

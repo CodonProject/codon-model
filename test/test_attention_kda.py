@@ -24,7 +24,7 @@ from codon.ops.attn_cuda.gdn import chunk_gated_delta_rule
 
 
 class TestKimiDeltaRuleOps(unittest.TestCase):
-    '''KDA 递归算子：recurrent（decode）与 chunk（prefill）必须数值等价。'''
+    '''KDA recurrence operator: recurrent (decode) and chunk (prefill) must be numerically equivalent.'''
 
     def setUp(self):
         torch.manual_seed(0)
@@ -38,11 +38,11 @@ class TestKimiDeltaRuleOps(unittest.TestCase):
         k = k / k.norm(dim=-1, keepdim=True)
         v = torch.randn(self.B, self.H, L, self.Dv)
         beta = torch.rand(self.B, self.H, L)
-        g = -torch.rand(self.B, self.H, L, self.Dk) * 0.3   # log 衰减 <= 0
+        g = -torch.rand(self.B, self.H, L, self.Dk) * 0.3   # log decay <= 0
         return q, k, v, beta, g
 
     def test_chunk_matches_recurrent(self):
-        '''L 不是 chunk_size 整数倍时也要对齐（覆盖尾部 padding）。'''
+        '''Must still align when L is not a multiple of chunk_size (covers the tail padding).'''
         q, k, v, beta, g = self._inputs()
         o_ref, S_ref = recurrent_kimi_delta_rule(q, k, v, beta, g)
         for chunk_size in (8, 16, 64):
@@ -60,7 +60,7 @@ class TestKimiDeltaRuleOps(unittest.TestCase):
         self.assertLess((S - S_ref).abs().max().item(), 1e-5)
 
     def test_degenerates_to_gdn(self):
-        '''各通道共享同一衰减时，KDA 应严格退化为 GDN（标量遗忘门）。'''
+        '''With one shared decay per channel KDA must reduce exactly to GDN (scalar forget gate).'''
         q, k, v, beta, g = self._inputs(L=96)
         g_scalar = g[..., 0]
         o_kda, S_kda = chunk_kimi_delta_rule(q, k, v, beta, g[..., :1].expand_as(g))
@@ -69,7 +69,7 @@ class TestKimiDeltaRuleOps(unittest.TestCase):
         self.assertLess((S_kda - S_gdn).abs().max().item(), 1e-5)
 
     def test_extreme_per_channel_decay(self):
-        '''一半通道瞬时遗忘（g=-50/step）、一半完全不遗忘：不得溢出成 inf/nan。'''
+        '''Half the channels forget instantly (g=-50/step) and half never forget: must not overflow to inf/nan.'''
         q, k, v, beta, _ = self._inputs()
         g = torch.zeros(self.B, self.H, self.L, self.Dk)
         g[..., ::2] = -50.0
@@ -81,7 +81,7 @@ class TestKimiDeltaRuleOps(unittest.TestCase):
         self.assertLess((S - S_ref).abs().max().item(), 1e-5)
 
     def test_large_chunks(self):
-        '''二分衰减核在 C=128/256（多层 2 的幂分解）下仍与递推一致。'''
+        '''The half-decay kernel still matches the recurrence at C=128/256 (multi-level power-of-two factorisation).'''
         q, k, v, beta, g = self._inputs(L=130)
         o_ref, S_ref = recurrent_kimi_delta_rule(q, k, v, beta, g)
         for chunk_size in (128, 256):
@@ -91,7 +91,7 @@ class TestKimiDeltaRuleOps(unittest.TestCase):
                 self.assertLess((S - S_ref).abs().max().item(), 1e-5)
 
     def test_auto_chunk_size(self):
-        '''chunk_size=None 按 L 选档（64 / 128 / 256），且结果仍等价。'''
+        '''chunk_size=None picks a tier from L (64 / 128 / 256) and the results still match.'''
         self.assertEqual(_auto_chunk_size(512), 64)
         self.assertEqual(_auto_chunk_size(768), 64)
         self.assertEqual(_auto_chunk_size(769), 128)
@@ -101,12 +101,12 @@ class TestKimiDeltaRuleOps(unittest.TestCase):
             with self.subTest(L=L):
                 q, k, v, beta, g = self._inputs(L=L)
                 o_ref, S_ref = recurrent_kimi_delta_rule(q, k, v, beta, g)
-                o, S = chunk_kimi_delta_rule(q, k, v, beta, g)      # 自动档
+                o, S = chunk_kimi_delta_rule(q, k, v, beta, g)      # automatic tier
                 self.assertLess((o - o_ref).abs().max().item(), 1e-5)
                 self.assertLess((S - S_ref).abs().max().item(), 1e-5)
 
     def test_legacy_tile_size_ignored(self):
-        '''旧版 tile 两级方案的 tile_size 参数保留兼容、不再影响结果。'''
+        '''The legacy two-level tile scheme's tile_size argument is kept for compatibility and no longer affects results.'''
         q, k, v, beta, g = self._inputs()
         a = chunk_kimi_delta_rule(q, k, v, beta, g, chunk_size=64, tile_size=8)
         b = chunk_kimi_delta_rule(q, k, v, beta, g, chunk_size=64, tile_size=64)
@@ -114,7 +114,7 @@ class TestKimiDeltaRuleOps(unittest.TestCase):
 
 
 class TestGatedRMSNormActivation(unittest.TestCase):
-    '''GatedRMSNorm 的 activation 开关：GDN 用 silu（默认），KDA 用 sigmoid。'''
+    '''GatedRMSNorm activation switch: GDN uses silu (the default) and KDA uses sigmoid.'''
 
     def test_activation_switch(self):
         x = torch.randn(2, 3, 8)
@@ -127,7 +127,7 @@ class TestGatedRMSNormActivation(unittest.TestCase):
 
 
 class TestKimiDeltaAttention(unittest.TestCase):
-    '''KDA block：前向几何、cache 契约、prefill/decode 一致性、梯度。'''
+    '''KDA block: forward geometry, cache contract, prefill/decode consistency and gradients.'''
 
     def setUp(self):
         torch.manual_seed(0)
@@ -145,26 +145,26 @@ class TestKimiDeltaAttention(unittest.TestCase):
         cache = build_cache(model)
         self.assertIsInstance(cache, KimiDeltaAttentionLayerCache)
 
-        # 1. Prefill 阶段
+        # 1. Prefill stage
         res = model(self.x, past_key_value=cache)
         self.assertEqual(res.output.shape, (self.B, self.L, self.hidden))
         self.assertEqual(cache.seq_length, self.L)
         self.assertEqual(cache.state.shape, (self.B, self.heads, 32, 32))
 
-        # 2. Decode 单步阶段
+        # 2. Single-step decode stage
         x_next = torch.randn(self.B, 1, self.hidden, device=self.device)
         res = model(x_next, past_key_value=cache)
         self.assertEqual(res.output.shape, (self.B, 1, self.hidden))
         self.assertEqual(cache.seq_length, self.L + 1)
 
     def test_cache_type_inherits_gdn(self):
-        '''继承 GDN 缓存，exp_loop._payload_to_cache 的 isinstance 分派才能复用。'''
+        '''Inherits the GDN cache so exp_loop._payload_to_cache's isinstance dispatch can reuse it.'''
         cache = build_cache(self._model())
         self.assertIsInstance(cache, GatedDeltaAttentionLayerCache)
 
     def test_payload_contract(self):
         model = self._model()
-        out = model(self.x)                      # 无 cache → 返回 payload
+        out = model(self.x)                      # no cache -> returns a payload
         self.assertIsNone(out.past_key_value)
         self.assertIn('state', out.payload)
         self.assertIn('conv_state', out.payload)
@@ -177,7 +177,7 @@ class TestKimiDeltaAttention(unittest.TestCase):
         self.assertEqual(res.output.shape, (self.B, 1, self.hidden))
 
     def test_prefill_matches_token_by_token(self):
-        '''全序列前向（chunk 路径）与逐 token decode（recurrent 路径）必须一致。'''
+        '''Full-sequence forward (chunk path) and token-by-token decode (recurrent path) must agree.'''
         model = self._model().eval()
         with torch.no_grad():
             full = model(self.x).output
@@ -194,10 +194,10 @@ class TestKimiDeltaAttention(unittest.TestCase):
         self.assertFalse(torch.isnan(x.grad).any())
         for name, param in model.named_parameters():
             if param.grad is None:
-                self.fail(f'{name} 未收到梯度')
+                self.fail(f'{name} received no gradient')
 
     def test_expand_v_and_odd_length(self):
-        '''expand_v != 1（dv > dk）且 L 非 chunk_size 整数倍。'''
+        '''expand_v != 1 (dv > dk) with L not a multiple of chunk_size.'''
         model = self._model(expand_v=2.0)
         x = torch.randn(self.B, 37, self.hidden, device=self.device)
         self.assertEqual(model(x).output.shape, (self.B, 37, self.hidden))
@@ -219,9 +219,9 @@ class TestKimiDeltaAttention(unittest.TestCase):
         with self.assertRaises(TypeError):
             model(self.x, past_key_value=GatedDeltaAttentionLayerCache())
 
-    @unittest.skipUnless(torch.cuda.is_available(), 'compile 测试需要 CUDA')
+    @unittest.skipUnless(torch.cuda.is_available(), 'compile tests require CUDA')
     def test_compiled_forward_matches_eager(self):
-        '''`compile_forward=True`（eval、无 cache）与 eager 数值一致。'''
+        '''compile_forward=True (eval, no cache) matches eager numerically.'''
         eager = self._model().to(torch.bfloat16).eval()
         compiled = self._model(compile_forward=True).to(torch.bfloat16).eval()
         compiled.load_state_dict(eager.state_dict())
@@ -240,9 +240,9 @@ class TestKimiDeltaAttention(unittest.TestCase):
                                 / ref.float().abs().max().item(), 2e-2)
                 self.assertGreater(cos(got, ref), 0.999)
 
-    @unittest.skipUnless(torch.cuda.is_available(), 'compile 测试需要 CUDA')
+    @unittest.skipUnless(torch.cuda.is_available(), 'compile tests require CUDA')
     def test_compiled_forward_skipped_in_training_and_decode(self):
-        '''compile 只在 eval + 无 cache 时生效，训练/decode 保持 eager。'''
+        '''compile only applies in eval + no cache; training/decode stay eager.'''
         model = self._model(compile_forward=True).to(self.device)
         model.train()
         model(self.x)
@@ -250,16 +250,16 @@ class TestKimiDeltaAttention(unittest.TestCase):
 
         model.eval()
         cache = build_cache(model)
-        model(self.x, past_key_value=cache)                  # 带 cache → eager
+        model(self.x, past_key_value=cache)                  # with cache -> eager
         self.assertIsNone(model._compiled_forward)
 
-    @unittest.skipUnless(torch.cuda.is_available(), 'autocast 测试需要 CUDA')
+    @unittest.skipUnless(torch.cuda.is_available(), 'autocast tests require CUDA')
     def test_train_step_under_autocast(self):
-        '''bf16 参数 + 外层 bf16 autocast + 反向（训练脚本的默认形态）不报 dtype 错。
+        '''bf16 weights + outer bf16 autocast + backward (the training scripts' default form) must not raise a dtype error.
 
-        算子内部显式升 fp32；若外层 autocast 把 `@` 降到 bf16 并返回 bf16，
-        写回 fp32 的块内核时会 `Index put requires the source and destination
-        dtypes match`。因此算子自己在 autocast 关闭的上下文里执行。
+        The operator upcasts to fp32 explicitly; if the outer autocast lowers `@` to bf16 and returns bf16,
+        writing back into the fp32 block kernel triggers `Index put requires the source and destination
+        dtypes match`. The operator therefore runs in its own autocast-disabled context.
         '''
         from codon.ops.attn_cuda.kda import chunk_kimi_delta_rule
 
@@ -284,9 +284,9 @@ class TestKimiDeltaAttention(unittest.TestCase):
         self.assertEqual(o.dtype, torch.bfloat16)
         self.assertTrue(torch.isfinite(o).all())
 
-    @unittest.skipUnless(torch.cuda.is_available(), 'compile 测试需要 CUDA')
+    @unittest.skipUnless(torch.cuda.is_available(), 'compile tests require CUDA')
     def test_compiled_op_matches_eager(self):
-        '''`compile_op=True` 的块内核与 eager 前向/梯度一致（fp32）。'''
+        '''compile_op=True's block kernel matches the eager forward/gradients (fp32).'''
         from codon.ops.attn_cuda.kda import chunk_kimi_delta_rule
 
         torch.manual_seed(0)
@@ -312,9 +312,9 @@ class TestKimiDeltaAttention(unittest.TestCase):
         for a, b in zip(g_e, g_c):
             self.assertLess((b - a).abs().max().item(), 1e-4)
 
-    @unittest.skipUnless(torch.cuda.is_available(), 'compile 测试需要 CUDA')
+    @unittest.skipUnless(torch.cuda.is_available(), 'compile tests require CUDA')
     def test_compile_op_train_step(self):
-        '''`compile_op=True` 在训练态生效：bf16 + autocast + 反向，与 eager 一致。'''
+        '''compile_op=True works in train mode: bf16 + autocast + backward match eager.'''
         eager = self._model().to(torch.bfloat16)
         comp = self._model(compile_op=True).to(torch.bfloat16)
         comp.load_state_dict(eager.state_dict())
@@ -341,14 +341,14 @@ class TestKimiDeltaAttention(unittest.TestCase):
         self.assertTrue(all(p.grad is None or torch.isfinite(p.grad).all()
                             for p in comp.parameters()))
 
-        # 同一形状第二次调用复用同一份编译产物
+        # A second call with the same shape reuses the same compiled artifact
         cached = comp._compiled_chunk
         comp(x)
         self.assertIs(comp._compiled_chunk, cached)
 
-    @unittest.skipUnless(torch.cuda.is_available(), 'compile 测试需要 CUDA')
+    @unittest.skipUnless(torch.cuda.is_available(), 'compile tests require CUDA')
     def test_compile_train_matches_eager(self):
-        '''`compile_train=True` 在训练态编译整层，输出与梯度与 eager 一致。'''
+        '''compile_train=True compiles the whole layer in train mode; outputs and gradients match eager.'''
         eager = self._model().to(torch.bfloat16)
         comp = self._model(compile_train=True).to(torch.bfloat16)
         comp.load_state_dict(eager.state_dict())
@@ -377,24 +377,24 @@ class TestKimiDeltaAttention(unittest.TestCase):
             if p.grad is not None:
                 self.assertTrue(torch.isfinite(p.grad).all(), name)
 
-    @unittest.skipUnless(torch.cuda.is_available(), 'compile 测试需要 CUDA')
+    @unittest.skipUnless(torch.cuda.is_available(), 'compile tests require CUDA')
     def test_compile_train_skips_decode_and_op_compile(self):
-        '''带 cache 的 decode 不吃整层编译；整层编译时不叠加算子编译。'''
+        '''Decode with a cache does not use whole-layer compile, and whole-layer compile does not stack operator compile.'''
         from codon.ops.attn_cuda.kda import chunk_kimi_delta_rule
 
         model = self._model(compile_train=True, compile_op=True).to(torch.bfloat16)
         model.train()
         model(self.x.to(torch.bfloat16))
         self.assertEqual(model._compiled_key, 'train')
-        # 算子编译被 inline 掉：训练态 _chunk_rule() 直接返回 eager 版本
+        # The operator compile gets inlined: _chunk_rule() returns the eager version in train mode
         self.assertIs(model._chunk_rule(), chunk_kimi_delta_rule)
         self.assertIsNone(model._compiled_chunk)
 
         model.eval()
         cache = build_cache(model)
         with torch.no_grad():
-            model(self.x.to(torch.bfloat16), past_key_value=cache)   # 带 cache → eager
-        self.assertEqual(model._compiled_key, 'train')          # 没被 eval 编译覆盖
+            model(self.x.to(torch.bfloat16), past_key_value=cache)   # with cache -> eager
+        self.assertEqual(model._compiled_key, 'train')          # not overwritten by the eval compile
 
 
 

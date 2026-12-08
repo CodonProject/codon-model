@@ -1,4 +1,4 @@
-'''`codon/exp/block/hyper_lastest.py`：3 KDA + 1 GQA 子层 + HC(exp=4) 的 hybrid block。'''
+'''`codon/exp/block/hyper_lastest.py`: a hybrid block with 3 KDA + 1 GQA sublayer and HC(exp=4).'''
 import copy
 import os
 import sys
@@ -23,7 +23,7 @@ from codon.ops import ValueResidualState
 
 
 def _small(**kwargs):
-    '''小尺寸配置，跑得快。'''
+    '''A small config that runs fast.'''
     config = dict(
         dim=32,
         num_heads=4,
@@ -109,7 +109,7 @@ class TestBasicBlock(unittest.TestCase):
         block = BasicBlock(**_small(num_kda=3), gqa_ffn='dense')
         block.train()
         out = _run(block, torch.randn(2, 2, 5, 32))
-        # 3 个 KDA 子层是 MoE、GQA 子层是 dense -> aux_loss 至少来自 3 个子层，非 NaN
+        # The 3 KDA sublayers are MoE and the GQA sublayer is dense -> aux_loss comes from at least 3 sublayers and is not NaN
         self.assertIsNotNone(out.aux_loss)
         self.assertTrue(torch.isfinite(out.aux_loss))
 
@@ -142,8 +142,8 @@ class TestBasicBlock(unittest.TestCase):
         self.assertEqual(indices, [20, 21, 22, 23, 24, 25, 26, 27])
 
     def test_output_attentions_collects_per_sublayer(self):
-        # KDA 不返回 attention weights（只有实现了 MHA 式 score 的层会返回），
-        # 所以 2 个子层里只有 GQA 那一个贡献权重
+        # KDA returns no attention weights (only layers implementing MHA-style scores do),
+        # so of the 2 sublayers only the GQA one contributes weights
         block = BasicBlock(**_small(num_kda=1))
         out = _run(block, torch.randn(2, 2, 5, 32), output_attentions=True)
         self.assertEqual(len(out.attention_weights), 1)
@@ -157,15 +157,15 @@ class TestVariants(unittest.TestCase):
 
     def test_prelude_and_body_use_moe_for_gqa(self):
         for cls in (Prelude, Body):
-            block = cls(**_small(), gqa_ffn='dense')   # 被强制回 'moe'
+            block = cls(**_small(), gqa_ffn='dense')   # forced back to 'moe'
             self.assertEqual(block.gqa_ffn, 'moe')
             self.assertIsInstance(block.layers[-1].inner.ffn, MoEFFN)
 
     def test_coda_uses_dense_for_gqa(self):
-        block = Coda(**_small(), gqa_ffn='moe')       # 被强制成 'dense'
+        block = Coda(**_small(), gqa_ffn='moe')       # forced to 'dense'
         self.assertEqual(block.gqa_ffn, 'dense')
         self.assertIsInstance(block.layers[-1].inner.ffn, DenseFFN)
-        # KDA 子层仍然是 MoE
+        # The KDA sublayers are still MoE
         self.assertIsInstance(block.layers[0].inner.ffn, MoEFFN)
 
 
@@ -173,7 +173,7 @@ class TestHyperStack(unittest.TestCase):
     def test_block_composition(self):
         stack = HyperStack(num_blocks=3, **_small(num_kda=1))
         self.assertEqual([b.role for b in stack.blocks], ['prelude', 'body', 'coda'])
-        # layer_index 跨 block 连续：3 个 block × 2 个子层 × 2 个连接
+        # layer_index is continuous across blocks: 3 blocks x 2 sublayers x 2 connections
         indices = [
             hc.layer_index
             for block in stack.blocks
@@ -213,8 +213,8 @@ class TestHyperStack(unittest.TestCase):
         with torch.no_grad():
             prefill = stack(hidden_states=x, past_key_values=stack.alloc_cache())
 
-            # 逐 token decode：cache 跨步复用，state 必须每步新建
-            # （V_1 是逐位置的，prefill 时带整段 L 维，decode 时只有当前这一步）
+            # Token-by-token decode: the cache is reused across steps, but the state must be rebuilt each step
+            # (V_1 is per position: prefill carries the whole L dimension, decode only the current step)
             step_caches = stack.alloc_cache()
             outputs = []
             for t in range(seq):
@@ -228,14 +228,14 @@ class TestHyperStack(unittest.TestCase):
 
     def test_default_value_residual_state_is_created(self):
         stack = HyperStack(num_blocks=2, **_small(num_kda=1), value_residual='learnable')
-        # 不传 state 也能跑（内部新建），且 Coda 的 GQA 确实参与了混合
+        # It also runs without an explicit state (built internally), and Coda's GQA really joins the mix
         out = stack(hidden_states=torch.randn(2, 5, 32))
         self.assertEqual(tuple(out.output.shape), (2, 5, 32))
         coda_gqa = stack.blocks[-1].layers[-1].inner.attn
         self.assertIsNotNone(coda_gqa.v_res)
 
     def test_gradients_flow_to_hc_and_vr(self):
-        # 不能传 cache：本仓的 KVLayerCache 是推理用的，写入时会切断 k/v 的梯度图
+        # No cache here: this repo's KVLayerCache is for inference and cuts the k/v gradient graph on write
         stack = HyperStack(num_blocks=2, **_small(num_kda=1), value_residual='learnable',
                            use_cache=False)
         stack.train()
@@ -251,17 +251,17 @@ class TestHyperStack(unittest.TestCase):
         self.assertTrue(torch.isfinite(hc.static_alpha.grad).all())
         self.assertTrue(torch.isfinite(hc.dynamic_beta_fn.grad).all())
 
-        # Coda 的 GQA 是 value 族里第二个执行到的层 -> 真正做混合，λ 有梯度
+        # Coda's GQA is the second layer executed in the value family -> it mixes and lambda gets a gradient
         coda_vr = stack.blocks[-1].layers[-1].inner.attn.v_res
         self.assertIsNotNone(coda_vr.lambda_current.grad)
         self.assertTrue(torch.isfinite(coda_vr.lambda_current.grad).all())
-        # Prelude 是族首层，只登记 V_1，λ 不该有梯度
+        # Prelude is the family head and only registers V_1, so lambda may not get a gradient
         prelude_vr = stack.blocks[0].layers[-1].inner.attn.v_res
         self.assertIsNone(prelude_vr.lambda_first.grad)
 
 
 class TestCompileTrain(unittest.TestCase):
-    '''`compile_train=True`：每个子层单独 torch.compile（只在训练态生效）。'''
+    '''`compile_train=True`: each sublayer is torch.compile'd individually (only active in train mode).'''
 
     def test_wraps_each_sublayer_without_changing_state_dict(self):
         eager = BasicBlock(**_small(num_kda=1))
@@ -271,9 +271,9 @@ class TestCompileTrain(unittest.TestCase):
         self.assertTrue(compiled.compile_train)
         self.assertEqual(len(compiled._compiled_calls), compiled.num_sublayers)
         self.assertEqual(len(eager._compiled_calls), 0)
-        # 参数名不变（编译是替换 forward 的闭包，不改模块结构）
+        # Parameter names are unchanged (compiling swaps a forward closure, not the module structure)
         self.assertEqual(list(eager.state_dict().keys()), list(compiled.state_dict().keys()))
-        # 重复调用不再包
+        # Calling again does not wrap twice
         self.assertEqual(compiled.enable_compile_train('default'), 0)
 
     def test_eval_forward_untouched(self):
@@ -282,11 +282,11 @@ class TestCompileTrain(unittest.TestCase):
         streams = torch.randn(2, 2, 5, 32)
         out = _run(block, streams)
         self.assertEqual(tuple(out.output.shape), (2, 2, 5, 32))
-        # eval 走 eager，不建图
+        # eval stays eager and builds no graph
         self.assertTrue(all(
             getattr(layer, '_compile_train_failed', False) is False for layer in block.layers))
 
-    @unittest.skipUnless(torch.cuda.is_available(), 'compile 测试需要 CUDA')
+    @unittest.skipUnless(torch.cuda.is_available(), 'compile tests require CUDA')
     def test_training_step_matches_eager(self):
         torch.manual_seed(0)
         ref = BasicBlock(**_small(num_kda=1))
@@ -315,9 +315,9 @@ class TestCompileTrain(unittest.TestCase):
             if param.grad is not None:
                 self.assertTrue(torch.isfinite(param.grad).all(), name)
 
-    @unittest.skipUnless(torch.cuda.is_available(), 'compile 测试需要 CUDA')
+    @unittest.skipUnless(torch.cuda.is_available(), 'compile tests require CUDA')
     def test_sublayer_compile_skips_kda_layer_compile(self):
-        # 子层已经整体编译时，KDA 内部不应再嵌一层整层编译
+        # When the sublayer is already fully compiled, KDA must not nest another whole-layer compile
         block = BasicBlock(**_small(num_kda=1), compile_train=True,
                            kda_compile_train=True).cuda().bfloat16().train()
         streams = torch.randn(2, 2, 8, 32, device='cuda', dtype=torch.bfloat16)

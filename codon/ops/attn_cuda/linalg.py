@@ -1,35 +1,35 @@
 '''
-线性代数小工具：unit-lower-triangular 求解 + 一阶线性递推的并行前缀 scan。
+Small linear-algebra utilities: unit-lower-triangular solve + parallel prefix scan for first-order linear recurrences.
 
-这两个函数是 KDA / GDN chunk 实现的共用底片，动机都来自同一个观测：
+Both functions are the shared substrate of the KDA / GDN chunk implementations, and their motivation is the same observation:
 
-    在这类「小张量、多 kernel」的算子里，**kernel 启动次数**比 FLOPs 更贵。
-    本机（RTX 5070 Laptop, Windows/WDDM）单次 launch ≈ 320 us，所以
-    「逐 chunk / 逐列的 python 循环」会把一个本该 10 ms 的算子拖到几百 ms。
+    in operators like these ("small tensors, many kernels") the **number of kernel launches** costs more than the FLOPs.
+    On this machine (RTX 5070 Laptop, Windows/WDDM) one launch is ~320 us, so
+    "a python loop per chunk / per column" turns an operator that should take 10 ms into hundreds of ms.
 
-因此：
-  - `linear_recurrence_scan` 用 Hillis-Steele 并行前缀 scan 把跨 chunk 的
-    N 步 python 循环压成 log2(N) 轮批量 matmul；
-  - `solve_unit_lower` 统一在 float32 下做三角求解（CUDA 的
-    `triangular_solve_cuda` 不支持 bf16，`torch.linalg.inv` 也不支持低精度），
-    对外保持输入的 dtype。
+Hence:
+  - `linear_recurrence_scan` uses a Hillis-Steele parallel prefix scan to squeeze the
+    N-step python loop across chunks into log2(N) rounds of batched matmul;
+  - `solve_unit_lower` always performs the triangular solve in float32 (CUDA's
+    `triangular_solve_cuda` has no bf16 support, and `torch.linalg.inv` does not support low precision either),
+    while keeping the input dtype on the outside.
 '''
 import torch
 
 
 # ============================================================
-# 单位下三角求解
+# Unit lower-triangular solve
 # ============================================================
 def _solve_unit_lower_doubling(L, R):
-    '''纯乘法实现的单位下三角求解（无 C 库依赖的兜底路径）。
+    '''Pure-multiplication unit lower-triangular solve (fallback path with no C library dependency).
 
-    用 (I + N)^{-1} = Σ_k (-N)^k 的倍增部分和：
+    Uses the doubling partial sum of (I + N)^{-1} = sum_k (-N)^k:
         P_{2m} = (I + (-N)^m) P_m,  (-N)^{2m} = ((-N)^m)^2
-    对 nilpotent 的 N（严格下三角，N^C = 0）只需 log2(C) 轮，完全可微。
+    for nilpotent N (strictly lower-triangular, N^C = 0) only log2(C) rounds are needed, and the whole thing is differentiable.
     '''
     C = L.shape[-1]
     eye = torch.eye(C, device=L.device, dtype=L.dtype)
-    N = eye - L                                  # 严格下三角、nilpotent
+    N = eye - L                                  # strictly lower-triangular, nilpotent
     P = eye.expand_as(L).clone()
     S = -N
     m = 1
@@ -42,18 +42,18 @@ def _solve_unit_lower_doubling(L, R):
 
 def solve_unit_lower(L, R):
     '''
-    解 `L X = R`，其中 `L` 是批量单位下三角（对角为 1）。
+    Solves `L X = R`, where `L` is a batched unit lower-triangular matrix (ones on the diagonal).
 
     Args:
-        L: (..., C, C) 单位下三角。
-        R: (..., C, K) 右端项。
+        L: (..., C, C) unit lower-triangular.
+        R: (..., C, K) right-hand side.
 
     Returns:
-        X: (..., C, K)，dtype 与 `R` 一致。
+        X: (..., C, K), same dtype as `R`.
 
-    实现：统一升到 float32 走 `torch.linalg.solve_triangular`（CUDA 上 bf16/fp16
-    未实现，fp32 有 BLAS `trsm`）；任何异常都退回 `_solve_unit_lower_doubling`
-    纯乘法路径，保证在 CPU / MPS / 老驱动上也能跑。
+    Implementation: everything is promoted to float32 and solved with `torch.linalg.solve_triangular` (bf16/fp16
+    are not implemented on CUDA, while fp32 has the BLAS `trsm`); any exception falls back to the pure-multiplication
+    path of `_solve_unit_lower_doubling`, so it also runs on CPU / MPS / old drivers.
     '''
     out_dtype = R.dtype
     L32 = L.float()
@@ -66,27 +66,27 @@ def solve_unit_lower(L, R):
 
 
 # ============================================================
-# 一阶线性递推的并行前缀 scan
+# Parallel prefix scan for first-order linear recurrences
 # ============================================================
 def linear_recurrence_scan(A, B, S0=None):
     '''
-    解一阶线性递推 `S_{i+1} = A_i @ S_i + B_i`（i = 0..N-1）。
+    Solves the first-order linear recurrence `S_{i+1} = A_i @ S_i + B_i` (i = 0..N-1).
 
-    这是 chunk-wise delta rule 的跨块状态递推：本来是一个 N 步 python 循环，
-    这里用 Hillis-Steele 前缀 scan 换成 log2(N) 轮批量 matmul。
+    This is the cross-chunk state recurrence of the chunk-wise delta rule: originally an N-step python loop,
+    replaced here by a Hillis-Steele prefix scan of log2(N) rounds of batched matmul.
 
     Args:
-        A: (..., N, Dk, Dk) 每个 chunk 的状态转移矩阵。
-        B: (..., N, Dk, Dv) 每个 chunk 的输入项。
-        S0: (..., Dk, Dv) 初始状态，None 视为 0。
+        A: (..., N, Dk, Dk) state transition matrix of every chunk.
+        B: (..., N, Dk, Dv) input term of every chunk.
+        S0: (..., Dk, Dv) initial state; None is treated as 0.
 
     Returns:
-        P: (..., N, Dk, Dv)，`P[..., i] = S_i`（第 i 个 chunk 的入口状态）；
-        S_final: (..., Dk, Dv)，最后一个 chunk 之后的状态。
+        P: (..., N, Dk, Dv), `P[..., i] = S_i` (entry state of the i-th chunk);
+        S_final: (..., Dk, Dv), the state after the last chunk.
 
-    组合律：两个相邻变换 (A1,B1) 作用在 (A0,B0) 之后为
+    Composition rule: two adjacent transforms (A1,B1) applied after (A0,B0) give
         (A1 @ A0, A1 @ B0 + B1)
-    inclusive scan 结束后 `(A_i, B_i)` 覆盖 chunk 0..i，故 `S_{i+1} = A_i S_0 + B_i`。
+    after the inclusive scan `(A_i, B_i)` covers chunks 0..i, hence `S_{i+1} = A_i S_0 + B_i`.
     '''
     if A.shape[-3] == 0:
         Dk, Dv = A.shape[-2], B.shape[-1]

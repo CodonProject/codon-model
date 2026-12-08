@@ -1,5 +1,5 @@
 from codon import *
-from codon.block.attention.base import BasicLinearAttention
+from codon.block.attention.base import BasicLinearAttention, depthwise_causal_conv
 from codon.block.value_residual import ValueResidualGate
 from codon.model.cache import GatedDeltaAttentionLayerCache
 from codon.ops import AttentionOutput
@@ -12,10 +12,10 @@ from codon.ops.attn_cuda.gdn import (
 
 
 class GatedRMSNorm(BasicModel):
-    '''RMSNorm(x) * act(gate) 的门控输出归一化。
+    '''Output normalisation gated by RMSNorm(x) * act(gate).
 
-    activation 语义：'silu' 为 GDN 默认（fla 的 GatedDeltaNet 用 silu）；
-    'sigmoid' 为 KDA（fla 的 KimiDeltaAttention 用 sigmoid）。
+    activation semantics: 'silu' is the GDN default (fla's GatedDeltaNet uses silu);
+    'sigmoid' is KDA (fla's KimiDeltaAttention uses sigmoid).
     '''
     def __init__(self, dim, eps=1e-6, activation='silu'):
         super().__init__()
@@ -35,11 +35,11 @@ class GatedRMSNorm(BasicModel):
 
 class GatedDeltaAttention(BasicLinearAttention):
     '''
-    Gated DeltaNet 注意力（Mamba2 风格 delta rule + 遗忘门 + 写入强度 + 输出门）。
+    Gated DeltaNet attention (Mamba2 style delta rule + forget gate + write strength + output gate).
 
-    几何与 BasicLinearAttention 不同：key/query 头维 dk（默认 = head_dim），
-    value 头维 dv = dk * expand_v（被放大），故绕过父类 reshape_q/reshape_kv，
-    forward 全量重写，仅继承类型身份与 hidden_size/num_heads/head_dim 字段。
+    The geometry differs from BasicLinearAttention: key/query head dim dk (default = head_dim),
+    value head dim dv = dk * expand_v (enlarged), so it bypasses the parent's reshape_q/reshape_kv,
+    rewrites forward entirely, and only inherits the type identity and the hidden_size/num_heads/head_dim fields.
     '''
     def __init__(self, hidden_size, num_heads, head_k_dim=None, expand_v=2.0,
                  conv_size=4, chunk_size=64, bias=False, dropout=0.0,
@@ -55,21 +55,21 @@ class GatedDeltaAttention(BasicLinearAttention):
         dk_all = self.num_heads * self.dk
         dv_all = self.num_heads * self.dv
 
-        # 覆盖父类按 head_dim/kv_dim 建的投影（几何不符）
+        # Override the projections the parent built from head_dim/kv_dim (geometry mismatch)
         self.q_proj = nn.Linear(hidden_size, dk_all, bias=bias)
         self.k_proj = nn.Linear(hidden_size, dk_all, bias=bias)
         self.v_proj = nn.Linear(hidden_size, dv_all, bias=bias)
-        self.a_proj = nn.Linear(hidden_size, self.num_heads, bias=bias)   # 遗忘门 α
-        self.b_proj = nn.Linear(hidden_size, self.num_heads, bias=bias)   # 写入强度 β
-        self.g_proj = nn.Linear(hidden_size, dv_all, bias=bias)           # 输出门
-        self.o_proj = nn.Linear(dv_all, hidden_size, bias=bias)           # 输入是 dv_all
+        self.a_proj = nn.Linear(hidden_size, self.num_heads, bias=bias)   # forget gate alpha
+        self.b_proj = nn.Linear(hidden_size, self.num_heads, bias=bias)   # write strength beta
+        self.g_proj = nn.Linear(hidden_size, dv_all, bias=bias)           # output gate
+        self.o_proj = nn.Linear(dv_all, hidden_size, bias=bias)           # input is dv_all
 
-        # depthwise short conv（padding 手动处理以支持缓存）
+        # depthwise short conv (padding handled manually to support the cache)
         self.q_conv = nn.Conv1d(dk_all, dk_all, conv_size, groups=dk_all, bias=False)
         self.k_conv = nn.Conv1d(dk_all, dk_all, conv_size, groups=dk_all, bias=False)
         self.v_conv = nn.Conv1d(dv_all, dv_all, conv_size, groups=dv_all, bias=False)
 
-        # Mamba2 风格参数化：α = exp(-A * softplus(a + dt_bias))
+        # Mamba2-style parameterisation: alpha = exp(-A * softplus(a + dt_bias))
         A = torch.empty(self.num_heads).uniform_(1, 16)
         self.A_log = nn.Parameter(A.log())
         dt = torch.exp(torch.rand(self.num_heads) * (math.log(0.1) - math.log(0.001)) + math.log(0.001))
@@ -77,7 +77,7 @@ class GatedDeltaAttention(BasicLinearAttention):
 
         self.o_norm = GatedRMSNorm(self.dv)
 
-        # Value Residual（ResFormer，arXiv:2410.17897）：V' = λ1·V_1 + λ2·V（族首层不混合）
+        # Value Residual (ResFormer, arXiv:2410.17897): V' = lambda1*V_1 + lambda2*V (the first layer of a family does not mix)
         self.v_res = (ValueResidualGate(value_residual, init=value_residual_init,
                                         constant=value_residual_lambda)
                       if value_residual != 'none' else None)
@@ -87,13 +87,7 @@ class GatedDeltaAttention(BasicLinearAttention):
         return GatedDeltaAttentionLayerCache
 
     def _conv(self, x, conv, cache):
-        B, L, D = x.shape
-        x = x.transpose(1, 2)
-        if cache is None:
-            cache = x.new_zeros(B, D, self.conv_size - 1)
-        xc = torch.cat([cache, x], dim=-1)
-        new_cache = xc[..., -(self.conv_size - 1):]
-        return F.silu(conv(xc)).transpose(1, 2), new_cache
+        return depthwise_causal_conv(x, conv, cache, self.conv_size)
 
     def forward(self, hidden_states, attention_mask=None, output_attentions=False,
                 position_emb=None, embedding_start=0, embedding_pos=None,
@@ -150,3 +144,4 @@ class GatedDeltaAttention(BasicLinearAttention):
             'conv_state': tuple(c.detach() for c in (cq, ck, cv)),
         }
         return AttentionOutput(output=output, payload=payload)
+

@@ -6,26 +6,42 @@ from codon.model.cache import BasicLayerCache, LinearAttentionLayerCache
 from abc import ABC, abstractmethod
 
 
+def depthwise_causal_conv(x, conv, cache, conv_size):
+    '''Causal depthwise conv over the sequence with a rolling cache.
+
+    Shared by the gated linear-attention layers (GDN / KDA): the last
+    ``conv_size - 1`` inputs are carried across decode steps so each token
+    only convolves over its own prefix. Returns ``(silu(conv(...)), new_cache)``.
+    '''
+    B, L, D = x.shape
+    x = x.transpose(1, 2)
+    if cache is None:
+        cache = x.new_zeros(B, D, conv_size - 1)
+    xc = torch.cat([cache, x], dim=-1)
+    new_cache = xc[..., -(conv_size - 1):]
+    return F.silu(conv(xc)).transpose(1, 2), new_cache
+
+
 class BasicAttention(BasicModel, ABC):
     '''
-    注意力模块的抽象契约基类。
+    Abstract contract base class for attention modules.
 
-    统一了所有注意力机制共用的几何约定（head 划分、KV 压缩维度等）与
-    forward 签名，并约定每条路径都应返回 codon.ops.AttentionOutput。
-    具体机制（softmax / linear kernel / Fourier ...）由子类各自实现。
+    It unifies the geometric conventions shared by every attention mechanism (head split, compressed KV dim, ...) and the
+    forward signature, and requires each path to return codon.ops.AttentionOutput.
+    The concrete mechanism (softmax / linear kernel / Fourier ...) is implemented by subclasses.
 
-    继承者应：
-        - 在 __init__ 中调用 super().__init__() 完成几何推导；
-        - 实现 abstract forward；
-        - 覆写 cache_type() 返回本机制对应的 BasicLayerCache 子类。
+    Subclasses should:
+        - call super().__init__() in __init__ to derive the geometry;
+        - implement the abstract forward;
+        - override cache_type() to return the matching BasicLayerCache subclass.
 
     Attributes:
-        hidden_size (int): 隐藏维度。
-        num_heads (int): 注意力头数。
-        num_kv_heads (int): GQA KV 头数（默认等于 num_heads）。
-        head_dim (int): 每头维度 = hidden_size // num_heads。
-        kv_dim (int): KV 投影输出维度 = num_kv_heads * head_dim。
-        num_kv_queries (int): 每组 KV 复用的查询头数 = num_heads // num_kv_heads。
+        hidden_size (int): hidden dimension.
+        num_heads (int): number of attention heads.
+        num_kv_heads (int): number of GQA KV heads (defaults to num_heads).
+        head_dim (int): per-head dimension = hidden_size // num_heads.
+        kv_dim (int): KV projection output dim = num_kv_heads * head_dim.
+        num_kv_queries (int): query heads per KV group = num_heads // num_kv_heads.
     '''
     def __init__(
         self,
@@ -49,13 +65,13 @@ class BasicAttention(BasicModel, ABC):
         self.head_dim = hidden_size // num_heads
         self.kv_dim = self.num_kv_heads * self.head_dim
 
-    # ---- 供推理链路选择缓存 ----
+    # ---- cache selection for the inference path ----
     @classmethod
     def cache_type(cls) -> type:
-        '''返回本机制应使用的 BasicLayerCache 子类（供 build_cache 路由）。'''
+        '''Return the BasicLayerCache subclass this mechanism needs (used by build_cache routing).'''
         return BasicLayerCache
 
-    # ---- 几何工具 ----
+    # ---- geometry helpers ----
     def reshape_q(
         self,
         hidden_states: torch.Tensor,
@@ -78,29 +94,29 @@ class BasicAttention(BasicModel, ABC):
 
     @abstractmethod
     def forward(self, *args, **kwargs) -> AttentionOutput:
-        '''执行本机制的注意力前向，返回 AttentionOutput。'''
+        '''Run this mechanism's attention forward and return AttentionOutput.'''
         raise NotImplementedError
 
 
 class BasicLinearAttention(BasicAttention):
     '''
-    Linear Attention（Katharopoulos et al., 2020）的独立实现。
+    Standalone implementation of Linear Attention (Katharopoulos et al., 2020).
 
-    用可分解核把注意力从 O(L²) 降到 O(L)：
-        标准 softmax 注意力  y_i = sum_j softmax(q_i · k_j) v_j
-        线性核近似           y_i = φ(q_i)ᵀ S_i / (φ(q_i)ᵀ z_i)
-        其中  S_i = sum_{j<=i} φ(k_j) v_jᵀ   （causal 前缀累加状态）
-              z_i = sum_{j<=i} φ(k_j)        （归一化分母）
+    Factorising the kernel brings attention down from O(L^2) to O(L):
+        standard softmax attention  y_i = sum_j softmax(q_i · k_j) v_j
+        linear kernel equivalent   y_i = phi(q_i)^T S_i / (phi(q_i)^T z_i)
+        where S_i = sum_{j<=i} phi(k_j) v_j^T   (causal prefix accumulator state)
+              z_i = sum_{j<=i} phi(k_j)        (normalisation denominator)
 
-    默认核为 φ(x) = elu(x) + 1。本模块为独立实现，不依赖 apply_attention /
-    softmax 路径；KV cache 使用 LinearAttentionLayerCache（固定大小状态递推），
-    因而 decode 复杂度与序列长度无关。
+    The default kernel is phi(x) = elu(x) + 1. This module is self-contained and does not depend on apply_attention /
+    the softmax path; the KV cache uses LinearAttentionLayerCache (fixed-size state recurrence),
+    so decode cost is independent of sequence length.
 
     Attributes:
-        q_proj (nn.Linear): Query 投影。
-        k_proj (nn.Linear): Key 投影（GQA 压缩到 num_kv_heads）。
-        v_proj (nn.Linear): Value 投影（GQA 压缩到 num_kv_heads）。
-        o_proj (nn.Linear): 输出投影。
+        q_proj (nn.Linear): query projection.
+        k_proj (nn.Linear): key projection (GQA-compressed to num_kv_heads).
+        v_proj (nn.Linear): value projection (GQA-compressed to num_kv_heads).
+        o_proj (nn.Linear): output projection.
     '''
     def __init__(
         self,
@@ -115,13 +131,13 @@ class BasicLinearAttention(BasicAttention):
     ):
         '''
         Args:
-            hidden_size (int): 隐藏维度。
-            num_heads (int): 注意力头数。
-            num_kv_heads (int, optional): KV 头数；None 表示与 num_heads 相同。
-            dropout (float): 输出 dropout 概率。
-            bias (bool): 投影层是否带 bias。
-            feature_map (str): 核特征映射，支持 'elu'（elu(x)+1）或 'identity'。
-            eps (float): 归一化分母防零项。
+            hidden_size (int): hidden dimension.
+            num_heads (int): number of attention heads.
+            num_kv_heads (int, optional): number of KV heads; None means the same as num_heads.
+            dropout (float): output dropout probability.
+            bias (bool): whether the projections carry a bias.
+            feature_map (str): kernel feature map, 'elu' (elu(x)+1) or 'identity'.
+            eps (float): guard against a zero normalisation denominator.
         '''
         super().__init__(
             hidden_size=hidden_size,
@@ -143,9 +159,9 @@ class BasicLinearAttention(BasicAttention):
     def cache_type(cls) -> type:
         return LinearAttentionLayerCache
 
-    # ---- 核特征映射 ----
+    # ---- kernel feature map ----
     def _feature(self, x: torch.Tensor) -> torch.Tensor:
-        '''φ(x)：把 [B, H, L, D] 映射到特征空间（D 不变）。'''
+        '''phi(x): map [B, H, L, D] into feature space (D unchanged).'''
         if self.feature_map == 'elu':
             return F.elu(x, alpha=1.0) + 1.0
         if self.feature_map == 'identity':
@@ -163,31 +179,31 @@ class BasicLinearAttention(BasicAttention):
         past_key_value: Optional[BasicLayerCache] = None,
     ) -> AttentionOutput:
         '''
-        线性注意力前向。
+        Linear attention forward.
 
-        支持两种调用形态：
-          - Prefill / 全序列：past_key_value 为 None（或空 state），对整段做
-            前缀状态递推，得到逐位置输出；
-          - Decode 单步：传入已含状态的 LinearAttentionLayerCache，只推进一个
-            token，返回该 token 的注意力输出并更新 cache。
+        Two call forms are supported:
+          - Prefill / full sequence: past_key_value is None (or empty), running the prefix
+            state recurrence over the whole segment to produce per-position outputs;
+          - Single decode step: pass a LinearAttentionLayerCache that already holds the state to advance one
+            token, returning that token's attention output and updating the cache.
 
-        注意：本实现不消费 attention_mask / position_emb——线性核没有 softmax
-        掩码语义，RoPE 也不与状态递推线性核直接组合。
+        Note: this implementation does not consume attention_mask / position_emb - a linear kernel has no softmax
+        mask semantics, and RoPE does not combine directly with a recurrent linear kernel.
         '''
         batch_size, q_len, _ = hidden_states.shape
 
-        # 1. 投影 + reshape 到 [B, H, L, D]
-        q = self.reshape_q(self.q_proj(hidden_states), q_len, batch_size)   # query 头数 H
-        k = self.reshape_kv(self.k_proj(hidden_states), q_len, batch_size)  # KV 头数 Hk
+        # 1. projection + reshape to [B, H, L, D]
+        q = self.reshape_q(self.q_proj(hidden_states), q_len, batch_size)   # query heads H
+        k = self.reshape_kv(self.k_proj(hidden_states), q_len, batch_size)  # KV heads Hk
         v = self.reshape_kv(self.v_proj(hidden_states), q_len, batch_size)
 
         q_feat = self._feature(q)
         k_feat = self._feature(k)
 
-        # 是否启用归一化分母（elu+1 核需要；identity 核数值无界，禁用归一化反而常见）
+        # Whether the normalisation denominator is enabled (needed by the elu+1 kernel; the identity kernel is unbounded, so disabling it is common)
         use_norm = self.feature_map == 'elu'
 
-        # 2. cache 准备
+        # 2. prepare the cache
         if past_key_value is None:
             past_key_value = LinearAttentionLayerCache()
         if not isinstance(past_key_value, LinearAttentionLayerCache):
@@ -195,15 +211,15 @@ class BasicLinearAttention(BasicAttention):
                 f'BasicLinearAttention requires LinearAttentionLayerCache, got {type(past_key_value).__name__}'
             )
 
-        # 3. 逐 token causal 状态递推
+        # 3. per-token causal state recurrence
         outputs = []
         for t in range(q_len):
             q_t = q_feat[:, :, t:t+1, :]     # [B, H, 1, D]
             k_t = k_feat[:, :, t:t+1, :]     # [B, Hk, 1, D]
             v_t = v[:, :, t:t+1, :]          # [B, Hk, 1, D]
 
-            # GQA：把每个 KV 头平铺 num_kv_queries 份，得到与查询头数一致的头序
-            # （顺序与 MHA 的 [kv0×G, kv1×G, ...] reshape 展开一致）
+            # GQA: tile each KV head num_kv_queries times so the head order matches the query heads
+            # (the same order as MHA's [kv0 x G, kv1 x G, ...] reshape expansion)
             if self.num_kv_queries > 1:
                 k_g = k_t.repeat_interleave(self.num_kv_queries, dim=1)
                 v_g = v_t.repeat_interleave(self.num_kv_queries, dim=1)
@@ -213,7 +229,7 @@ class BasicLinearAttention(BasicAttention):
             state_inc = torch.matmul(k_g.transpose(-1, -2), v_g)   # [B, H, D, Dv]
             norm_inc = k_g.sum(dim=-1) if use_norm else None       # [B, H, 1]
 
-            # 用「含本步的状态」算输出 → 实现 causal（当前 token 可见自身）
+            # Compute the output with the state that already includes this step -> causal (the current token sees itself)
             S_t = state_inc if past_key_value.state is None else (past_key_value.state + state_inc)
             z_t = norm_inc if norm_inc is None or past_key_value.norm_state is None else (past_key_value.norm_state + norm_inc)
 
@@ -225,7 +241,7 @@ class BasicLinearAttention(BasicAttention):
             out = num.transpose(1, 2).reshape(batch_size, 1, self.num_heads * self.head_dim)  # [B,1,D]
             outputs.append(out)
 
-            # 累积状态入 cache（供下一 token 使用）
+            # Accumulate the state into the cache (for the next token)
             past_key_value.update(
                 state_inc.detach(),
                 steps=1,

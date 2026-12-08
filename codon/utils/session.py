@@ -9,19 +9,19 @@ import json
 
 MaskPolicy = Union[Literal['all', 'none', 'content', 'thought', 'answer', 'fim'], Sequence[bool]]
 
-# A2 / codon.j2 词表风格（<|...|>）。Session 默认用 A1 方括号 token 名；
-# 若词表含 <|im_start|> 则按此映射整体切换。
+# A2 / codon.j2 vocabulary style (`<|...|>`). Session defaults to A1 bracket token names;
+# if the vocabulary has `<|im_start|>`, everything switches to this mapping.
 _ANGLE_TOKEN_NAMES = {
     'im_start': '<|im_start|>', 'im_end': '<|im_end|>',
     'system': '<|system|>', 'user': '<|user|>',
     'model': '<|model|>', 'tool': '<|tool_response|>',
-    # 逐轮环境反馈（codon.j2: <|im_start|><|environment|>...<|im_end|>）
+    # Per-turn environment feedback (codon.j2: <|im_start|><|environment|>...<|im_end|>)
     'environment': '<|environment|>',
     'fim': '<|fim_middle|>',
     'cot_start': '<|thought_start|>', 'cot_end': '<|thought_end|>',
-    # 思考强度，紧跟在 cot_start 之后
+    # Thinking effort, placed right after cot_start
     'effort_low': '<|effort_low|>', 'effort_high': '<|effort_high|>', 'effort_max': '<|effort_max|>',
-    # 工具调用（codon.j2: <|tool_call_start|>name<|tool_name_divider|>{...}<|tool_call_end|>）
+    # Tool calls (codon.j2: <|tool_call_start|>name<|tool_name_divider|>{...}<|tool_call_end|>)
     'tool_call_start': '<|tool_call_start|>', 'tool_call_end': '<|tool_call_end|>',
     'tool_name_divider': '<|tool_name_divider|>',
     'fim_pre': '<|fim_prefix|>', 'fim_mid': '<|fim_middle|>', 'fim_suf': '<|fim_suffix|>',
@@ -32,11 +32,11 @@ _ANGLE_TOKEN_NAMES = {
     'audio_patch': '<|modality_audio_pad|>',
     'video_start': '<|modality_video_start|>', 'video_end': '<|modality_video_end|>',
     'video_patch': '<|modality_video_pad|>',
-    # 视频帧 / 时间戳（codon.j2: 逐帧 image 三连）
+    # Video frames / timestamps (codon.j2: one image triple per frame)
     'frame_start': '<|frame_start|>', 'frame_end': '<|frame_end|>',
     'frame_sep': '<|frame_sep|>',
     'timestamp_start': '<|timestamp_start|>', 'timestamp_end': '<|timestamp_end|>',
-    # 动作 / 本体感觉 / 触觉：连续值占位符（start + pad + end 三连，Session 负责展开）
+    # Actions / proprioception / touch: continuous-value placeholders (start + pad + end triple; Session expands it)
     'action_start': '<|action_start|>', 'action_pad': '<|action_pad|>',
     'action_end': '<|action_end|>',
     'action_chunk_start': '<|action_chunk_start|>', 'action_sep': '<|action_sep|>',
@@ -46,7 +46,7 @@ _ANGLE_TOKEN_NAMES = {
     'proprio_end': '<|proprio_end|>',
     'tactile_start': '<|tactile_start|>', 'tactile_pad': '<|tactile_pad|>',
     'tactile_end': '<|tactile_end|>',
-    # 观测 / grounding：纯文本块，模板只负责包 token
+    # Observation / grounding: plain text blocks; the template only wraps the tokens
     'force_start': '<|force_start|>', 'force_end': '<|force_end|>',
     'camera_start': '<|camera_start|>', 'camera_end': '<|camera_end|>',
     'camera_id': '<|camera_id|>',
@@ -56,13 +56,13 @@ _ANGLE_TOKEN_NAMES = {
     'point_start': '<|point_start|>', 'point_end': '<|point_end|>',
     'ref_start': '<|ref_start|>', 'ref_end': '<|ref_end|>',
     'grasp_start': '<|grasp_start|>', 'grasp_end': '<|grasp_end|>',
-    # codon/res LM['spec_token'] 里的其余保留 token（词表里有就解析，没有则为 None）
+    # Remaining reserved tokens from codon/res LM['spec_token'] (parsed when present, otherwise None)
     'safe_escape': '<|safe_escape|>', 'unk': '<|unk|>', 'sep': '<|sep|>',
     'mask': '<|mask|>', 'bos': '<|bos|>', 'eos': '<|eos|>', 'endoftext': '<|endoftext|>',
 }
 
-#: 连续值占位符模态：逻辑名 -> (start, end, pad) 的逻辑名。
-#: 它们的 codon.j2 形态统一是 `start + 单个 pad + end` 三连，由 Session 按张量行数展开。
+#: Continuous-value placeholder modalities: logical name -> logical names of (start, end, pad).
+#: Their codon.j2 form is uniformly `start + single pad + end`, expanded by Session according to the tensor's row count.
 _PAD_BLOCK_MODALITIES = {
     'image': ('image_start', 'image_end', 'image_patch'),
     'audio': ('audio_start', 'audio_end', 'audio_patch'),
@@ -71,7 +71,7 @@ _PAD_BLOCK_MODALITIES = {
     'tactile': ('tactile_start', 'tactile_end', 'tactile_pad'),
 }
 
-#: 逻辑名别名：新词表的叫法（thought_end / tool_response…）也能直接查。
+#: Logical-name aliases: the new vocabulary's spelling (thought_end / tool_response ...) also resolves.
 _TOKEN_ALIASES = {
     'thought_start': 'cot_start', 'thought_end': 'cot_end',
     'tool_response': 'tool', 'tool_call': 'tool_call_start',
@@ -79,16 +79,16 @@ _TOKEN_ALIASES = {
     'modality_image_pad': 'image_patch',
 }
 
-#: A1 词表风格（方括号 token 名）。
+#: A1 vocabulary style (bracket token names).
 _A1_TOKEN_NAMES = {
     'im_start': '[im_start]', 'im_end': '[im_end]',
     'system': '[system]', 'user': '[user]',
     'model': '[model]', 'tool': '[tool]',
     'fim': '[fim]',
     'cot_start': '[cot_start]', 'cot_end': '[cot_end]',
-    # 思考强度，紧跟在 cot_start 之后
+    # Thinking effort, placed right after cot_start
     'effort_low': '[effort_low]', 'effort_high': '[effort_high]', 'effort_max': '[effort_max]',
-    # 工具调用（A1 词表里可能没有，那就解析成 None）
+    # Tool calls (may be absent from the A1 vocabulary, then parsed as None)
     'tool_call_start': '[tool_call_start]', 'tool_call_end': '[tool_call_end]',
     'tool_name_divider': '[tool_name_divider]',
     'fim_pre': '[fim_pre]', 'fim_mid': '[fim_mid]', 'fim_suf': '[fim_suf]',
@@ -101,7 +101,7 @@ _A1_TOKEN_NAMES = {
 
 
 def _match_token_key(table: dict, name: str) -> Optional[str]:
-    '''把各种写法归一到逻辑名：'im_end' / '[im_end]' / '<|im_end|>' / 'thought_end'。'''
+    '''Normalise every spelling to the logical name: 'im_end' / '[im_end]' / '<|im_end|>' / 'thought_end'.'''
     if not isinstance(name, str):
         return None
     if name in table:
@@ -120,14 +120,14 @@ def _match_token_key(table: dict, name: str) -> Optional[str]:
 
 
 def token_name_table(tokenizer: PackedTokenizer) -> dict:
-    '''按词表风格返回「逻辑名 -> token 文本」表（A2 / chord 词表是 <|...|> 风格）。'''
+    '''Return the `logical name -> token text` table for the vocabulary style (A2 / chord use `<|...|>`).'''
     if tokenizer.token_to_id(_ANGLE_TOKEN_NAMES['im_start']) is not None:
         return dict(_ANGLE_TOKEN_NAMES)
     return dict(_A1_TOKEN_NAMES)
 
 
 def resolve_token_name(tokenizer: PackedTokenizer, name: str) -> Optional[str]:
-    '''逻辑名 / A1 写法 / A2 写法 -> 实际 token 文本（词表里没有则 None）。'''
+    '''Logical name / A1 spelling / A2 spelling -> the actual token text (None when absent from the vocabulary).'''
     table = token_name_table(tokenizer)
     key = _match_token_key(table, name)
     if key is not None:
@@ -137,11 +137,11 @@ def resolve_token_name(tokenizer: PackedTokenizer, name: str) -> Optional[str]:
 
 def resolve_token_id(tokenizer: PackedTokenizer, name: str) -> Optional[int]:
     '''
-    逻辑名 / A1 写法 / A2 写法 -> token id（词表里没有则 None），不需要构造 Session。
+    Logical name / A1 spelling / A2 spelling -> token id (None when absent from the vocabulary), without constructing a Session.
 
-        resolve_token_id(tokenizer, '[im_end]')      # A1 词表
-        resolve_token_id(tokenizer, '<|im_end|>')    # A2 / chord 词表
-        resolve_token_id(tokenizer, 'im_end')        # 两种词表都可用
+        resolve_token_id(tokenizer, '[im_end]')      # A1 vocabulary
+        resolve_token_id(tokenizer, '<|im_end|>')    # A2 / chord vocabulary
+        resolve_token_id(tokenizer, 'im_end')        # works for both
     '''
     resolved = resolve_token_name(tokenizer, name)
     return tokenizer.token_to_id(resolved) if resolved else None
@@ -153,10 +153,10 @@ class Message:
     ignore_mask: list[bool] = field(default_factory=list)
     role: Optional[str] = None
     images: list[torch.Tensor] = field(default_factory=list)
-    audios: list[torch.Tensor] = field(default_factory=list)     # mel 谱 [num_mel_bins, frames]
-    actions: list[torch.Tensor] = field(default_factory=list)    # 动作块 [T, action_dim] / [action_dim]
-    proprios: list[torch.Tensor] = field(default_factory=list)   # 本体感觉 [T, proprio_dim]
-    tactiles: list[torch.Tensor] = field(default_factory=list)   # 触觉读数 [T, tactile_dim]
+    audios: list[torch.Tensor] = field(default_factory=list)     # mel spectrogram [num_mel_bins, frames]
+    actions: list[torch.Tensor] = field(default_factory=list)    # action chunk [T, action_dim] / [action_dim]
+    proprios: list[torch.Tensor] = field(default_factory=list)   # proprioception [T, proprio_dim]
+    tactiles: list[torch.Tensor] = field(default_factory=list)   # touch readings [T, tactile_dim]
 
     def __post_init__(self):
         if not self.ignore_mask:
@@ -250,16 +250,17 @@ class Session:
     ):
         '''
         Args:
-            tokenizer: 已注入 chat template（A2 / chord 词表对应 codon.j2）的分词器。
-            patch_size: 视觉塔的图像 patch 尺寸，决定 <|modality_image_pad|> 展开成几个占位符
-                （DINOv3 ViT-B/16 用 16，MotifV1 用 12）。
-            audio_pool_stride: 音频塔在 encoder 输出之后的池化步长，决定
-                <|modality_audio_pad|> 展开成几个占位符（Whisper Tiny + pool 8 -> 187）。
-            image_capab / audio_capab: 渲染模板时的模态能力开关。None（默认）表示按当前消息
-                是否带了该模态自动决定：带了就渲染成占位符，没带就不影响。
-                codon.j2 里这两个变量默认 false，必须传 true 才会渲染
-                <|modality_image_start|>... 而不是 "Your image modality is unsupported" 文本。
-            video_capab: 视频能力开关，默认 False（模型侧没有视频塔）。
+            tokenizer: tokenizer already injected with the chat template (codon.j2 for A2 / chord vocabularies).
+            patch_size: image patch size of the vision tower; decides how many placeholders
+                <|modality_image_pad|> expands into (16 for DINOv3 ViT-B/16, 12 for MotifV1).
+            audio_pool_stride: pooling stride applied after the audio tower's encoder output; decides
+                how many placeholders <|modality_audio_pad|> expands into (Whisper Tiny + pool 8 -> 187).
+            image_capab / audio_capab: modality capability switches for template rendering. None (default)
+                means decided automatically from whether the current message carries that modality:
+                render the placeholders when present, otherwise leave it untouched.
+                codon.j2 defaults both variables to false, so they must be passed as true to render
+                <|modality_image_start|>... instead of the "Your image modality is unsupported" text.
+            video_capab: video capability switch, default False (models have no video tower).
         '''
         self.tokenizer = tokenizer
         self.patch_size = patch_size
@@ -277,16 +278,16 @@ class Session:
         self.policy: dict[str, MaskPolicy] = {
             'system': 'all',
             'user': 'all',
-            'environment': 'all',        # 环境反馈不进 loss（codon.j2 的 <|environment|>）
+            'environment': 'all',        # environment feedback is not in the loss (codon.j2's <|environment|>)
             'tool': 'all',
             'model': 'content',
             'fim': 'fim',
         }
 
     def _maybe_use_angle_tokens(self) -> None:
-        '''A2 词表（<|im_start|> 风格）探测：切换 token 名并从 codon.j2 注入空模板。'''
+        '''A2 vocabulary (`<|im_start|>` style) detection: switch token names and inject an empty template from codon.j2.'''
         if self.tokenizer.token_to_id('<|im_start|>') is None:
-            return                       # A1 方括号风格，保持默认
+            return                       # A1 bracket style, keep the defaults
         self._tokens = dict(_ANGLE_TOKEN_NAMES)
         template = getattr(self.tokenizer, 'template', '')
         if not (template or '').strip():
@@ -300,40 +301,40 @@ class Session:
     def _resolve_specials(self) -> None:
         self._ids = {k: self.tokenizer.token_to_id(v) for k, v in self._tokens.items()}
 
-    # ---- 特殊 token 查询（屏蔽两种词表风格的差异）----
+    # ---- Special token lookup (hides the two vocabulary styles) ----
     @property
     def tokens(self) -> dict:
-        '''逻辑名 -> 当前词表风格下的 token 文本。'''
+        '''Logical name -> token text in the current vocabulary style.'''
         return dict(self._tokens)
 
     def _token_key(self, name: str) -> Optional[str]:
-        '''把各种写法归一到逻辑名（见 `_match_token_key`）。'''
+        '''Normalise every spelling to the logical name (see `_match_token_key`).'''
         return _match_token_key(self._tokens, name)
 
     def token_name(self, name: str) -> Optional[str]:
-        '''逻辑名 / A1 写法 / A2 写法 -> 当前词表风格下的 token 文本（没有则 None）。'''
+        '''Logical name / A1 spelling / A2 spelling -> token text in the current style (None when absent).'''
         key = self._token_key(name)
         return self._tokens.get(key) if key is not None else None
 
     def token_id(self, name: str) -> Optional[int]:
         '''
-        逻辑名 / A1 写法 / A2 写法 -> token id（词表里没有则 None）。
+        Logical name / A1 spelling / A2 spelling -> token id (None when absent from the vocabulary).
 
-        A1 词表（`[im_end]`）与 A2 / chord 词表（`<|im_end|>`）可以混着传，
-        内部按当前词表的实际风格解析，例如：
+        A1 vocabularies (`[im_end]`) and A2 / chord vocabularies (`<|im_end|>`) may be mixed;
+        resolution follows the current vocabulary's actual style, e.g.:
 
-            session.token_id('im_end')          # 两种风格都可用
-            session.token_id('[im_end]')        # A1 写法
-            session.token_id('<|im_end|>')      # A2 写法
-            session.token_id('thought_end')     # 别名 -> cot_end
+            session.token_id('im_end')          # works for both styles
+            session.token_id('[im_end]')        # A1 spelling
+            session.token_id('<|im_end|>')      # A2 spelling
+            session.token_id('thought_end')     # alias -> cot_end
         '''
         key = self._token_key(name)
         if key is not None:
             return self._ids.get(key)
-        return self.tokenizer.token_to_id(name)     # 词表里恰好就有这个 token 名
+        return self.tokenizer.token_to_id(name)     # the vocabulary happens to hold this exact token name
 
     def special_ids(self) -> set:
-        '''当前词表风格下已解析出的特殊 token id 集合（用于过滤生成文本里的结构 token）。'''
+        '''Set of special token ids resolved in the current vocabulary style (used to filter structural tokens out of generated text).'''
         return {token_id for token_id in self._ids.values() if token_id is not None}
 
     def set_token(self, mapping: dict) -> 'Session':
@@ -353,9 +354,9 @@ class Session:
             msg.setdefault('thought', None)
             msg.setdefault('reasoning_content', None)
 
-        # codon.j2 的模态能力开关默认 false：不显式传 true 就只会渲染
-        # "Your image/audio modality is unsupported" 文本，占位符根本不会出现。
-        # 逐帧视频（video + frames）复用图像塔，因此也要算进 has_image。
+        # codon.j2's modality capability switches default to false: without an explicit true only the
+        # "Your image/audio modality is unsupported" text renders and the placeholders never appear.
+        # Per-frame video (video + frames) reuses the vision tower, so it counts as has_image too.
         content = msg.get('content')
         items = content if isinstance(content, list) else []
 
@@ -389,8 +390,8 @@ class Session:
         elif policy == 'none':
             msg.unmask_all()
         elif policy == 'content':
-            # 只对 model 回复部分算 loss：从 thought_start（有思考时）或 role 标签
-            # 之后开始 unmask 到消息末尾（含 im_end），排除 role 标签本身入 loss。
+            # Only the model reply contributes to the loss: from thought_start (when thinking) or after
+            # the role tag, unmask through the end of the message (inclusive of im_end), excluding the role tag itself.
             msg.mask_all()
             anchor = self._ids.get('cot_start')
             idx = msg.find(anchor) if anchor is not None else -1
@@ -398,7 +399,7 @@ class Session:
                 role_id = self._ids.get(msg.role or '')
                 idx = msg.find(role_id) if role_id is not None else -1
                 if idx >= 0:
-                    idx += 1             # 跳过 role 标签，从回复正文起算
+                    idx += 1             # skip the role tag; start at the reply body
             if idx >= 0:
                 msg.unmask_between(idx, len(msg), include_boundaries=(True, True))
         elif policy == 'thought':
@@ -437,18 +438,18 @@ class Session:
             raise ValueError(f'unknown mask policy: {policy!r}')
 
     def _image_patch_count(self, img: torch.Tensor) -> int:
-        '''图像 -> 视觉塔的 patch token 数（(h // patch_size) * (w // patch_size)）。'''
+        '''Image -> patch token count of the vision tower ((h // patch_size) * (w // patch_size)).'''
         h, w = img.shape[-2], img.shape[-1]
         return (h // self.patch_size) * (w // self.patch_size)
 
     def _expand_image_patches(self, msg: Message) -> None:
         '''
-        扫描 Token 序列，在 [image_start] / [image_end] 之间填入动态计算的 [image_patch] 数量，
-        并确保插入的 Patch 的 ignore_mask 为 True (避免对图像特征计算语言模型 loss)
+        Scan the token sequence and fill the dynamically computed number of [image_patch] entries between [image_start] / [image_end],
+        making sure the inserted patches carry ignore_mask True (no language-model loss on image features).
 
-        支持两种模板形态：
-            <|modality_image_start|><|modality_image_end|>                       (中间空隙插入)
-            <|modality_image_start|><|modality_image_pad|><|modality_image_end|> (codon.j2，把单个 pad 展开)
+        Two template shapes are supported:
+            <|modality_image_start|><|modality_image_end|>                       (insert into the gap)
+            <|modality_image_start|><|modality_image_pad|><|modality_image_end|> (codon.j2, expand the single pad)
         '''
         start_id = self._ids.get('image_start')
         end_id = self._ids.get('image_end')
@@ -464,7 +465,7 @@ class Session:
         i = 0
         n = len(msg.ids)
         while i < n:
-            # codon.j2：start + 单个 pad + end -> 把 pad 展开成 N 个
+            # codon.j2: start + single pad + end -> expand the pad into N
             if (msg.ids[i] == start_id and i + 2 < n
                     and msg.ids[i + 1] == patch_id and msg.ids[i + 2] == end_id):
                 new_ids.append(start_id)
@@ -481,7 +482,7 @@ class Session:
                 new_ids.append(end_id)
                 new_mask.append(msg.ignore_mask[i + 2])
                 i += 3
-            # 旧模板：start 紧接 end -> 在中间插入 N 个
+            # old template: start directly followed by end -> insert N in between
             elif msg.ids[i] == start_id and i + 1 < n and msg.ids[i+1] == end_id:
                 new_ids.append(start_id)
                 new_mask.append(msg.ignore_mask[i])
@@ -506,11 +507,11 @@ class Session:
 
     def _audio_token_count(self, mel: torch.Tensor) -> int:
         '''
-        mel [num_mel_bins, frames] -> 音频塔输出的 token 数。
+        mel [num_mel_bins, frames] -> token count of the audio tower output.
 
-        与 `WhisperTinyAudioEncoder` 的下采样链一致：conv2 (kernel=3, stride=2, padding=1)
-        把 T 帧压成 (T-1)//2 + 1，再按 `audio_pool_stride` 做一次非重叠平均池化
-        （stride=8 时 30s / 3000 帧 -> 1500 -> 187）。
+        Matches `WhisperTinyAudioEncoder`'s downsampling chain: conv2 (kernel=3, stride=2, padding=1)
+        compresses T frames to (T-1)//2 + 1, then a non-overlapping mean pool of stride `audio_pool_stride`
+        (stride=8: 30s / 3000 frames -> 1500 -> 187).
         '''
         frames = mel.shape[-1]
         encoder_len = (frames - 1) // 2 + 1
@@ -518,18 +519,18 @@ class Session:
 
     def _expand_audio_patches(self, msg: Message) -> None:
         '''
-        把模板渲染出的单个 <|modality_audio_pad|> 展开成 N 个占位符，与
-        `_expand_image_patches` 对称（N 由 mel 长度与 `audio_pool_stride` 决定）。
+        Expand the single <|modality_audio_pad|> rendered by the template into N placeholders, symmetric
+        to `_expand_image_patches` (N is decided by the mel length and `audio_pool_stride`).
 
-        codon.j2 的音频形态是 <|modality_audio_start|><|modality_audio_pad|><|modality_audio_end|>
-        三连 token；展开的占位符 ignore_mask 置 True，避免对音频特征计算语言模型 loss。
+        codon.j2's audio form is the triple <|modality_audio_start|><|modality_audio_pad|><|modality_audio_end|>;
+        the expanded placeholders get ignore_mask True so no language-model loss is taken on audio features.
         '''
         start_id = self._ids.get('audio_start')
         end_id = self._ids.get('audio_end')
         patch_id = self._ids.get('audio_patch')
 
         if start_id is None or end_id is None or patch_id is None:
-            return                       # A1 词表没有 audio_patch token，音频占位符不展开
+            return                       # the A1 vocabulary has no audio_patch token, so no expansion
 
         new_ids = []
         new_mask = []
@@ -565,10 +566,10 @@ class Session:
     @staticmethod
     def _vector_rows(value: Any) -> int:
         '''
-        连续值张量 -> 占位符行数（`[D]` / 标量算 1 行，`[T, D]` 取 T）。
+        continuous tensor -> placeholder row count (`[D]` / scalar counts as 1 row, `[T, D]` takes T).
 
-        与图像按 (H//patch)*(W//patch) 数 patch、音频按 mel 帧数算 token 同理：
-        占位符数量必须等于投影塔输出的行数。
+        Analogous to images counting patches by (H//patch)*(W//patch) and audio counting mel frames:
+        the placeholder count must equal the number of rows the projection tower outputs.
         '''
         if not isinstance(value, torch.Tensor):
             return 1
@@ -585,14 +586,14 @@ class Session:
         counts: Sequence[int],
     ) -> int:
         '''
-        把 `start + 单个 pad + end` 三连展开成 counts[i] 个 pad（第 i 个三连配第 i 个输入）。
+        Expand each `start + single pad + end` triple into counts[i] pads (the i-th triple matches the i-th input).
 
-        与 `_expand_image_patches` 的区别：只认三连形态（codon.j2 对连续值模态统一渲染三连），
-        每个三连的 pad 个数由调用方按张量形状算好。展开出来的 pad 的 ignore_mask 置 True
-        —— 它们是「被写入特征的位置」，不是要被预测的目标。
+        Unlike `_expand_image_patches`, only the triple form is recognised (codon.j2 renders triples for continuous modalities),
+        and the caller computes each triple's pad count from the tensor shape. Expanded pads get ignore_mask True
+        - they are "slots to be written with features", not targets to predict.
 
         Returns:
-            int: 实际消耗掉的 counts 个数（三连比 counts 多时，多出来的按 1 个 pad 处理）。
+            int: how many counts were actually consumed (extra triples beyond counts get a single pad).
         '''
         if start_id is None or end_id is None or patch_id is None:
             return 0
@@ -623,7 +624,7 @@ class Session:
         return used
 
     def _expand_vector_blocks(self, msg: Message, name: str, blocks: Sequence[Any]) -> None:
-        '''按 `_PAD_BLOCK_MODALITIES[name]` 展开三连（action / proprio / tactile 走这里）。'''
+        '''Expand the triple per `_PAD_BLOCK_MODALITIES[name]` (action / proprio / tactile go through here).'''
         start_key, end_key, patch_key = _PAD_BLOCK_MODALITIES[name]
         counts = [self._vector_rows(item) for item in blocks]
         used = self._expand_pad_blocks(
@@ -635,7 +636,7 @@ class Session:
         )
         if used != len(counts):
             raise ValueError(
-                f'{name}: 模板渲染出 {used} 个占位块，但给了 {len(counts)} 个输入'
+                f'{name}: template rendered {used} placeholder blocks but {len(counts)} inputs were given'
             )
 
     def _pop_gen_prompt(self) -> Optional[Message]:
@@ -652,10 +653,10 @@ class Session:
     @staticmethod
     def _action_steps(item: dict) -> list:
         '''
-        codon.j2 里 `action_chunk` 的 step 归一：list / tuple 视为多个 step，
-        其余（含张量 / numpy 数组这类 array-like）视为一个 block。
+        Normalise `action_chunk` steps in codon.j2: list / tuple count as several steps,
+        everything else (tensors / numpy arrays, i.e. array-like) counts as one block.
 
-        必须与 `codon.j2` 的 `raw_steps` 分支保持一字不差，否则模板渲染出的三连数与张量数会对不上。
+        Must stay character-for-character identical to the `raw_steps` branch of `codon.j2`, or the rendered triples and tensors stop matching.
         '''
         raw = item['actions'] if 'actions' in item else item.get('action')
         if raw is None:
@@ -666,7 +667,7 @@ class Session:
 
     @staticmethod
     def _frame_image(frame: Any) -> Optional[torch.Tensor]:
-        '''逐帧视频的帧载荷 -> 图像张量（帧可以是张量本身，或带 image / image_url 的 mapping）。'''
+        '''Per-frame video payloads -> image tensors (a frame is either the tensor itself or a mapping with image / image_url).'''
         if isinstance(frame, torch.Tensor):
             return frame
         if isinstance(frame, dict):
@@ -701,12 +702,12 @@ class Session:
                     if isinstance(item.get('image'), torch.Tensor):
                         images.append(item['image'])
                 elif item_type == 'audio':
-                    # mel 谱：'audio' 或 'mel' 键都接受
+                    # mel spectrogram: either the 'audio' or the 'mel' key is accepted
                     audio = item.get('audio', item.get('mel'))
                     if isinstance(audio, torch.Tensor):
                         audios.append(audio)
                 elif item_type == 'video':
-                    # 逐帧视频：帧按模板渲染顺序进 images，复用同一套图像占位符展开
+                    # per-frame video: frames enter images in template order, reusing the same image placeholder expansion
                     for frame in item.get('frames') or []:
                         frame_image = self._frame_image(frame)
                         if frame_image is not None:
@@ -751,7 +752,7 @@ class Session:
         return self
 
     def _effort_key(self, effort: Optional[str] = None) -> str:
-        '''档位名 -> token 键（'xhigh' -> 'effort_high'），非法档位直接报错。'''
+        '''Tier name -> token key ('xhigh' -> 'effort_high'); invalid tiers raise.'''
         return f'effort_{resolve_effort(effort)}'
 
     def add_generation_prompt(
@@ -761,15 +762,15 @@ class Session:
         effort: Optional[str] = None,
     ) -> 'Session':
         '''
-        追加生成提示 <|im_start|><|model|>。
+        Append the generation prompt <|im_start|><|model|>.
 
         Args:
-            enable_thinking: 打开思考段，会在 <|thought_start|> 后接思考强度 token。
-            disable_thinking: 直接给空思考段 <|thought_start|><|thought_end|>，不带强度 token。
-            effort: 思考强度，'minimal' / 'low' / 'medium' / 'high' / 'xhigh' / 'max' / 'ultra'，
-                收敛到三个 token：minimal|low -> <|effort_low|>，medium|high|xhigh -> <|effort_high|>，
-                max|ultra -> <|effort_max|>；None 表示默认档位 EFFORT_DEFAULT。
-                若词表里没有对应 token：显式指定的档位会报错，默认档位则静默省略（兼容旧词表）。
+            enable_thinking: open the thinking segment; the effort token follows <|thought_start|>.
+            disable_thinking: emit an empty thinking segment <|thought_start|><|thought_end|> with no effort token.
+            effort: thinking effort, 'minimal' / 'low' / 'medium' / 'high' / 'xhigh' / 'max' / 'ultra',
+                collapsing into three tokens: minimal|low -> <|effort_low|>, medium|high|xhigh -> <|effort_high|>,
+                max|ultra -> <|effort_max|>; None means the default tier EFFORT_DEFAULT.
+                If the vocabulary lacks the token: an explicit tier raises, the default tier is silently omitted (old vocabularies).
         '''
         if enable_thinking and disable_thinking:
             raise ValueError('enable_thinking and disable_thinking cannot both be True')
@@ -854,7 +855,9 @@ class Session:
         batch_dim: bool = False,
     ) -> dict[str, torch.Tensor]:
         ids = self.input_ids
-        lbl = self.labels
+        # The `labels` property would rebuild input_ids again; compute from the `ids` just assembled to
+        # save one O(len) list rebuild per sample (the hot path of SFT data collation).
+        lbl = [-100 if ig else tid for tid, ig in zip(ids, self.ignore_mask)]
         att = [1] * len(ids)
 
         patch_id = self._ids.get('image_patch')

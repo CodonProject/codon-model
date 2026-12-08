@@ -1,14 +1,14 @@
 '''
-MotifChord.forward 对 codon/res/codon.j2 占位符约定的适配测试。
+Tests for MotifChord.forward against the codon/res/codon.j2 placeholder convention.
 
-覆盖链路：
-    Session(codon.j2) -> <|modality_image_start|><pad>...<end|> / audio 同构
+Covered chain:
+    Session(codon.j2) -> <|modality_image_start|><pad>...<end|> / same shape for audio
     Session.to_tensors() -> image_patch_indices / audio_patch_indices
-    MotifChord.forward -> x[b, indices] = 模态特征（序列长度不变、位置不移位）
+    MotifChord.forward -> x[b, indices] = modality features (sequence length unchanged, positions not shifted)
 
-视觉/音频塔在 __init__ 里会 from_remote() 拉远程权重，测试里用假塔替换：
-假塔返回「某个已知 token 的嵌入」，于是「占位符注入」应当与「把占位符换成该 token」
-的前向逐元素相等 —— 这样一次断言就能同时校验注入位置、序列长度与 RoPE 位置。
+The vision/audio towers call from_remote() in __init__ to pull remote weights, so tests swap in fake towers:
+a fake tower returns the embedding of a known token, so "inject placeholders" must equal "replace the placeholders with that token"
+element-wise in the forward pass - one assertion then checks injection position, sequence length and RoPE positions at once.
 '''
 
 import os
@@ -35,18 +35,18 @@ from codon.motif.chord.config import MotifChordConfig
 from codon.motif.chord.model import MotifChord
 
 
-# ---------------------------------------------------------------- 假模态塔
+# ---------------------------------------------------------------- fake modality towers
 
-VISION_TOKENS = 6          # 假视觉塔每张图输出 6 行特征
-AUDIO_TOKENS = 4           # 假音频塔每段 mel 输出 4 行特征
-VISION_TARGET = 5          # 假视觉特征 == token_emb.weight[5]
-AUDIO_TARGET = 7           # 假音频特征 == token_emb.weight[7]
+VISION_TOKENS = 6          # the fake vision tower emits 6 rows of features per image
+AUDIO_TOKENS = 4           # the fake audio tower emits 4 rows of features per mel chunk
+VISION_TARGET = 5          # fake vision features == token_emb.weight[5]
+AUDIO_TARGET = 7           # fake audio features == token_emb.weight[7]
 
 _FAKE_WEIGHTS = {}
 
 
 def _make_fake_projector(key: str, num_tokens: int, target_id: int):
-    '''构造一个假模态塔：无论输入是什么，都返回 num_tokens 行 token_emb[target_id]。'''
+    '''Build a fake modality tower: whatever the input, return num_tokens rows of token_emb[target_id].'''
 
     class _FakeProjector(torch.nn.Module):
         def __init__(self, config):
@@ -68,7 +68,7 @@ def build_model(vocab_size: int = 64, dropout: float = 0.0) -> MotifChord:
     config = MotifChordConfig(
         vocab_size=vocab_size,
         model_dim=32,
-        num_layers=4,                 # make_layer_pattern 要求 4 的倍数
+        num_layers=4,                 # make_layer_pattern requires a multiple of 4
         num_heads=4,
         num_kv_heads=2,
         dropout=dropout,
@@ -90,7 +90,7 @@ def build_model(vocab_size: int = 64, dropout: float = 0.0) -> MotifChord:
     return model
 
 
-# ---------------------------------------------------------------- 最小 tokenizer
+# ---------------------------------------------------------------- minimal tokenizer
 
 SPECIALS = [
     '<|unk|>', '<|im_start|>', '<|im_end|>', '<|system|>', '<|user|>', '<|model|>',
@@ -104,7 +104,7 @@ WORDS = ['hello', 'world']
 
 
 def build_tokenizer() -> PackedTokenizer:
-    '''A2 / chord 风格词表 + 真实的 codon.j2 模板。'''
+    '''An A2 / chord style vocab plus the real codon.j2 template.'''
     vocab = {tok: i for i, tok in enumerate(SPECIALS + WORDS)}
     raw = Tokenizer(WordLevel(vocab, unk_token='<|unk|>'))
     raw.add_special_tokens(SPECIALS)
@@ -119,7 +119,7 @@ def build_tokenizer() -> PackedTokenizer:
 
 
 class TestChordPlaceholderForward(unittest.TestCase):
-    '''model.py：占位符就地注入'''
+    '''model.py: in-place placeholder injection'''
 
     PAD = 0
 
@@ -134,7 +134,7 @@ class TestChordPlaceholderForward(unittest.TestCase):
         return ids
 
     def test_injection_equals_token_replacement(self):
-        '''占位符注入 == 把占位符替换成对应 token（位置不移位、长度不变）。'''
+        '''Placeholder injection == replacing the placeholders with the matching tokens (no position shift, same length).'''
         ids = self._ids(pads=[(3, VISION_TOKENS)])
         idx = torch.arange(3, 3 + VISION_TOKENS).unsqueeze(0)
         image = torch.randn(3, 32, 32)
@@ -155,7 +155,7 @@ class TestChordPlaceholderForward(unittest.TestCase):
         self.assertFalse(torch.allclose(injected, without))
 
     def test_image_patch_id_scan_matches_explicit_indices(self):
-        '''只给 image_patch_id 时，forward 自己扫出来的位置必须与显式 indices 等价。'''
+        '''With only image_patch_id given, the positions forward discovers itself must match explicit indices.'''
         ids = self._ids(pads=[(2, VISION_TOKENS)])
         idx = torch.arange(2, 2 + VISION_TOKENS).unsqueeze(0)
         image = torch.randn(3, 32, 32)
@@ -171,7 +171,7 @@ class TestChordPlaceholderForward(unittest.TestCase):
         self.assertTrue(torch.allclose(explicit, scanned))
 
     def test_batched_nested_images(self):
-        '''每 batch 一行各自的图，占位符位置不同也要各写各的。'''
+        '''One image per batch row: each row writes to its own placeholder positions.'''
         ids = torch.full((2, 16), 9)
         starts = (2, 5)
         rows = []
@@ -193,7 +193,7 @@ class TestChordPlaceholderForward(unittest.TestCase):
         self.assertTrue(torch.allclose(injected, replaced, atol=1e-6))
 
     def test_flat_image_list_broadcasts_over_batch(self):
-        '''扁平 list（一张图）按 batch 广播，等价于每行各给同一张图。'''
+        '''A flat list (one image) broadcasts across the batch, as if every row got the same image.'''
         ids = torch.full((2, 16), 9)
         rows = []
         for b in range(2):
@@ -238,7 +238,7 @@ class TestChordPlaceholderForward(unittest.TestCase):
         self.assertEqual(scanned.tolist(), [[2, 3, 4], [4, -1, -1]])
 
     def test_patch_count_mismatch_raises(self):
-        '''占位符数与特征行数不等时直接报错，不静默截断。'''
+        '''Raise when the placeholder count and the feature-row count differ, instead of truncating silently.'''
         ids = self._ids(pads=[(3, VISION_TOKENS - 1)])
         idx = torch.arange(3, 3 + VISION_TOKENS - 1).unsqueeze(0)
 
@@ -255,7 +255,7 @@ class TestChordPlaceholderForward(unittest.TestCase):
             self.model(input_ids=ids, image_patch_indices=idx)
 
     def test_image_without_placeholder_raises(self):
-        ids = self._ids()          # 没有占位符
+        ids = self._ids()          # no placeholders
         with self.assertRaises(ValueError):
             self.model(
                 input_ids=ids,
@@ -264,7 +264,7 @@ class TestChordPlaceholderForward(unittest.TestCase):
             )
 
     def test_cache_reuse_matches_full_forward(self):
-        '''prefill 注入模态 + decode 复用 cache，末位 logits 要与整段前向一致。'''
+        '''Prefill injects the modality and decode reuses the cache; the last-position logits must match a full forward.'''
         ids = self._ids(pads=[(3, VISION_TOKENS)])
         idx = torch.arange(3, 3 + VISION_TOKENS).unsqueeze(0)
         image = torch.randn(3, 32, 32)
@@ -293,7 +293,7 @@ class TestChordPlaceholderForward(unittest.TestCase):
         self.assertEqual(prefill.logits.shape[:2], (1, ids.shape[1]))
 
     def test_cache_layer_lengths_agree_across_hybrid_layers(self):
-        '''GDN（steps 计数）与 GQA（KV 长度）两层 cache 的 seq_length 必须一致。'''
+        '''The GDN (step count) and GQA (KV length) layer caches must report the same seq_length.'''
         ids = self._ids(pads=[(3, VISION_TOKENS)])
         idx = torch.arange(3, 3 + VISION_TOKENS).unsqueeze(0)
         cache = ModelCache()
@@ -314,12 +314,12 @@ class TestChordPlaceholderForward(unittest.TestCase):
 
         self.assertEqual(lengths, [ids.shape[1]] * layers)
         self.assertEqual(lengths_after, [ids.shape[1] + 1] * layers)
-        # 混合架构：前 3 层 GDN、第 4 层 GQA（make_layer_pattern）
+        # Mixed architecture: the first 3 layers are GDN, the 4th is GQA (make_layer_pattern)
         self.assertEqual(type(cache[0]).__name__, 'GatedDeltaAttentionLayerCache')
         self.assertEqual(type(cache[layers - 1]).__name__, 'KVLayerCache')
 
     def test_cache_with_attention_mask_matches_full_forward(self):
-        '''chat() 的路径：prefill 带 mask 且注入模态，decode 不传 mask。'''
+        '''The chat() path: prefill carries a mask and injects the modality, decode passes no mask.'''
         ids = self._ids(pads=[(3, VISION_TOKENS)])
         idx = torch.arange(3, 3 + VISION_TOKENS).unsqueeze(0)
         image = torch.randn(3, 32, 32)
@@ -346,7 +346,7 @@ class TestChordPlaceholderForward(unittest.TestCase):
         ))
 
     def test_batched_cache_matches_full_forward(self):
-        '''B=2 各自带图 + cache 逐 token 解码，末位 logits 仍要与整段前向一致。'''
+        '''B=2 with one image each plus token-by-token decoding from the cache: the last logits still match a full forward.'''
         ids = torch.full((2, 16), 9)
         rows = []
         for b, start in enumerate((2, 5)):
@@ -375,7 +375,7 @@ class TestChordPlaceholderForward(unittest.TestCase):
         ))
 
     def test_incremental_prefill_with_new_image_matches_full_forward(self):
-        '''两段增量 prefill（第二段带新图）与「一次整段前向」等价。'''
+        '''Two incremental prefills (the second with a new image) equal one full forward pass.'''
         image_a, image_b = torch.randn(3, 32, 32), torch.randn(3, 32, 32)
 
         first = torch.tensor([[9, 10, self.PAD, self.PAD, self.PAD, self.PAD, self.PAD, self.PAD, 11]])
@@ -412,7 +412,7 @@ class TestChordPlaceholderForward(unittest.TestCase):
         ))
 
     def test_generate_resumes_from_non_empty_cache(self):
-        '''generate 收到非空 cache 时从 cache 长度续上位置，而不是把位置重置为 0。'''
+        '''When generate receives a non-empty cache it continues from the cache length instead of resetting positions to 0.'''
         first = torch.tensor([[9, 10, self.PAD, self.PAD, self.PAD, self.PAD, self.PAD, self.PAD, 11]])
         second = torch.tensor([[12, 13, 14]])
         idx_first = torch.arange(2, 2 + VISION_TOKENS).unsqueeze(0)
@@ -438,8 +438,8 @@ class TestChordPlaceholderForward(unittest.TestCase):
 
     def test_history_modality_not_needed_when_cache_is_retained(self):
         '''
-        保留 cache 续写时，历史图片**不必**再传：图像位置的 K/V 已经在 cache 里，
-        第二轮连视觉塔都不会被调用。
+        When continuing from a cache the historical images do **not** have to be passed again: the K/V at the image positions is already cached,
+        so the second round does not even call the vision tower.
         '''
         image = torch.randn(3, 32, 32)
         chunk1 = torch.tensor([[9, 10, self.PAD, self.PAD, self.PAD,
@@ -447,7 +447,7 @@ class TestChordPlaceholderForward(unittest.TestCase):
         chunk2 = torch.tensor([[12, 13, 14]])
         idx1 = torch.arange(2, 2 + VISION_TOKENS).unsqueeze(0)
 
-        # 统计视觉塔调用次数：第二轮不应该再编码历史图片
+        # Count vision-tower calls: the second round must not re-encode the historical image
         vision = self.model.vision
         counter = {'n': 0}
 
@@ -466,24 +466,24 @@ class TestChordPlaceholderForward(unittest.TestCase):
             )
             self.assertEqual(counter['n'], 1)
 
-            # 第二轮：只喂新 token，不带历史图片，也不带任何图片
+            # Second round: feed the new tokens only, with no historical image and no image at all
             turn2 = self.model(
                 input_ids=chunk2, start_pos=cache.seq_length, past_key_values=cache,
             )
 
-            # 参考：整段重算（历史图片照常提供）
+            # Reference: full recompute (historical image supplied as usual)
             full = self.model(
                 input_ids=torch.cat([chunk1, chunk2], dim=1),
                 images=[image], image_patch_indices=idx1,
             )
 
-        self.assertEqual(counter['n'], 2)          # 只有一次是参考整段重算触发的
+        self.assertEqual(counter['n'], 2)          # one of them comes from the reference full recompute
         self.assertTrue(torch.allclose(
             turn2.logits[:, -1, :], full.logits[:, -1, :], atol=1e-3, rtol=1e-3
         ))
 
-        # 反过来：第二轮「再传一次历史图」会被当成「chunk2 自己带图」，而 chunk2 没有占位符
-        # -> 必须显式报错，而不是静默重复注入或静默忽略。
+        # Conversely: passing the historical image again in round two is treated as "chunk2 brings its own image", and chunk2 has no placeholders
+        # -> this must raise explicitly instead of silently injecting twice or silently ignoring.
         with self.assertRaises(ValueError):
             self.model(
                 input_ids=chunk2,
@@ -520,7 +520,7 @@ class TestChordPlaceholderForward(unittest.TestCase):
 
 
 class TestChatCacheIntegration(unittest.TestCase):
-    '''utils/generate.chat + MotifChord + ModelCache：模态只在 prefill 注入，位置由 cache 续上。'''
+    '''utils/generate.chat + MotifChord + ModelCache: the modality is injected at prefill only and positions continue from the cache.'''
 
     def test_chat_drives_modelcache_positions(self):
         from codon.utils.generate import chat
@@ -546,7 +546,7 @@ class TestChatCacheIntegration(unittest.TestCase):
             })
             return forward(*args, **kwargs)
 
-        model.forward = spy                     # 实例属性，不注册成子模块
+        model.forward = spy                     # instance attribute, not registered as a submodule
         chunks = list(chat(
             model=model,
             tokenizer=tokenizer,
@@ -559,11 +559,11 @@ class TestChatCacheIntegration(unittest.TestCase):
         self.assertGreaterEqual(len(calls), 2)
         prefill = calls[0]
         self.assertEqual(prefill['start_pos'], 0)
-        self.assertIsNotNone(prefill['images'])          # 模态只在 prefill
+        self.assertIsNotNone(prefill['images'])          # modality only at prefill
         self.assertIsNotNone(prefill['mask'])
         self.assertEqual(prefill['images'][0].shape[-2:], (32, 48))
 
-        # decode 步：每次 1 个 token，位置严格按 ModelCache 的 seq_length 递增（不重头算）
+        # Decode steps: one token at a time, positions strictly increasing with ModelCache.seq_length (never recomputed from scratch)
         for offset, call in enumerate(calls[1:], start=1):
             self.assertEqual(call['seq_len'], 1)
             self.assertIsNone(call['images'])
@@ -573,7 +573,7 @@ class TestChatCacheIntegration(unittest.TestCase):
         self.assertIn(chunks[-1].finish_reason, ('stop', 'length'))
 
     def test_chat_cache_logits_match_no_cache_reference(self):
-        '''chat 走 ModelCache 的逐步 logits，与「每步整段重算（无 cache）」逐位一致。'''
+        '''chat's step-wise logits from ModelCache match a per-step full recompute without cache, bit for bit.'''
         from codon.utils.generate import chat
 
         tokenizer = build_tokenizer()
@@ -607,7 +607,7 @@ class TestChatCacheIntegration(unittest.TestCase):
         prefill = recorded[0]
         prompt_len = int(prefill['input_ids'].shape[1])
 
-        # 由 cache 路径实际处理的序列拼出完整 token 序列
+        # Rebuild the full token sequence from what the cache path actually processed
         sequence = prefill['input_ids']
         for call in recorded[1:]:
             sequence = torch.cat([sequence, call['input_ids']], dim=1)
@@ -626,12 +626,12 @@ class TestChatCacheIntegration(unittest.TestCase):
                 ).logits[:, -1, :]
                 self.assertTrue(
                     torch.allclose(call['logits'], reference, atol=1e-3, rtol=1e-3),
-                    f'step {step}: cache logits 与整段重算不一致',
+                    f'step {step}: cache logits differ from the full recompute',
                 )
 
 
 class TestSessionCodonTemplate(unittest.TestCase):
-    '''session.py：codon.j2 三连 token 的占位符展开 + 模态能力开关'''
+    '''session.py: codon.j2 triple-token placeholder expansion plus the modality capability switches'''
 
     def setUp(self):
         self.tok = build_tokenizer()
@@ -679,7 +679,7 @@ class TestSessionCodonTemplate(unittest.TestCase):
             list(range(aud_start + 1, aud_end)),
         )
 
-        # 占位符不进 language modeling loss
+        # Placeholder tokens do not contribute to the language-modeling loss
         for idx in t['image_patch_indices'][0].tolist() + t['audio_patch_indices'][0].tolist():
             self.assertEqual(int(t['labels'][0][idx]), -100)
             self.assertEqual(int(t['attention_mask'][0][idx]), 1)
@@ -690,7 +690,7 @@ class TestSessionCodonTemplate(unittest.TestCase):
         self.assertTrue(torch.equal(t['audios'][0], mel))
 
     def test_model_consumes_session_output(self):
-        '''Session.to_tensors() -> MotifChord.forward 端到端跑通（占位符数与假塔输出一致）。'''
+        '''Session.to_tensors() -> MotifChord.forward runs end to end (placeholder count matches the fake tower output).'''
         session = Session(self.tok, patch_size=16, audio_pool_stride=8)
         session.add_message({'role': 'user', 'content': [
             {'type': 'image', 'image': torch.randn(3, 32, 48)},   # (32//16) * (48//16) = 6
@@ -714,7 +714,7 @@ class TestSessionCodonTemplate(unittest.TestCase):
         self.assertEqual(out.logits.shape, (1, t['input_ids'].shape[1], self.tok.vocab_size))
 
     def test_capability_switch_off_renders_fallback_text(self):
-        '''image_capab=False 时模板渲染 "unsupported" fallback 文本，不产生占位符。'''
+        '''With image_capab=False the template renders the "unsupported" fallback text and emits no placeholders.'''
         session = Session(self.tok, patch_size=16, image_capab=False)
         session.add_message({'role': 'user', 'content': [
             {'type': 'image', 'image': torch.randn(3, 32, 32)},
@@ -728,10 +728,10 @@ class TestSessionCodonTemplate(unittest.TestCase):
         between = seq[
             seq.index(session.token_id('user')) + 1: seq.index(session.token_id('im_end'))
         ]
-        self.assertEqual(len(between), 1)      # fallback 文本（玩具词表里是 unk）
+        self.assertEqual(len(between), 1)      # fallback text (unk in the toy vocab)
 
     def test_audio_capability_auto_on(self):
-        '''带了 mel 的消息自动按「支持音频」渲染出音频占位符。'''
+        '''A message carrying mel features renders audio placeholders automatically through "audio supported".'''
         session = Session(self.tok, audio_pool_stride=8)
         session.add_message({'role': 'user', 'content': [
             {'type': 'audio', 'audio': torch.randn(80, 64)},
@@ -751,7 +751,7 @@ class TestSessionCodonTemplate(unittest.TestCase):
         self.assertEqual(t['audios'], [])
 
     def test_legacy_two_token_image_form_still_expands(self):
-        '''旧模板 <start><end> 两连形态仍然按原来的方式在中间插入 patch。'''
+        '''The legacy <start><end> pair form still inserts patches in between as before.'''
         template = (
             "{% for m in messages %}<|im_start|><|user|>"
             "{% if m['content'] is string %}{{ m['content'] }}{% else %}"
@@ -772,7 +772,7 @@ class TestSessionCodonTemplate(unittest.TestCase):
 
 
 class TestAudioTokenCount(unittest.TestCase):
-    '''Session 的音频占位符数与真实 Whisper Tiny + pool 输出对齐。'''
+    '''The Session's audio placeholder count matches the real Whisper Tiny + pooling output.'''
 
     def test_matches_whisper_tiny_pool(self):
         from codon.impl.whisper_tiny import WhisperTinyAudioEncoder
@@ -792,7 +792,7 @@ class TestAudioTokenCount(unittest.TestCase):
 
         with torch.no_grad():
             feats, _ = encoder(torch.randn(1, 80, 3000))
-        self.assertEqual(feats.shape[1], 187)          # 30s -> 187，与文档一致
+        self.assertEqual(feats.shape[1], 187)          # 30s -> 187, as documented
 
         mel = torch.randn(80, 64)
         self.assertEqual(Session(build_tokenizer(), audio_pool_stride=1)._audio_token_count(mel), 32)

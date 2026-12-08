@@ -1,9 +1,9 @@
 '''
-`codon/block/moe.py::MoE` 的路由实现测试。
+Routing-implementation tests for `codon/block/moe.py::MoE`.
 
-重点：sorted-bucketing 版本（按专家号稳定排序、逐专家连续切片、末端一次 index_add_）
-必须与「逐专家 torch.where 找下标」的经典实现数学等价，且 aux loss / 梯度 / 各种
-top_k、专家数、shared 组合都不变。
+Focus: the sorted-bucketing version (stable sort by expert id, contiguous per-expert slices, one index_add_ at the end)
+must be mathematically equivalent to the classic per-expert torch.where lookup, and the aux loss / gradients / every
+top_k, expert-count and shared combination must be unchanged.
 '''
 import os
 import sys
@@ -19,7 +19,7 @@ from codon.block.moe import Expert, MoE
 
 
 def _legacy_forward(moe: MoE, x: torch.Tensor) -> torch.Tensor:
-    '''改造前的实现（逐专家 torch.where），作为参考。'''
+    '''The pre-refactor implementation (per-expert torch.where) used as the reference.'''
     original_shape = x.shape
     x_flat = x.reshape(-1, moe.model_dim)
     dtype = x_flat.dtype
@@ -82,7 +82,7 @@ class TestMoEEquivalence(unittest.TestCase):
         with torch.no_grad():
             new = moe(x).output.float()
             ref = _legacy_forward(moe, x).float()
-        # bf16 输出本身的量化步长就是 ~4e-3（|输出| ~0.5）
+        # The bf16 quantisation step for this output is itself ~4e-3 (|output| ~0.5)
         self.assertLessEqual((new - ref).abs().max().item(), 1e-2)
 
     def test_no_shared_experts(self):
@@ -102,7 +102,7 @@ class TestMoEEquivalence(unittest.TestCase):
             ref = _legacy_forward(moe, x)
         self.assertLessEqual((out - ref).abs().max().item(), 1e-6)
 
-        # 全部专家都被用到时，等价于「每个 token 的 top_k 权重 × 对应专家输出」之和
+        # With every expert used, this equals the sum of top_k weight x matching expert output per token
         x_flat = x.reshape(-1, moe.model_dim)
         probs = F.softmax(moe.gate(x_flat), dim=-1)
         weights, idx = torch.topk(probs, 4, dim=-1)
@@ -209,11 +209,11 @@ class TestExpertForward(unittest.TestCase):
 
 
 class TestGroupedFastPath(unittest.TestCase):
-    '''`torch._grouped_mm` 快路径：与逐专家循环数学等价、缓存失效、开关生效。'''
+    '''`torch._grouped_mm` fast path: mathematically equal to the per-expert loop, cache invalidation and switches honoured.'''
 
     def setUp(self):
         if not torch.cuda.is_available():
-            self.skipTest('grouped 快路径只在 CUDA + bf16/fp16 下启用')
+            self.skipTest('the grouped fast path is only enabled on CUDA with bf16/fp16')
         self.dev, self.dt = 'cuda', torch.bfloat16
 
     def _moe(self, **kwargs):
@@ -241,7 +241,7 @@ class TestGroupedFastPath(unittest.TestCase):
         x = torch.randn(2048, 64, device=self.dev, dtype=self.dt)
         with torch.no_grad():
             ref = moe(x).output
-        # 超过阈值时应当走 loop（把阈值调小以验证两条路径一致）
+        # Above the threshold it must use the loop (lower the threshold to verify both paths agree)
         moe.grouped_max_tokens = 64
         with torch.no_grad():
             got = moe(x).output
@@ -261,29 +261,29 @@ class TestGroupedFastPath(unittest.TestCase):
         self.assertIs(first, moe._expert_weight_stacks())
         self.assertEqual(tuple(first[0].shape), (8, 64, 256))
         self.assertEqual(tuple(first[1].shape), (8, 128, 64))
-        self.assertIsNotNone(first[2])                      # Expert 默认带 bias
+        self.assertIsNotNone(first[2])                      # Expert carries a bias by default
         with torch.no_grad():
-            moe.experts[0].gate_proj.weight.add_(1e-3)      # 推进 _version
+            moe.experts[0].gate_proj.weight.add_(1e-3)      # bump _version
         second = moe._expert_weight_stacks()
         self.assertIsNot(second[0], first[0])
         self.assertIs(second[0], moe._expert_weight_stacks()[0])
 
     def test_grad_path_uses_grouped_by_default(self):
-        '''训练态默认也走 grouped：`torch._grouped_mm` 自带 autograd（fp32 逐位一致）。'''
+        '''Train mode also uses grouped by default: `torch._grouped_mm` has autograd (bit-exact in fp32).'''
         moe = self._moe(model_dim=64, hidden_features=128, num_experts=8)
         moe.grouped_train = True
         x = torch.randn(64, 64, device=self.dev, dtype=self.dt)
         moe.zero_grad(set_to_none=True)
         out = moe(x).output
         (out.float() * torch.randn_like(out.float())).sum().backward()
-        self.assertIsNone(moe._stack_cache)                  # 训练不缓存（梯度要回原权重）
+        self.assertIsNone(moe._stack_cache)                  # no caching in train (gradients go to the real weights)
         self.assertIsNotNone(moe.experts[0].gate_proj.weight.grad)
         self.assertTrue(torch.isfinite(moe.experts[0].gate_proj.weight.grad).all())
 
     def test_grouped_train_matches_loop_exactly(self):
-        '''fp32 + 全专家路由：grouped 与 loop 的前向、逐参数梯度都逐位一致。'''
+        '''fp32 + all-expert routing: the forward and per-parameter gradients of grouped and loop are bit-exact.'''
         if not torch.cuda.is_available():
-            self.skipTest('grouped 只在 CUDA 下启用')
+            self.skipTest('grouped is only enabled on CUDA')
         ref = _build(model_dim=64, top_k=4, num_experts=4, hidden_features=128,
                      dtype=torch.float32).cuda().train()
         grp = _build(model_dim=64, top_k=4, num_experts=4, hidden_features=128,
@@ -302,7 +302,7 @@ class TestGroupedFastPath(unittest.TestCase):
                          {n: p.grad.detach().clone() for n, p in moe.named_parameters()
                           if p.grad is not None}))
         (o_ref, g_ref), (o_grp, g_grp) = outs
-        # fp32 下两条路径只在 GEMM 的 M 维分块上不同 → 差异是 1 ULP 级别（实测 <3e-8）
+        # In fp32 the two paths differ only in GEMM M-dim tiling -> 1 ULP level (measured <3e-8)
         self.assertLessEqual((o_grp - o_ref).abs().max().item(), 1e-6)
         self.assertEqual(set(g_ref), set(g_grp))
         for name, grad in g_ref.items():
@@ -310,7 +310,7 @@ class TestGroupedFastPath(unittest.TestCase):
             self.assertLessEqual((g_grp[name] - grad).abs().max().item() / scale, 1e-5, name)
 
     def test_grouped_train_token_limit(self):
-        '''`grouped_train_max_tokens` 之内的训练走 grouped，之外回退 loop。'''
+        '''Training within `grouped_train_max_tokens` uses grouped and falls back to the loop beyond it.'''
         moe = self._moe(model_dim=64, hidden_features=128, num_experts=8, top_k=2)
         self.assertEqual(moe.grouped_train_max_tokens, 1024)
         moe.train()
@@ -326,14 +326,14 @@ class TestGroupedFastPath(unittest.TestCase):
         moe.grouped_train_max_tokens = 32
         moe.zero_grad(set_to_none=True)
         moe(x).output.float().mean().backward()
-        self.assertEqual(calls, [True])                      # 走 grouped，且是 keep_graph 版
-        self.assertIsNone(moe._stack_cache)                  # 训练不写缓存
+        self.assertEqual(calls, [True])                      # grouped, and the keep_graph variant
+        self.assertIsNone(moe._stack_cache)                  # train writes no cache
 
         calls.clear()
         moe.grouped_train_max_tokens = 8
         moe.zero_grad(set_to_none=True)
         moe(x).output.float().mean().backward()
-        self.assertEqual(calls, [])                          # 超阈值：回退 loop
+        self.assertEqual(calls, [])                          # above the threshold: falls back to the loop
         self.assertIsNotNone(x.grad)
 
     def test_grouped_train_can_be_disabled(self):
@@ -355,7 +355,7 @@ class TestGroupedFastPath(unittest.TestCase):
 
 
 class TestAutoParallel(unittest.TestCase):
-    '''`MoEFFN` 按专家数自动选择 `ParallelMoE`。'''
+    '''`MoEFFN` selects `ParallelMoE` automatically from the expert count.'''
 
     def test_threshold_switches_implementation(self):
         from codon.exp.block.hyper_lastest import MoEFFN
@@ -383,7 +383,7 @@ class TestAutoParallel(unittest.TestCase):
         self.assertLessEqual((a - b).abs().max().item(), 1e-5)
 
     def test_qat_disables_parallel(self):
-        '''`BasicBlock(qat=...)` 时不能换 `ParallelMoE`：堆叠参数不支持 int8 替换。'''
+        '''`BasicBlock(qat=...)` must not swap in `ParallelMoE`: the stacked parameter does not support int8 replacement.'''
         from codon.exp.block.hyper_lastest import BasicBlock
         from codon.exp.block.moe import ParallelMoE
 

@@ -57,7 +57,7 @@ def nms_2d_peaks(
     max_matches: int = 100,
     is_sqdiff: bool = False
 ) -> np.ndarray:
-    '''2D 矩形/响应图 NMS 算子 (提取自 template.py)'''
+    '''2D rectangle / response-map NMS operator (extracted from template.py)'''
     H_map, W_map = response_map.shape
     candidates = []
 

@@ -1,12 +1,12 @@
 '''
-MotifChord 与 codon.pipeline.pretrain / codon.pipeline.sft 的适配测试。
+Adapter tests between MotifChord and codon.pipeline.pretrain / codon.pipeline.sft.
 
-复用 test_chord_forward.py 里的假塔 MotifChord（真实模型 __init__ 要拉远程权重）：
+Reuses the fake-tower MotifChord from test_chord_forward.py (the real model pulls remote weights in __init__):
 
-    pretrain: `PretrainConfig.batch_builder` -> (model_kwargs, labels)，
-              训练循环 `self.model(**model_kwargs)`，模态字段能透传；
-    sft:      `SFTPipeline.train_step` 按 forward 签名挑 batch 字段
-              （images / *_patch_indices / attention_mask -> mask），纯文本模型不受影响。
+    pretrain: `PretrainConfig.batch_builder` -> (model_kwargs, labels),
+               the training loop's `self.model(**model_kwargs)` passes modality fields through;
+    sft:      `SFTPipeline.train_step` picks batch fields from the forward signature
+              (images / *_patch_indices / attention_mask -> mask); pure-text models are unaffected.
 '''
 
 import math
@@ -23,7 +23,7 @@ project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, project_root)
 sys.path.insert(0, os.path.join(project_root, 'test'))
 
-from test_chord_forward import (          # noqa: E402  (复用测试夹具)
+from test_chord_forward import (          # noqa: E402  (reuse the test fixtures)
     VISION_TOKENS,
     build_model,
     build_tokenizer,
@@ -37,10 +37,10 @@ from codon.pipeline.sft import SFTConfig, SFTPipeline, SFTStage, build_sft_stage
 
 def _tmpdir(testcase, prefix: str) -> str:
     '''
-    工作区内的临时目录 + 自动清理。
+     A temporary directory inside the workspace plus automatic cleanup.
 
-    两个坑：`tempfile.mkdtemp` 建出来的目录在受限沙箱里写入会被拒（ACL），
-    而系统临时目录根本不在允许写入的范围内，所以这里用 `os.makedirs` + 唯一后缀。
+     Two pitfalls: directories created by `tempfile.mkdtemp` are refused for writes in this restricted sandbox (ACL),
+     and the system temp directory is not inside the writable area, so this uses `os.makedirs` plus a unique suffix.
     '''
     path = os.path.join(project_root, f'{prefix}{uuid.uuid4().hex[:8]}')
     os.makedirs(path, exist_ok=True)
@@ -50,9 +50,9 @@ def _tmpdir(testcase, prefix: str) -> str:
 
 def _setup_quiet(pipe):
     '''
-    `pipeline.setup()` 会注册「进程退出兜底保存 checkpoint」的 atexit 回调。
+     `pipeline.setup()` registers an atexit callback that saves a checkpoint when the process exits.
 
-    测试里屏蔽掉：既不会在退出时往磁盘写 `last.pt`，也不会被文件沙箱卡住。
+     The tests mask it out: nothing writes `last.pt` at exit and the file sandbox never blocks.
     '''
     from codon.utils.lifecycle import exit_manager
 
@@ -64,7 +64,7 @@ def _setup_quiet(pipe):
 
 
 class _TextOnlyLM(CausalLanguageModel):
-    '''未声明模态能力、forward 也不吃模态字段的纯文本模型。'''
+    '''A pure-text model that declares no modality capability and whose forward takes no modality fields.'''
 
     def __init__(self, vocab_size: int, model_dim: int = 16):
         super().__init__()
@@ -76,7 +76,7 @@ class _TextOnlyLM(CausalLanguageModel):
 
 
 def _counting_vision(model):
-    '''给假视觉塔套一层计数器，用来断言「模态真的被编码了」。'''
+    '''Wrap the fake vision tower in a counter to assert that modalities really are encoded.'''
     vision = model.vision
     counter = {'n': 0}
 
@@ -90,9 +90,9 @@ def _counting_vision(model):
 
 
 def _make_batch(vocab_size: int, batch_size: int = 2, seq_len: int = 12):
-    '''构造一条「文本 + 图像占位符」的 batch（labels 在占位符处 -100）。
+    '''Build a "text + image placeholder" batch (labels are -100 at the placeholders).
 
-    images 用嵌套写法（每 batch 行各一张图）；扁平 list 的语义是「每行都带这些图」。
+    images uses the nested form (one image per batch row); a flat list means "every row carries these images".
     '''
     input_ids = torch.randint(8, vocab_size, (batch_size, seq_len))
     labels = input_ids.clone()
@@ -111,13 +111,13 @@ def _make_batch(vocab_size: int, batch_size: int = 2, seq_len: int = 12):
 
 
 class TestModelKwargsSelection(unittest.TestCase):
-    '''pipeline.base：按 forward 签名挑字段'''
+    '''pipeline.base: pick fields from the forward signature'''
 
     def test_text_model_gets_only_supported_keys(self):
         model = _TextOnlyLM(32)
         picked = select_model_kwargs(model, _make_batch(32, batch_size=1))
 
-        self.assertEqual(set(picked), {'input_ids'})    # 不吃 mask/images，不会 TypeError
+        self.assertEqual(set(picked), {'input_ids'})    # takes no mask/images, so no TypeError
 
     def test_multimodal_model_gets_aliased_mask(self):
         model = build_model()
@@ -141,7 +141,7 @@ class TestModelKwargsSelection(unittest.TestCase):
 
 
 class TestPretrainMultimodal(unittest.TestCase):
-    '''pipeline.pretrain：batch_builder 透传模态'''
+    '''pipeline.pretrain: batch_builder passes modalities through'''
 
     def setUp(self):
         self.tokenizer = build_tokenizer()
@@ -178,14 +178,14 @@ class TestPretrainMultimodal(unittest.TestCase):
 
         metrics = self._pipeline(builder).train_step(batch)
 
-        # 每 batch 行一张图 -> 视觉塔 2 次（模态真的被编码并注入；修复 SFT 前这里是 0）
+        # One image per batch row -> the vision tower runs twice (modalities really encoded and injected)
         self.assertEqual(self.counter['n'], 2)
         self.assertTrue(math.isfinite(metrics['loss/train']))
         self.assertGreaterEqual(metrics['loss/train'], 0.0)
         self.assertIsNotNone(self.model.token_emb.weight.grad)
 
     def test_pretrain_supports_image_patch_id(self):
-        '''只给 image_patch_id 时 forward 自己扫占位符（训练管线常这么喂）。'''
+        '''With only image_patch_id given, forward scans the placeholders itself (as training pipelines often do).'''
         data = _make_batch(self.tokenizer.vocab_size, batch_size=2)
         images = data['images']
         batch = (torch.randn(0), data['input_ids'], data['labels'])
@@ -198,11 +198,11 @@ class TestPretrainMultimodal(unittest.TestCase):
 
         metrics = self._pipeline(builder).train_step(batch)
 
-        self.assertEqual(self.counter['n'], 2)          # 两行各一张图
-        self.assertEqual(metrics['loss/train'], metrics['loss/train'])   # 非 NaN
+        self.assertEqual(self.counter['n'], 2)          # one image per row
+        self.assertEqual(metrics['loss/train'], metrics['loss/train'])   # not NaN
 
     def test_pretrain_text_only_still_works(self):
-        '''默认 batch_builder（纯文本 (stage, inputs, labels)）不受影响。'''
+        '''The default batch_builder (pure text (stage, inputs, labels)) is unaffected.'''
         input_ids = torch.randint(8, self.tokenizer.vocab_size, (2, 12))
 
         pipe = self._pipeline(None)
@@ -213,7 +213,7 @@ class TestPretrainMultimodal(unittest.TestCase):
 
 
 class _StubStageDataset:
-    '''最小 SFT stage：__getitem__ 直接返回预批 batch dict。'''
+    '''A minimal SFT stage whose __getitem__ returns a pre-batched dict.'''
 
     def __init__(self, batch):
         self.batch = batch
@@ -226,7 +226,7 @@ class _StubStageDataset:
 
 
 class TestSFTMultimodal(unittest.TestCase):
-    '''pipeline.sft：模态字段透传 + 数据集占位符参数'''
+    '''pipeline.sft: modality fields and dataset placeholder parameters pass through'''
 
     def setUp(self):
         self.tokenizer = build_tokenizer()
@@ -248,7 +248,7 @@ class TestSFTMultimodal(unittest.TestCase):
 
         metrics = self._pipeline(batch).train_step(batch)
 
-        self.assertEqual(self.counter['n'], 2)          # 两行各一张图（修复前这里是 0）
+        self.assertEqual(self.counter['n'], 2)          # one image per row
         self.assertTrue(math.isfinite(metrics['loss/train']))
         self.assertGreaterEqual(metrics['loss/train'], 0.0)
         self.assertIsNotNone(self.model.token_emb.weight.grad)
@@ -267,10 +267,10 @@ class TestSFTMultimodal(unittest.TestCase):
         self.assertTrue(math.isfinite(metrics['loss/train']))
 
     def test_pad_positions_do_not_affect_earlier_logits(self):
-        '''右填充 + labels=-100：改 padding 区的 token 不影响前面位置的 logits。
+        '''Right padding + labels=-100: changing tokens in the padding region must not affect earlier logits.
 
-        （GDN 状态只向后传播、GQA 的 padding key 被 attention_mask 屏蔽，
-        所以右填充对 batch 内真实 token 的训练信号是安全的。）
+        (GDN state only propagates forward and GQA's padding keys are masked by attention_mask,
+        so right padding is safe for the training signal of the real tokens in the batch.)
         '''
         data = _make_batch(self.tokenizer.vocab_size, batch_size=1, seq_len=16)
         data['input_ids'][0, 10:] = 7
@@ -285,10 +285,10 @@ class TestSFTMultimodal(unittest.TestCase):
             second = self.model(**select_model_kwargs(self.model, perturbed)).logits
 
         self.assertTrue(torch.allclose(first[:, :10], second[:, :10], atol=1e-6))
-        self.assertEqual(self.counter['n'], 2)          # 两次都注入了模态
+        self.assertEqual(self.counter['n'], 2)          # both steps injected the modality
 
     def test_build_sft_stages_injects_model_patch_size(self):
-        '''build_sft_stages 把 patch_size 落到数据集 -> Session。'''
+        '''build_sft_stages passes patch_size down to the dataset -> Session.'''
         folder = _tmpdir(self, 'chord_sft_data_')
         with open(os.path.join(folder, 'rows.jsonl'), 'w', encoding='utf-8') as f:
             f.write('{"input": "hello", "content": "world"}\n')
@@ -319,7 +319,7 @@ class TestSFTMultimodal(unittest.TestCase):
         self.assertEqual(captured.get('audio_pool_stride'), 8)
 
     def test_custom_dataset_without_patch_size_still_builds(self):
-        '''自定义数据集没有这两个形参时不会被注入，不报 TypeError。'''
+        '''A custom dataset without these parameters gets nothing injected, so no TypeError.'''
 
         class _Tiny:
             def __init__(self, folder, tokenizer, pad_length, batch_size):

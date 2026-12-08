@@ -1,9 +1,9 @@
 '''
-Hyper-Connections（arXiv:2409.19606）测试。
+Tests for Hyper-Connections (arXiv:2409.19606).
 
-覆盖：expand/reduce、Eq.14 初始化、宽度/深度连接手算对拍、n=1 与普通残差逐位一致、
-初始化时 n 条流彼此相同且等于普通 block 输出、动态项的梯度、block 形状与 cache、
-GDN / GQA 的 prefill vs 逐 token decode，以及 MotifChord 端到端接线与默认关闭。
+Covered: expand/reduce, Eq.14 initialisation, hand-computed width/depth connection parity, bit-exact agreement of n=1 with a plain residual,
+identical streams at init matching a plain block's output, gradients of the dynamic term, block shapes and cache,
+GDN / GQA prefill vs token-by-token decode, plus the end-to-end MotifChord wiring and the default-off behaviour.
 '''
 import os
 import sys
@@ -71,7 +71,7 @@ def _hc_stack(layer_types, num_streams=3, dynamic=True):
 
 
 def _run_streams(blocks, x, caches=None):
-    '''x: [B, L, D] -> 展开成 streams -> 逐层跑 -> 返回最终 streams。'''
+    '''x: [B, L, D] -> expand into streams -> run the layers -> return the final streams.'''
     from codon.ops.hyper_connections import expand_streams as _expand
     streams = _expand(x, blocks[0].num_streams)
     if caches is None:
@@ -95,7 +95,7 @@ class TestHyperConnectionMath(unittest.TestCase):
         for n in (1, 2, 4):
             alpha = init_static_alpha(n, layer_index=3)
             self.assertEqual(tuple(alpha.shape), (n, n + 1))
-            # 第 0 列（A_m）是 e_{k mod n}，其余列（A_r）是单位阵
+            # Column 0 (A_m) is e_{k mod n} and the remaining columns (A_r) form the identity
             expected_am = torch.zeros(n)
             expected_am[3 % n] = 1.0
             self.assertTrue(torch.equal(alpha[:, 0], expected_am))
@@ -133,7 +133,7 @@ class TestHyperConnectionMath(unittest.TestCase):
 
 class TestHyperConnectionModule(unittest.TestCase):
     def test_forward_shape_and_stream_identity_at_init(self):
-        '''初始化时 a_r = I、β = 1、a_m 只读一条流 → 所有流保持相同。'''
+        '''At init a_r = I, beta = 1 and a_m reads a single stream -> every stream stays identical.'''
         torch.manual_seed(1)
         n = 3
         hc = HyperConnection(dim=D, num_streams=n, layer_index=1, dropout=0.0)
@@ -145,11 +145,11 @@ class TestHyperConnectionModule(unittest.TestCase):
         self.assertEqual(tuple(out.shape), (n, B, L, D))
         for s in range(1, n):
             self.assertTrue(torch.allclose(out[s], out[0], atol=1e-6))
-        # 每条流都是 h + 1·y（深度权重 β=1）
+        # Every stream is h + 1.y (depth weight beta=1)
         self.assertTrue(torch.allclose(out[0], streams[0] + branch_out, atol=1e-6))
 
     def test_dynamic_zero_init_is_noop(self):
-        '''动态参数零初始化 → tanh(0)=0，动态版与静态版逐位一致。'''
+        '''Zero-initialised dynamic params -> tanh(0)=0, so the dynamic and static variants are bit-exact.'''
         torch.manual_seed(2)
         n = 3
         static = HyperConnection(dim=D, num_streams=n, dynamic=False, dropout=0.0)
@@ -169,7 +169,7 @@ class TestHyperConnectionModule(unittest.TestCase):
         n = 3
         hc = HyperConnection(dim=D, num_streams=n, dynamic=True, dropout=0.0)
 
-        # 让动态项真的有贡献（默认零初始化时 dynamic_fn 的梯度会经过 tanh'(0)=1 但仍为 0 输出）
+        # Make the dynamic term actually contribute (with zero init its gradient passes through tanh'(0)=1 but the output is still 0)
         with torch.no_grad():
             hc.dynamic_alpha_fn.normal_(0.0, 0.5)
             hc.dynamic_beta_fn.normal_(0.0, 0.5)
@@ -183,8 +183,8 @@ class TestHyperConnectionModule(unittest.TestCase):
         for name in ('static_alpha', 'static_beta', 'dynamic_alpha_fn',
                      'dynamic_beta_fn', 'dynamic_alpha_scale', 'dynamic_beta_scale'):
             grad = getattr(hc, name).grad
-            self.assertIsNotNone(grad, f'{name} 应该有梯度')
-            self.assertTrue(torch.isfinite(grad).all(), f'{name} 的梯度应有限')
+            self.assertIsNotNone(grad, f'{name} should receive a gradient')
+            self.assertTrue(torch.isfinite(grad).all(), f'the gradient of {name} should be finite')
         self.assertIsNotNone(hc.norm.gamma.grad)
 
     def test_static_mode_has_no_dynamic_params(self):
@@ -217,7 +217,7 @@ class TestHyperConnectionModule(unittest.TestCase):
 
 class TestHyperConnectionBlock(unittest.TestCase):
     def test_n1_equals_plain_residual(self):
-        '''n=1 的静态 HC 与普通 Pre-Norm 残差逐位一致。'''
+        '''Static HC with n=1 is bit-exact with a plain Pre-Norm residual.'''
         torch.manual_seed(5)
         cfg = _cfg()
         inner = GDNDecoder(cfg)
@@ -236,7 +236,7 @@ class TestHyperConnectionBlock(unittest.TestCase):
         self.assertTrue(torch.allclose(plain, hc, atol=1e-6))
 
     def test_init_all_streams_equal_plain_block(self):
-        '''n>1 在初始化时流彼此相同，且每条流都等于普通 block 的输出（求和前）。'''
+        '''With n>1 the streams are identical at init and each equals the plain block's output before the sum.'''
         torch.manual_seed(6)
         cfg = _cfg()
         inner = GDNDecoder(cfg)
@@ -324,7 +324,7 @@ class TestHyperConnectionBlock(unittest.TestCase):
                         f'max diff {(prefill - stepwise).abs().max().item():.3e}')
 
     def test_streams_diverge_after_training_signal(self):
-        '''非零动态权重下，流之间应出现差异（初始化时期它们完全相同）。'''
+        '''With non-zero dynamic weights the streams must diverge (they are identical at init).'''
         torch.manual_seed(10)
         layers = _hc_stack(['gdn', 'gdn'], num_streams=4)
         for layer in layers:
@@ -339,12 +339,12 @@ class TestHyperConnectionBlock(unittest.TestCase):
             streams = _run_streams(layers, x)
 
         spread = (streams - streams[0:1]).abs().max().item()
-        self.assertGreater(spread, 1e-4, '动态 HC 应让各条残差流产生差异')
+        self.assertGreater(spread, 1e-4, 'dynamic HC should make the residual streams differ')
 
 
 class TestWrapperCompat(unittest.TestCase):
     def test_unwraps_delegating_wrapper(self):
-        '''`HybridDecoder` 是纯委托包装，应该被拆到真正持有 attn/ffn 的 block。'''
+        '''`HybridDecoder` is a pure delegation wrapper and should be unwrapped to the block that really holds attn/ffn.'''
         cfg = _cfg()
         hybrid = HybridDecoder(cfg, layer_type='gdn', idx=0)
         block = HyperConnectionBlock(inner=hybrid, dim=D, num_streams=2)
@@ -353,7 +353,7 @@ class TestWrapperCompat(unittest.TestCase):
         self.assertIs(block.attn, block.inner.attn)
 
     def test_checkpoint_keys_match_unwrapped_block(self):
-        '''包装只新增 hc_* 参数；branch 参数 key 与不包装时一致，旧 checkpoint 可加载。'''
+        '''The wrapper only adds hc_* parameters; branch parameter keys match the unwrapped version, so old checkpoints load.'''
         cfg = _cfg()
         plain = HybridDecoder(cfg, layer_type='gdn', idx=0)
         wrapped = HyperConnectionBlock(inner=HybridDecoder(cfg, layer_type='gdn', idx=0),
@@ -362,14 +362,14 @@ class TestWrapperCompat(unittest.TestCase):
         plain_keys = plain.state_dict()
         wrapped_keys = wrapped.state_dict()
         missing = [k for k in plain_keys if k not in wrapped_keys]
-        self.assertEqual(missing, [], f'包装后丢失的参数 key: {missing[:5]}')
+        self.assertEqual(missing, [], f'parameter keys lost after wrapping: {missing[:5]}')
         for key, value in plain_keys.items():
             self.assertEqual(tuple(wrapped_keys[key].shape), tuple(value.shape), key)
 
         extra = sorted(set(wrapped_keys) - set(plain_keys))
-        self.assertTrue(extra, '包装后应新增 hc_* 参数')
+        self.assertTrue(extra, 'wrapping should add hc_* parameters')
         for key in extra:
-            self.assertIn('hc_', key, f'意外的额外参数: {key}')
+            self.assertIn('hc_', key, f'unexpected extra parameter: {key}')
 
     def test_rejects_module_without_attn_norm(self):
         with self.assertRaises(AttributeError):

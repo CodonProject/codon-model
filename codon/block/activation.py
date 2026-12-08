@@ -29,7 +29,7 @@ def _safe_product(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return a * b
 
 
-# 2. 优化后的标准激活函数模块
+# 2. Optimised standard activation modules
 
 class SiLU(BasicModel):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -86,7 +86,7 @@ class SELU(BasicModel):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if is_exporting():
             return F.selu(x)
-        # SELU 是 Scale * ELU
+        # SELU is Scale * ELU
         scale = 1.0507009873554805
         alpha = 1.6732632423543085
         return _ELU.apply(x, alpha) * scale
@@ -118,7 +118,7 @@ class Mish(BasicModel):
         return _Mish.apply(x)
 
 
-# 3. 精度安全与推理优化函数 (Softmax & ONNX Fusion)
+# 3. Precision safety and inference optimisation helpers (Softmax & ONNX Fusion)
 
 class Softmax(BasicModel):
     def __init__(self, dim: int = -1):
@@ -272,7 +272,7 @@ class Threshold(BasicModel):
         return F.threshold(x, self.threshold, self.value)
 
 
-# 4. GLU 家族 & 之前编写的激活函数
+# 4. The GLU family & the activation functions written earlier
 
 class SwiGLU(BasicModel):
     def __init__(self, dim=-1):

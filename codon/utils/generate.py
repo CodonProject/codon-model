@@ -25,8 +25,8 @@ class ChatChunk:
         content (str): The decoded text fragment from the current step.
         is_cot (bool): Whether the current fragment belongs to the Chain of Thought (thinking process).
         cot_ended (bool): Whether the thinking process has just ended, typically used to trigger UI rendering logic like line breaks.
-        finish_reason (str, optional): 只在最后一块上给出：'stop'（正常结束；开了强制 JSON 时表示
-            JSON 已完整）或 'length'（token 预算用尽 / 没能产出完整 JSON，调用方应加大预算重试）。
+        finish_reason (str, optional): given only on the last chunk: 'stop' (finished normally; with forced JSON this means
+            the JSON is complete) or 'length' (token budget exhausted / incomplete JSON - the caller should raise the budget and retry).
     '''
     content: str
     is_cot: bool
@@ -60,39 +60,39 @@ def chat(
         tokenizer (PackedTokenizer): The tokenizer for encoding inputs and decoding outputs.
         device (torch.device): The device (CPU/CUDA) where the model computation is executed.
         messages (List[Dict[str, Any]]): A list of dialogue messages, where each message is a
-            dictionary containing 'role' and 'content'. `content` 可以是字符串，也可以是
-            codon.j2 风格的多模态列表：
+            dictionary containing 'role' and 'content'. `content` may be a string, or a
+            codon.j2 style multimodal list:
                 [{'type': 'text', 'text': ...},
-                 {'type': 'image', 'image': <tensor / 路径 / base64 / data URL / PIL / ndarray>},
-                 {'type': 'audio', 'audio': <mel 张量 / .npy / .pt / wav 波形>}]
-            OpenAI 风格的 `image_url` / `input_audio` item 同样接受，媒体载荷由
-            `codon.utils.media` 解码成张量；模型没有声明对应模态能力时抛
-            `codon.utils.media.UnsupportedModalityError`。
+                 {'type': 'image', 'image': <tensor / path / base64 / data URL / PIL / ndarray>},
+                 {'type': 'audio', 'audio': <mel tensor / .npy / .pt / wav waveform>}]
+            OpenAI style `image_url` / `input_audio` items are accepted too; media payloads are decoded into
+            tensors by `codon.utils.media`, and a model that has not declared the modality capability raises
+            `codon.utils.media.UnsupportedModalityError`.
         max_new_tokens (int): The maximum number of new tokens to generate. Defaults to 1024.
         temperature (float): Sampling temperature. Defaults to 0.3.
         top_k (Optional[int]): The number of highest probability vocabulary tokens to keep for top-k filtering. Defaults to None.
         top_p (Optional[float]): Nucleus filtering probability threshold. Defaults to None.
         enable_thinking (bool): Whether to open a [cot_start] section before the content. Defaults to True.
-            词表里没有「思考段结束」token 时会自动退化成不思考（直接从答案开头开始生成/约束）。
-        response_format (dict, optional): OpenAI 风格的强制 JSON 配置：
+            When the vocab has no "thinking segment end" token this degrades to no thinking (generation/constraints begin at the answer).
+        response_format (dict, optional): OpenAI style forced-JSON configuration:
             `{'type': 'json_object'}` / `{'type': 'json'}` / `{'type': 'json_array'}` /
-            `{'type': 'json_schema', 'json_schema': {'schema': {...}}}` / `{'type': 'text'}`。
-            开启后**只在答案段**（[cot_end] / <|thought_end|> 之后）生效：思考过程自由生成，
-            答案段被语法约束成合法 JSON（给定 schema 时还会约束键名 / 必填 / 类型 / enum）。
-            非法配置抛 ValueError / UnsupportedSchemaError。
-        patch_size (int, optional): 图像占位符展开用的 patch 尺寸。默认取模型的
-            `image_patch_size`（MotifChord / DINOv3 是 16），纯文本模型退回 12。
-        audio_pool_stride (int, optional): 音频占位符展开用的池化步长，默认取模型的
-            `audio_pool_stride`（MotifChord / Whisper Tiny + pool 8 是 8）。
-        num_mel_bins (int, optional): 波形转 mel 的维数，默认取模型的 `audio_num_mel_bins`（80）。
+            `{'type': 'json_schema', 'json_schema': {'schema': {...}}}` / `{'type': 'text'}`.
+            When enabled it applies to the **answer segment only** (after [cot_end] / <|thought_end|>): thinking is free,
+            while the answer segment is constrained to valid JSON (with a schema, key names / required / types / enum are constrained too).
+            Invalid configuration raises ValueError / UnsupportedSchemaError.
+        patch_size (int, optional): patch size used to expand image placeholders. Defaults to the model's
+            `image_patch_size` (16 for MotifChord / DINOv3); plain-text models fall back to 12.
+        audio_pool_stride (int, optional): pooling stride used to expand audio placeholders; defaults to the model's
+            `audio_pool_stride` (8 for MotifChord / Whisper Tiny + pool 8).
+        num_mel_bins (int, optional): mel dimension when converting waveforms; defaults to the model's `audio_num_mel_bins` (80).
 
     Notes:
-        特殊 token 一律按逻辑名经 `Session` 解析，因此 A1 词表（`[cot_end]` / `[im_end]`）与
-        A2 / chord 词表（`<|thought_end|>` / `<|tool_name_divider|>` / `<|im_end|>`）都适用。
-        强制 JSON 时工具调用、模态、分隔符等结构 token 都在约束词表之外，答案只可能是纯 JSON。
+        Special tokens are always resolved by logical name through `Session`, so both the A1 vocab (`[cot_end]` / `[im_end]`) and
+        the A2 / chord vocab (`<|thought_end|>` / `<|tool_name_divider|>` / `<|im_end|>`) work.
+        With forced JSON, structural tokens (tool calls, modalities, delimiters) are outside the constrained vocab, so the answer can only be plain JSON.
 
-        多模态只在 prefill 阶段注入（`x[b, *_patch_indices] = 模态特征`，序列长度不变），
-        decode 步只喂新 token；与 `CausalLanguageModel.forward` 的占位符约定一致。
+        Modalities are injected during prefill only (`x[b, *_patch_indices] = modality features`, sequence length unchanged);
+        decode steps are fed new tokens only, matching the placeholder convention of `CausalLanguageModel.forward`.
 
     Yields:
         ChatChunk: Generated text chunks containing content and Chain of Thought states.
@@ -105,7 +105,7 @@ def chat(
     audio_pool_stride = default_audio_stride if audio_pool_stride is None else int(audio_pool_stride)
     num_mel_bins = default_mel_bins if num_mel_bins is None else int(num_mel_bins)
 
-    # 媒体载荷 -> 张量；模型没声明能力时在这里就报错，而不是把 unk token 喂给模型。
+    # Media payloads -> tensors; a model without the declared capability raises here instead of feeding unk tokens to the model.
     messages = normalize_messages(
         messages,
         image_capab=capabilities['image'],
@@ -118,25 +118,25 @@ def chat(
         tokenizer,
         patch_size=patch_size,
         audio_pool_stride=audio_pool_stride,
-        # 逐帧视频（video + frames）复用图像塔，模板需要 video_capab 才会渲染帧
+        # Per-frame video (video + frames) reuses the image tower; the template needs video_capab to render frames
         video_capab=has_video_frames(messages),
     )
 
-    # 特殊 token 一律按 Session 的逻辑名解析：A1 词表是 [cot_end] / [im_end]，
-    # A2（codon/res 风格，如 chord.zip）是 <|thought_end|> / <|im_end|>，两种都能用。
+    # Special tokens are always resolved through Session's logical names: the A1 vocab uses [cot_end] / [im_end],
+    # while A2 (codon/res style, e.g. chord.zip) uses <|thought_end|> / <|im_end|>; both work.
     cot_start_id = session.token_id('cot_start')
     cot_end_id = session.token_id('cot_end')
     im_end_id = session.token_id('im_end')
     pad_id = session.token_id('pad')
     special_ids = session.special_ids()
 
-    if im_end_id is None:                      # 没有 im_end 的词表退回到配置里的 eos
+    if im_end_id is None:                      # a vocab without im_end falls back to the configured eos
         eos_name = tokenizer.token_eos
         im_end_id = tokenizer.token_to_id(eos_name) if eos_name else None
         if im_end_id is not None:
             special_ids.add(im_end_id)
 
-    # 词表里没有「思考段结束」token 时不存在可跳过的思考段：直接从答案开头就约束。
+    # A vocab without a "thinking segment end" token has no segment to skip: constrain from the start of the answer.
     thinking = bool(enable_thinking and cot_end_id is not None)
 
     session.add_messages(messages)
@@ -145,7 +145,7 @@ def chat(
     tensors = session.to_tensors(device=device, batch_dim=True)
     input_ids = tensors['input_ids']
 
-    # 只有真的带了模态才把模态关键字传给 forward：纯文本模型的 forward 可能不吃这些参数。
+    # Pass modality keywords to forward only when modalities are really present: a plain-text model's forward may not accept them.
     modal_kwargs: Dict[str, Any] = {}
     if len(tensors['images']) > 0:
         modal_kwargs['images'] = tensors['images']
@@ -153,7 +153,7 @@ def chat(
     if len(tensors['audios']) > 0:
         modal_kwargs['audios'] = tensors['audios']
         modal_kwargs['audio_patch_indices'] = tensors['audio_patch_indices']
-    # 连续向量模态（动作 / 本体感觉 / 触觉）：prefill 时就地写入占位符位置
+    # Continuous-vector modalities (action / proprioception / tactile): written in place at prefill
     for name in ('action', 'proprio', 'tactile'):
         items = tensors[f'{name}s']
         if len(items) > 0:
@@ -168,8 +168,15 @@ def chat(
     kv_cache.to(device)
 
     generated = input_ids.clone()
+    # Pre-allocate the output buffer: it is only needed to look back for the repetition penalty, and per-token `torch.cat` would copy the whole
+    # history repeatedly (O(T^2)), visibly hurting long-reply throughput. Here we allocate once and write one column per step.
+    prompt_len = generated.shape[1]
+    capacity = prompt_len + max(1, int(max_new_tokens))
+    buffer = generated.new_empty((generated.shape[0], capacity))
+    buffer[:, :prompt_len] = generated
+    filled = prompt_len
 
-    # 强制 JSON：约束对象只在答案段绑定到采样器上，思考段保持自由生成。
+    # Forced JSON: the constraint object is bound to the sampler during the answer segment only; thinking stays free.
     constraint = constraint_from_response_format(
         tokenizer, response_format, eos_token_id=im_end_id
     )
@@ -178,7 +185,7 @@ def chat(
     cot_ended = False
 
     with torch.no_grad():
-        # Prefill（多模态在这里注入）
+        # Prefill (modalities are injected here)
         outputs = model.forward(
             input_ids=input_ids,
             start_pos=0,
@@ -189,8 +196,9 @@ def chat(
         logits = outputs.logits[:, -1, :]
         
         sampler.constraint = constraint if (constraint is not None and not is_cot) else None
-        next_token = sampler(logits, input_ids=generated)
-        generated = torch.cat([generated, next_token], dim=-1)
+        next_token = sampler(logits, input_ids=buffer[:, :filled])
+        buffer[:, filled:filled + 1] = next_token
+        filled += 1
         
         if outputs.past_key_values is not None:
             kv_cache = outputs.past_key_values
@@ -212,7 +220,7 @@ def chat(
                 cot_ended = True
                 token_str = ''
             elif token_val in special_ids:
-                token_str = ''                       # 结构 token（工具/模态/分隔符）不算正文
+                token_str = ''                       # structural tokens (tool / modality / delimiters) are not body text
             else:
                 token_str = tokenizer.decode([token_val], skip_special_tokens=True)
 
@@ -235,10 +243,11 @@ def chat(
                 kv_cache = outputs.past_key_values
 
             sampler.constraint = constraint if (constraint is not None and not is_cot) else None
-            next_token = sampler(outputs.logits[:, -1, :], input_ids=generated)
-            generated = torch.cat([generated, next_token], dim=-1)
+            next_token = sampler(outputs.logits[:, -1, :], input_ids=buffer[:, :filled])
+            buffer[:, filled:filled + 1] = next_token
+            filled += 1
 
-    # 最后一块只带结束原因：强制 JSON 时 'stop' 表示文档已完整，'length' 表示被预算截断。
+    # The last chunk carries only the finish reason: with forced JSON 'stop' means the document is complete, 'length' means it was truncated by the budget.
     complete = stopped and (constraint is None or constraint.is_complete)
     yield ChatChunk(content='', is_cot=False, cot_ended=False,
                     finish_reason='stop' if complete else 'length')

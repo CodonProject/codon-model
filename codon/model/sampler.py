@@ -4,27 +4,70 @@ if TYPE_CHECKING:
     from codon.model.grammar import JSONConstraint
 
 
+def apply_repetition_penalty(
+    logits: torch.Tensor,
+    input_ids: torch.Tensor,
+    penalty: float,
+) -> torch.Tensor:
+    '''
+    Applies a repetition penalty to tokens that have already appeared (vectorised implementation).
+
+    Semantically identical to the element-wise version: when ``logits > 0`` divide by ``penalty``, otherwise multiply by
+    ``penalty`` (0 stays 0). The real speed-up comes from building the
+    ``[batch, vocab]`` hit mask with a single ``scatter_``, avoiding a GPU->CPU sync and scalar read/write per token.
+
+    Args:
+        logits (torch.Tensor): scores of shape ``[batch, vocab]``.
+        input_ids (torch.Tensor): history tokens of shape ``[batch, seq]``.
+        penalty (float): penalty factor (> 1 suppresses repetition).
+
+    Returns:
+        torch.Tensor: a penalised copy (the input is not modified).
+    '''
+    if penalty == 1.0:
+        return logits
+    if logits.dim() == 2 and input_ids.dim() == 2:
+        vocab = logits.size(-1)
+        ids = input_ids.to(device=logits.device, dtype=torch.long)
+        hits = torch.zeros(logits.shape, dtype=torch.bool, device=logits.device)
+        hits.scatter_(1, ids.clamp(min=0, max=vocab - 1), True)
+        # Equivalent to the element-wise version: positives are divided by the penalty, negatives multiplied by it (0 stays 0).
+        factor = torch.where(logits >= 0, 1.0 / penalty, penalty)
+        return torch.where(hits, logits * factor, logits)
+
+    # Non-2D inputs fall back to the element-wise implementation (historical behaviour).
+    out = logits.clone()
+    for i in range(out.shape[0]):
+        for token_id in torch.unique(input_ids[i]):
+            val = out[i, token_id]
+            if val > 0:
+                out[i, token_id] = val / penalty
+            else:
+                out[i, token_id] = val * penalty
+    return out
+
+
 class Sampler:
     '''
-    采样器：重复惩罚 + 温度 + top-k / top-p 截断，外加可选的「语法约束采样」。
+    Sampler: repetition penalty + temperature + top-k / top-p truncation, plus optional grammar-constrained sampling.
 
-    ## 语法约束（强制 JSON）
+    ## Grammar constraint (forced JSON)
 
-    `constraint` 是一个逐步约束解码的对象，需要提供三个方法：
+    `constraint` is an object that constrains decoding step by step; it must provide three methods:
 
-        mask_logits(logits)   -> Tensor     把该步不允许的 token 置为 -inf
-        apply_forcing(tokens) -> Tensor     结果已完整时把该行 token 强制换成 eos
-        advance(tokens)       -> None       记录本步采样的 token 并推进状态
+        mask_logits(logits)   -> Tensor     set the tokens not allowed at this step to -inf
+        apply_forcing(tokens) -> Tensor     force that row's token to eos once the result is complete
+        advance(tokens)       -> None       record the token sampled at this step and advance the state
 
-    `codon.model.grammar.JSONConstraint` 就是这种对象（强制 JSON / JSON Schema）。
-    约束在 top-k / top-p / softmax 之前生效，所以被禁掉的 token 不可能被采样到。
+    `codon.model.grammar.JSONConstraint` is such an object (forced JSON / JSON Schema).
+    The constraint takes effect before top-k / top-p / softmax, so forbidden tokens can never be sampled.
 
     Attributes:
-        temperature (float): 采样温度。
-        top_k (Optional[int]): top-k 截断。
-        top_p (Optional[float]): nucleus 截断。
-        repetition_penalty (float): 重复惩罚系数，1.0 表示关闭。
-        constraint (Optional[JSONConstraint]): 语法约束；None 表示自由采样。
+        temperature (float): sampling temperature.
+        top_k (Optional[int]): top-k truncation.
+        top_p (Optional[float]): nucleus truncation.
+        repetition_penalty (float): repetition penalty factor; 1.0 disables it.
+        constraint (Optional[JSONConstraint]): grammar constraint; None means free sampling.
     '''
 
     def __init__(
@@ -47,14 +90,14 @@ class Sampler:
         eos_token_id: Optional[int] = None,
     ) -> 'Sampler':
         '''
-        返回一个绑定了语法约束的采样器副本（不修改自身）。
+        Return a copy of the sampler bound to a grammar constraint (self is not modified).
 
         Args:
-            constraint (JSONConstraint, optional): 约束对象；None 表示解绑。
-            eos_token_id (int, optional): 覆盖约束里的强制结束 token。
+            constraint (JSONConstraint, optional): constraint object; None unbinds it.
+            eos_token_id (int, optional): overrides the forced end token of the constraint.
 
         Returns:
-            Sampler: 绑定了约束的新采样器。
+            Sampler: a new sampler bound to the constraint.
         '''
         bound = copy.copy(self)
         bound.constraint = constraint
@@ -70,22 +113,17 @@ class Sampler:
             input_ids (torch.Tensor, optional): token ids [batch_size, seq_len]
         '''
         # 0. Repetition Penalty
+        # Vectorised implementation: the old one read and wrote single scalars per sample and per token, syncing GPU->CPU once per token,
+        # which took close to 2 seconds per call when decoding long contexts (history 2048, batch 8). Now it is a single table-wide `where`.
         if self.repetition_penalty != 1.0 and input_ids is not None:
-            for i in range(logits.shape[0]):
-                unique_tokens = torch.unique(input_ids[i])
-                for token_id in unique_tokens:
-                    val = logits[i, token_id]
-                    if val > 0:
-                        logits[i, token_id] = val / self.repetition_penalty
-                    else:
-                        logits[i, token_id] = val * self.repetition_penalty
+            logits = apply_repetition_penalty(logits, input_ids, self.repetition_penalty)
 
         # 1. Temperature
         if self.temperature != 1.0:
             temp = max(self.temperature, 1e-5)
             logits = logits / temp
 
-        # 2. Grammar constraint（必须在 top-k / top-p / softmax 之前）
+        # 2. Grammar constraint (must come before top-k / top-p / softmax)
         if self.constraint is not None:
             logits = self.constraint.mask_logits(logits)
 
@@ -111,7 +149,7 @@ class Sampler:
         probs = F.softmax(logits, dim=-1)
         next_token = torch.multinomial(probs, num_samples=1)
 
-        # 5. 结果已完整 -> 强制 eos；并推进约束状态
+        # 5. Complete result -> force eos; and advance the constraint state
         if self.constraint is not None:
             next_token = self.constraint.apply_forcing(next_token)
             self.constraint.advance(next_token)

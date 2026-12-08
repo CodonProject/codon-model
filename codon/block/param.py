@@ -9,17 +9,17 @@ def _constrain(raw: torch.Tensor, low: torch.Tensor, high: torch.Tensor):
 
 def _check_bound(bound):
     if not isinstance(bound, (tuple, list)) or len(bound) != 2:
-        raise TypeError("bound 必须是 (float, float) 形式的元组或列表")
+        raise TypeError("bound must be a tuple or list of the form (float, float)")
     low, high = float(bound[0]), float(bound[1])
     if not (low < high):
-        raise ValueError("low 必须严格小于 high")
+        raise ValueError("low must be strictly less than high")
     return low, high
 
 class BoundedTensor(torch.Tensor):
     @staticmethod
     def __new__(cls, raw, low, high):
         if low >= high:
-            raise ValueError('low 必须严格小于 high')
+            raise ValueError('low must be strictly less than high')
         return _constrain(raw, low, high).as_subclass(cls)
 
     def __init__(self, raw, low, high):

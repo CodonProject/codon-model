@@ -1,12 +1,12 @@
 '''
-真实词表上的强制 JSON 采样冒烟测试（需要联网，从 ModelScope / HuggingFace 拉 motif.vocab）。
+Smoke test of forced-JSON sampling on a real vocab (needs network; pulls motif.vocab from ModelScope / HuggingFace).
 
     python test/test_json_real_vocab.py
 
-检查三件事：
-1. 真实词表的提取/过滤是否正确（无替换字符、无特殊 token）；
-2. 剪枝结果与「逐 token 全量校验」完全一致；
-3. 随机 logits 下仍能产出合法 JSON（并统计每一步筛选耗时）。
+Checks three things:
+1. the real vocab is extracted/filtered correctly (no replacement chars, no special tokens);
+2. the pruned result matches the full token-by-token validation exactly;
+3. random logits still yield legal JSON (and each filtering step's time is measured).
 '''
 
 import os
@@ -81,7 +81,7 @@ def main() -> int:
     assert escape_id not in vocab.texts, 'safe escape token must be filtered out'
     print('[*] filtering check: ok')
 
-    # ---- 剪枝 vs 逐 token 全量校验 ----
+    # ---- pruning vs full token-by-token validation ----
     eos_id = tokenizer.token_to_id('[im_end]')
     for spec, texts in [
         (constraint_from_response_format(tokenizer, {'type': 'json_object'}, eos_token_id=eos_id),
@@ -102,9 +102,9 @@ def main() -> int:
             )
     print('[*] exactness check: ok (pruned set == full scan)')
 
-    # ---- 随机 logits 下的强制 JSON + 耗时 ----
-    # 真实词表里 99% 的 token 都是「纯文字」，纯随机游走会一直写在字符串里不闭合，
-    # 所以这里给收尾字符（" } ]）加一点偏置，让随机游走能走完整个语法。
+    # ---- forced JSON with random logits + timing ----
+    # 99% of a real vocab is plain text, so a pure random walk stays inside a string and never closes;
+    # so closing characters (", }, ]) are biased up a little to let the walk finish the whole grammar.
     closers = [
         token_id for token_id, text in vocab.texts.items()
         if text in ('"', '}', ']')
@@ -139,7 +139,7 @@ def main() -> int:
             text = ''.join(pieces)
             if constraint.is_complete:
                 completed_runs += 1
-                value = json.loads(text)               # 必须能解析
+                value = json.loads(text)               # must parse
                 if schema is not None:
                     assert isinstance(value, dict) and 'title' in value and 'meta' in value, value
                     assert value['meta'].get('ok') in (True, False), value

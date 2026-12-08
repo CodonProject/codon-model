@@ -1,27 +1,27 @@
 '''
-decode（逐 token）前向的 CUDA Graph 封装。
+CUDA Graph wrapper for the decode (token-by-token) forward pass.
 
-为什么需要：L=1 时一个 KDA 子层 eager 约 1.56 ms，而其中真正的 FLOPs 只有几微秒
-——93% 以上是 kernel launch / python 派发。实测同一个子层 capture 成 CUDA Graph 后
-每步 0.10 ms（**15.5×**）。
+Why it is needed: at L=1 an eager KDA sublayer takes ~1.56 ms, while the actual FLOPs are only a few microseconds
+-- over 93% is kernel launch / python dispatch. Measured: capturing the same sublayer as a CUDA Graph
+brings it to 0.10 ms per step (**15.5x**).
 
-能进 graph 的前提（缺一不可）：
+Preconditions for entering a graph (all required):
 
-1. **cache 定形**：KDA/GDN 的递归状态（`state` + `conv_state`）本来就是定长张量；
-   GQA/KV 缓存必须先用 `KVLayerCache.enable_static_window()` 切成固定窗口
-   （`k/v` 返回整段容量视图，无效位置由加法掩码屏蔽）；
-2. **前向里没有 D2H 同步、没有数据相关形状**：MoE 的 decode 路径已改成定形派发
-   （`MoE._routed_forward_single`，无 `argsort`/`bincount`/`.tolist()`）；
-3. **只在推理用**：capture 时权重被冻结，训练请走 eager。
+1. **Fixed-shape caches**: the KDA/GDN recurrent state (`state` + `conv_state`) is a fixed-size tensor to begin with;
+   the GQA/KV cache must first be cut into a fixed window with `KVLayerCache.enable_static_window()`
+   (`k/v` then return views of the whole capacity, with invalid positions masked by an additive mask);
+2. **No D2H sync and no data-dependent shapes inside the forward**: the MoE decode path now uses fixed-shape dispatch
+   (`MoE._routed_forward_single`, no `argsort`/`bincount`/`.tolist()`);
+3. **Inference only**: weights are frozen during capture; training should stay eager.
 
-用法::
+Usage::
 
     caches = model.alloc_cache()
     graph = DecodeGraph(model, caches)
-    graph.prefill(prompt_hidden_states)              # eager，正常 prefill
+    graph.prefill(prompt_hidden_states)              # eager, normal prefill
     for pos in range(prompt_len, prompt_len + n):
-        ref = model(hidden_states=x_t, past_key_values=caches, embedding_start=pos)  # 不要这样用
-        out = graph.step(x_t, start_pos=pos)                                        # 用这个
+        ref = model(hidden_states=x_t, past_key_values=caches, embedding_start=pos)  # do not do this
+        out = graph.step(x_t, start_pos=pos)                                        # use this instead
 '''
 from copy import deepcopy
 from typing import Any, Dict, List, Optional, Tuple
@@ -30,7 +30,7 @@ import torch
 
 
 def _tensor_slots(cache: Any):
-    '''列出 cache 对象里可直接 clone/copy_ 的张量槽位（含 list/tuple 元素）。'''
+    '''List the tensor slots of a cache object that can be directly cloned/copy_'d (including list/tuple elements).'''
     slots = []
     for name, value in vars(cache).items():
         if isinstance(value, torch.Tensor):
@@ -61,18 +61,18 @@ def _restore(snap) -> None:
 
 class DecodeGraph:
     '''
-    按 `(起始位置, 输入形状)` 惰性 capture 的单 token 前向图。
+    Single-token forward graph that is lazily captured per `(start position, input shape)`.
 
     Args:
-        model: 带 KV cache 的模型（`HyperStack` 等），签名需接受
-            `hidden_states` / `past_key_values` / `embedding_start`。
-        caches: 与 `model.alloc_cache()` 同形状的 cache 列表；`KVLayerCache`
-            需要先 `enable_static_window()`。
-        warmup: capture 前的预热次数（让分配器把块准备好）。
+        model: a model with a KV cache (`HyperStack` etc.); its signature must accept
+            `hidden_states` / `past_key_values` / `embedding_start`.
+        caches: cache list of the same shape as `model.alloc_cache()`; `KVLayerCache`
+            needs `enable_static_window()` first.
+        warmup: number of warm-up runs before capture (lets the allocator prepare its blocks).
 
     Notes:
-        capture 前的若干次预热会推进 cache 状态，因此建图时会对 cache 做快照、
-        建图后用 `copy_` 原地还原（保持张量对象身份，图里引用的是同一批缓冲）。
+        The warm-up runs before capture advance the cache state, so building the graph snapshots the cache and
+        restores it in place with `copy_` afterwards (keeping the tensor identities, because the graph references the same buffers).
     '''
 
     def __init__(
@@ -88,12 +88,12 @@ class DecodeGraph:
         self._graphs: Dict[Tuple[int, Tuple[int, ...]], torch.cuda.CUDAGraph] = {}
         self._inputs: Dict[Tuple[int, Tuple[int, ...]], torch.Tensor] = {}
         self._outputs: Dict[Tuple[int, Tuple[int, ...]], Any] = {}
-        # 每位置一张图；共享同一 pool 时所有图复用同一段显存，显存不随图数线性增长。
+        # One graph per position; with a shared pool every graph reuses the same memory, so memory does not grow linearly with the number of graphs.
         self._pool = torch.cuda.graph_pool_handle() if share_pool else None
         self._prepare_static_buffers()
 
     def _prepare_static_buffers(self) -> None:
-        '''在 capture 之前把静态掩码等惰性缓冲建好（图内的分配会进 graph pool）。'''
+        '''Build lazy buffers such as the static mask before capture (allocations inside the graph go to the graph pool).'''
         for block in self.caches:
             for cache in block:
                 if getattr(cache, 'is_static', False):
@@ -101,7 +101,7 @@ class DecodeGraph:
                     if mask_fn is not None and int(getattr(cache, 'capacity', 0)) > 0:
                         mask_fn()
 
-    # ---- cache 位置 ----
+    # ---- cache position ----
     def _set_position(self, start_pos: int) -> None:
         for block in self.caches:
             for cache in block:
@@ -116,7 +116,7 @@ class DecodeGraph:
             embedding_start=start_pos,
         )
 
-    # ---- 建图 ----
+    # ---- graph construction ----
     @torch.no_grad()
     def _capture(self, key, hidden_states: torch.Tensor, start_pos: int) -> None:
         self._set_position(start_pos)
@@ -130,16 +130,16 @@ class DecodeGraph:
                 self._run(x, start_pos)
         torch.cuda.current_stream().wait_stream(stream)
 
-        # 预热把 cache 推进了 warmup 步；建图必须从目标状态开始，否则图里读的是预热后的
-        # 状态（写死的写入偏移也会错）。
+        # Warm-up advanced the cache by warmup steps; graph construction must start from the target state, otherwise the graph reads the
+        # after-warm-up state (and the hard-coded write offsets would be wrong too).
         self._set_position(start_pos)
         _restore(snap)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, pool=self._pool):
             out = self._run(x, start_pos)
 
-        # 建图期间正常执行了一次前向，写出的新张量成了 cache 的新属性；回滚它们，
-        # 让 replay 从目标状态重新算一遍（图里引用的是同一批缓冲地址）。
+        # Construction runs the forward once for real, and the new tensors it writes become new attributes of the cache; roll them back so
+        # that replay recomputes from the target state (the graph references the same buffer addresses).
         _restore(snap)
         self._set_position(start_pos)
         graph.replay()
@@ -148,10 +148,10 @@ class DecodeGraph:
         self._inputs[key] = x
         self._outputs[key] = out
 
-    # ---- 对外 ----
+    # ---- public API ----
     @torch.no_grad()
     def step(self, hidden_states: torch.Tensor, start_pos: int):
-        '''执行一步 decode（首次遇到该位置时建图），返回该步输出。'''
+        '''Run one decode step (captures the graph on first encounter of this position), returning this step's output.'''
         key = (int(start_pos), tuple(hidden_states.shape))
         self._set_position(start_pos)
         if key not in self._graphs:

@@ -47,11 +47,11 @@ class SerializationMixin:
         return self
 
     def save_pretrained(self: TModule, path: str, **kwargs) -> TModule:
-        '''HF 风格别名：导出全量（含 backbone）权重到 path。LoRA 训练后用 merge 全量或改用 save_lora。'''
+        '''HF style alias: export the full (backbone included) weights to path. After LoRA training, merge into the full weights or use save_lora instead.'''
         return self.save(path, **kwargs)
 
     def load_pretrained(self: TModule, path: str, strict: bool = False) -> TModule:
-        '''HF 风格别名：从全量权重加载。'''
+        '''HF style alias: load from the full weights.'''
         return self.load(path, strict=strict)
 
     def save(

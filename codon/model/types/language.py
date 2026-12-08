@@ -8,13 +8,13 @@ if TYPE_CHECKING:
     from codon.model.grammar import JSONConstraint
 
 
-#: 音频能力允许声明的子类型（canonical 值）：
-#:   'speech'  -> 说话声（人声 / 语音）
-#:   'music'   -> 音乐
-#:   'general' -> 通用（不区分内容，覆盖上面两类）
+#: Allowed audio sub-types for a model declaring audio capability (canonical values):
+#:   'speech'  -> speech (human voice / spoken language)
+#:   'music'   -> music
+#:   'general' -> general (ignores content, covers both above)
 AUDIO_SUBTYPES: Tuple[str, ...] = ('speech', 'music', 'general')
 
-#: 子类型别名 -> canonical 值；便于配置里直接写中文（说话声 / 音乐 / 通用）。
+#: sub-type alias -> canonical value; configs may also write the Chinese aliases directly.
 _AUDIO_SUBTYPE_ALIASES: Dict[str, str] = {
     'speech': 'speech', 'voice': 'speech', '说话声': 'speech', '语音': 'speech',
     'music': 'music', '音乐': 'music',
@@ -23,11 +23,11 @@ _AUDIO_SUBTYPE_ALIASES: Dict[str, str] = {
 
 
 def normalize_audio_subtypes(subtypes: Union[str, Iterable[str], None]) -> Tuple[str, ...]:
-    '''把声明的音频子类型规整成去重、按 `AUDIO_SUBTYPES` 顺序排列的 tuple。
+    '''Normalise a declared audio sub-type into a deduplicated tuple ordered like AUDIO_SUBTYPES.
 
-    接受单个字符串（`'speech'`）或任意字符串可迭代（`['音乐', 'speech']`），
-    `None` / 空集返回 `()`。声明中含 'general'（通用）时收敛为 `('general',)`，
-    因为它已经覆盖其余子类型。未知子类型抛 ValueError。
+    Accepts a single string (`'speech'`) or any iterable of strings (`['music', 'speech']`),
+    while `None` / an empty set returns `()`. A declaration containing 'general' collapses to
+    `('general',)` because it already covers the remaining sub-types. Unknown sub-types raise ValueError.
     '''
     if subtypes is None:
         return ()
@@ -83,19 +83,19 @@ class CausalLanguageModelOutput:
 @dataclass
 class ModelMeta:
     '''
-    模型能力元信息（capability flags），用于对外声明这个 CausalLanguageModel 支持什么。
+    Capability metadata for the model, declaring what this CausalLanguageModel supports.
 
-    默认全部 False：一个未声明的子类会被当成「纯文本、无思考、无工具、无音频」的基础模型，
-    下游（服务层、chat 管线、评测）可以据此决定是否启用对应能力，而不是靠猜。
+    Everything defaults to False: a subclass that declares nothing is treated as a plain-text base model
+    (no thinking, no tools, no audio), and downstream layers (service, chat pipeline, eval) read these flags instead of guessing.
 
     Attributes:
-        supports_image (bool): 是否支持图片输入（多模态）。
-        supports_thinking (bool): 是否支持思考（CoT / reasoning 段落）。
-        supports_tool (bool): 是否支持工具调用（function calling）。
-        supports_audio (bool): 是否支持音频（多模态）。
-        audio_subtypes (Tuple[str, ...]): 音频子类型，可选值见 `AUDIO_SUBTYPES`：
-            'speech'（说话声）/ 'music'（音乐）/ 'general'（通用）。不开启音频时为 ()；
-            开启音频但未指定子类型时按 ('general',) 处理；'general' 覆盖其余子类型。
+        supports_image (bool): whether image input is supported (multimodal).
+        supports_thinking (bool): whether thinking (CoT / reasoning segments) is supported.
+        supports_tool (bool): whether tool calling (function calling) is supported.
+        supports_audio (bool): whether audio input is supported (multimodal).
+        audio_subtypes (Tuple[str, ...]): audio sub-types, see `AUDIO_SUBTYPES`:
+            'speech' / 'music' / 'general'. Empty (`()`) when audio is off;
+            Audio enabled without explicit sub-types is treated as ('general',); 'general' covers the other sub-types.
     '''
     supports_image: bool = False
     supports_thinking: bool = False
@@ -106,15 +106,15 @@ class ModelMeta:
     def __post_init__(self) -> None:
         self.audio_subtypes = normalize_audio_subtypes(self.audio_subtypes)
         if not self.supports_audio:
-            # 「不支持音频」优先：未开启 supports_audio 时子类型一律清空，
-            # 既不会出现自相矛盾的 meta，也让子类用 supports_audio = False 就能单独关掉音频。
+            # "no audio support" wins: when supports_audio is off the sub-types are cleared,
+            # so meta never contradicts itself and a subclass can disable audio with supports_audio = False alone.
             self.audio_subtypes = ()
         elif not self.audio_subtypes:
-            # 只声明 supports_audio = True 时按「通用」处理。
+            # Declaring only supports_audio = True is treated as "general".
             self.audio_subtypes = ('general',)
 
     def to_dict(self) -> Dict[str, Any]:
-        '''展开为普通 dict，便于写入 API 响应。'''
+        '''Expand to a plain dict, handy for writing API responses.'''
         return {
             'supports_image': self.supports_image,
             'supports_thinking': self.supports_thinking,
@@ -124,9 +124,9 @@ class ModelMeta:
         }
 
     def supports_audio_subtype(self, subtype: str) -> bool:
-        '''是否支持给定音频子类型：'speech' / 'music' / 'general'（也接受中文别名）。
+        '''Whether the given audio sub-type is supported: 'speech' / 'music' / 'general' (Chinese aliases accepted too).
 
-        声明了 'general'（通用）即视为覆盖 'speech' / 'music'。
+        Declaring 'general' counts as covering 'speech' / 'music'.
         '''
         if not self.supports_audio:
             return False
@@ -136,8 +136,8 @@ class ModelMeta:
         return 'general' in self.audio_subtypes or resolved[0] in self.audio_subtypes
 
 
-#: ModelMeta 里所有布尔能力开关：子类可用同名类属性声明（如 `supports_audio = True`）。
-#: 由默认值类型推导，新增 bool 能力时无需再改 `_sync_meta`。
+#: All boolean capability flags on ModelMeta: subclasses declare them as class attributes (e.g. `supports_audio = True`).
+#: Derived from the default value types, so adding a bool capability needs no `_sync_meta` change.
 _BOOL_FIELDS: Tuple[str, ...] = tuple(
     name
     for name, field_info in ModelMeta.__dataclass_fields__.items()
@@ -147,48 +147,48 @@ _BOOL_FIELDS: Tuple[str, ...] = tuple(
 
 class CausalLanguageModel(BasicModel):
     '''
-    Causal 语言模型基类，提供优化的自回归生成管线（generate / compute_perplexity）。
+    Base class for causal language models, providing the optimised autoregressive generation pipeline (generate / compute_perplexity).
 
-    ## 能力元信息（meta）
+    ## Capability metadata (meta)
 
-    子类通过类属性声明自身能力，默认全部 False：
+    Subclasses declare their own capabilities as class attributes; everything defaults to False:
 
         class MotifA1(CausalLanguageModel):
-            supports_thinking = True          # 也可以整体覆写 meta = ModelMeta(...)
+            supports_thinking = True          # or override meta = ModelMeta(...) as a whole
 
         class WhistleA1(CausalLanguageModel):
-            supports_audio = True             # 音频能力（多模态）
-            audio_subtypes = ('speech',)      # 可选子类型：说话声 / 音乐 / 通用
+            supports_audio = True             # audio capability (multimodal)
+            audio_subtypes = ('speech',)      # optional sub-types; see AUDIO_SUBTYPES below
 
-    也可在实例上读取：`model.meta` / `model.supports_thinking` / `model.supports('image')` /
-    `model.supports_audio` / `model.audio_subtypes` / `model.supports_audio_subtype('music')`。
+    Also readable per instance: `model.meta` / `model.supports_thinking` / `model.supports('image')` /
+    `model.supports_audio` / `model.audio_subtypes` / `model.supports_audio_subtype('music')`.
 
-    ## 音频子类型（audio_subtypes）
+    ## Audio sub-types (audio_subtypes)
 
-    `audio_subtypes` 只在 `supports_audio = True` 时有意义，可写单个字符串或字符串集合，
-    取值（含中文别名）为 'speech' / 说话声、'music' / 音乐、'general' / 通用：
+    `audio_subtypes` only matters when `supports_audio = True`; it accepts a single string or a collection of strings,
+    with values (Chinese aliases accepted) 'speech', 'music' and 'general':
 
-        supports_audio = True                       # -> ('general',) 默认通用
+        supports_audio = True                       # -> ('general',) by default
         supports_audio = True; audio_subtypes = 'music'        # -> ('music',)
         supports_audio = True; audio_subtypes = ('speech', 'music')   # -> ('speech', 'music')
-        supports_audio = False                      # -> ()，子类型被清空（关掉音频即忽略子类型）
+        supports_audio = False                      # -> (), sub-types cleared (disabling audio drops them)
 
-    未声明 `supports_audio` 的子类 audio_subtypes 恒为 ()，'general' 覆盖其余子类型。
+    For subclasses that do not declare `supports_audio`, audio_subtypes is always (); 'general' covers the rest.
 
-    ## forward 契约（子类必须遵守）
+    ## forward contract (subclasses must honour it)
 
-    `generate()` 会以关键字方式调用子类的 `forward`：
+    `generate()` calls the subclass `forward` with keyword arguments:
 
         outputs = self.forward(input_ids=..., start_pos=..., past_key_values=...)
 
-    因此任何 CausalLanguageModel 子类的 `forward` **必须以 `input_ids` 为第一参数**，
-    并接受 `start_pos` 与 `past_key_values` 关键字，返回 `CausalLanguageModelOutput`
-    （含 `logits`，形状 [batch, seq, vocab]）。本类在子类定义时即校验该约定，
-    签名不含 `input_ids`（或没有 `**kwargs` 兜底）的子类会在 import 时直接报错，
-    而不是等到 generate 运行到一半才暴露。
+    so the `forward` of any CausalLanguageModel subclass **must take `input_ids` as its first argument**
+    and accept `start_pos` and `past_key_values` as keyword arguments, returning CausalLanguageModelOutput
+    (with `logits` shaped [batch, seq, vocab]). This class validates that contract at subclass creation:
+    a subclass whose signature has no `input_ids` (and no `**kwargs` fallback) fails at import time,
+    instead of surfacing halfway through a generate() call.
     '''
 
-    # 能力元信息默认值；子类可用 `supports_xxx = True` 或整体覆写 `meta` 覆盖。
+    # Capability metadata defaults; subclasses can override via `supports_xxx = True` or a whole `meta`.
     meta: ModelMeta = ModelMeta()
 
     def __init_subclass__(cls, **kwargs):
@@ -198,10 +198,10 @@ class CausalLanguageModel(BasicModel):
 
     @classmethod
     def _sync_meta(cls) -> None:
-        '''把子类声明的能力标记（`supports_*` / `audio_subtypes`）合并进 `meta`。
+        '''Merge the capabilities declared by the subclass (`supports_*` / `audio_subtypes`) into `meta`.
 
-        未覆写任何标记时直接复用父类实例（无额外开销）；一旦覆写就新建 ModelMeta，
-        避免修改父类共享的可变对象。
+        When nothing is overridden the parent instance is reused (no extra cost); otherwise a new ModelMeta is built
+        so the shared mutable parent object is never mutated.
         '''
         declared = getattr(cls, 'meta', None)
         if declared is not None and not isinstance(declared, ModelMeta):
@@ -231,19 +231,19 @@ class CausalLanguageModel(BasicModel):
         elif declared is None:
             cls.meta = ModelMeta()
 
-        # 让类属性与规范化后的 meta 保持一致（'music' -> ('music',)），
-        # 这样实例上读 `model.audio_subtypes` 拿到的永远是规整结果。
+        # Keep the class attributes in sync with the normalised meta ('music' -> ('music',)),
+        # so reading `model.audio_subtypes` on an instance always yields the normalised form.
         cls.audio_subtypes = cls.meta.audio_subtypes
 
     @classmethod
     def _validate_forward_contract(cls) -> None:
         forward = cls.__dict__.get('forward')
         if forward is None:
-            return  # 允许中间抽象层暂不实现；真正实例化前必须补全
+            return  # intermediate abstract layers may leave this unimplemented; it must be filled in before instantiation
         try:
             params = inspect.signature(forward).parameters
         except (TypeError, ValueError):
-            return  # C 扩展/不可检视的 callable，跳过静态校验
+            return  # C extension / uninspectable callable, skip static validation
         names = set(params)
         has_kwargs = any(p.kind == p.VAR_KEYWORD for p in params.values())
         if 'input_ids' not in names and not has_kwargs:
@@ -253,34 +253,34 @@ class CausalLanguageModel(BasicModel):
                 f'Got signature: {inspect.signature(forward)}'
             )
 
-    # ---- 能力查询 ----
+    # ---- capability queries ----
     @property
     def supports_image(self) -> bool:
-        '''是否支持图片输入。'''
+        '''Whether image input is supported.'''
         return self.meta.supports_image
 
     @property
     def supports_thinking(self) -> bool:
-        '''是否支持思考（CoT / reasoning 段落）。'''
+        '''Whether thinking (CoT / reasoning segments) is supported.'''
         return self.meta.supports_thinking
 
     @property
     def supports_tool(self) -> bool:
-        '''是否支持工具调用。'''
+        '''Whether tool calling is supported.'''
         return self.meta.supports_tool
 
     @property
     def supports_audio(self) -> bool:
-        '''是否支持音频（多模态）。'''
+        '''Whether audio input (multimodal) is supported.'''
         return self.meta.supports_audio
 
     @property
     def audio_subtypes(self) -> Tuple[str, ...]:
-        '''音频子类型：('speech',) / ('music',) / ('general',)；未开启音频时为 ()。'''
+        '''Audio sub-types: ('speech',) / ('music',) / ('general',); () when audio is off.'''
         return self.meta.audio_subtypes
 
     def supports(self, capability: str) -> bool:
-        '''按名称查询能力：'image' / 'thinking' / 'tool' / 'audio'（也接受带 supports_ 前缀的写法）。'''
+        '''Query a capability by name: 'image' / 'thinking' / 'tool' / 'audio' (a `supports_` prefix is accepted).'''
         name = capability[9:] if capability.startswith('supports_') else capability
         field_name = f'supports_{name}'
         if field_name not in ModelMeta.__dataclass_fields__:
@@ -293,24 +293,24 @@ class CausalLanguageModel(BasicModel):
         return bool(getattr(self.meta, field_name))
 
     def supports_audio_subtype(self, subtype: str) -> bool:
-        '''按名称查询音频子类型：'speech'（说话声）/ 'music'（音乐）/ 'general'（通用）。'''
+        '''Query an audio sub-type by name: 'speech' / 'music' / 'general'.'''
         return self.meta.supports_audio_subtype(subtype)
 
-    # ---- 多模态占位符参数（供 utils/generate、utils/service 构造 Session）----
-    # 纯文本模型保持 None：占位符参数由调用方给的默认值决定，行为与以前一致。
+    # ---- multimodal placeholder parameters (used by utils/generate and utils/service to build a Session) ----
+    # Plain-text models leave them None: the placeholder parameters then follow the caller's defaults, as before.
     @property
     def image_patch_size(self) -> Optional[int]:
-        '''图像占位符展开用的 patch 尺寸（`Session(patch_size=...)`）；纯文本模型为 None。'''
+        '''Patch size used to expand image placeholders (`Session(patch_size=...)`); None for plain-text models.'''
         return None
 
     @property
     def audio_pool_stride(self) -> Optional[int]:
-        '''音频占位符展开用的池化步长（`Session(audio_pool_stride=...)`）；纯文本模型为 None。'''
+        '''Pooling stride used to expand audio placeholders (`Session(audio_pool_stride=...)`); None for plain-text models.'''
         return None
 
     @property
     def audio_num_mel_bins(self) -> Optional[int]:
-        '''音频塔的 mel 维数（波形转 mel 时使用）；纯文本模型为 None。'''
+        '''mel dimension of the audio tower (used when converting waveforms to mel); None for plain-text models.'''
         return None
 
 
@@ -334,9 +334,9 @@ class CausalLanguageModel(BasicModel):
             temperature (float): Sampling temperature for the default Sampler. Only used if `sampler` is None.
             eos_token_id (int, optional): End-of-sequence token ID.
             past_key_values (ModelCache, optional): Cache container to reuse states across decode steps.
-            constraint (JSONConstraint, optional): 语法约束（强制 JSON）。传入后本方法会返回一个
-                绑定了该约束的采样器副本，JSON 完整时自动以 `eos_token_id` 收尾。构建方式见
-                `codon.model.grammar.build_json_constraint`，例如：
+            constraint (JSONConstraint, optional): grammar constraint (forces JSON). When given, this method returns a
+                sampler copy bound to that constraint, finishing with `eos_token_id` once the JSON is complete. Build it with
+                `codon.model.grammar.build_json_constraint`, e.g.:
 
                     from codon.model.grammar import build_json_constraint
                     c = build_json_constraint(tokenizer, mode='object', eos_token_id=eos_id)
@@ -351,11 +351,19 @@ class CausalLanguageModel(BasicModel):
         if constraint is not None:
             sampler = sampler.with_constraint(constraint, eos_token_id=eos_token_id)
             if eos_token_id is None:
-                eos_token_id = constraint.eos_token_id   # 约束知道该用哪个 token 收尾
+                eos_token_id = constraint.eos_token_id   # the constraint knows which token to finish with
 
         generated = input_ids.clone()
         
         if past_key_values is None: past_key_values = ModelCache().to(self.device)
+
+        # Pre-allocate the output buffer: per-token `torch.cat` copies the whole history every step (O(T^2) copy
+        # plus one allocation per step), which is noticeable for long generations. Here we allocate once and write one column per step.
+        prompt_len = generated.shape[1]
+        capacity = prompt_len + max(1, int(max_new_tokens))
+        buffer = generated.new_empty((generated.shape[0], capacity))
+        buffer[:, :prompt_len] = generated
+        filled = prompt_len
 
         with torch.no_grad():
             # 1. Prefill 
@@ -367,7 +375,8 @@ class CausalLanguageModel(BasicModel):
             
             logits = outputs.logits[:, -1, :]
             next_token = sampler(logits)
-            generated = torch.cat([generated, next_token], dim=-1)
+            buffer[:, filled:filled + 1] = next_token
+            filled += 1
 
             # 2. Decode
             for _ in range(max_new_tokens - 1):
@@ -383,10 +392,11 @@ class CausalLanguageModel(BasicModel):
                 )
 
                 logits = outputs.logits[:, -1, :]
-                next_token = sampler(logits, input_ids=generated)
-                generated = torch.cat([generated, next_token], dim=-1)
+                next_token = sampler(logits, input_ids=buffer[:, :filled])
+                buffer[:, filled:filled + 1] = next_token
+                filled += 1
 
-            return generated
+            return buffer[:, :filled].clone()
 
     def compute_perplexity(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         '''

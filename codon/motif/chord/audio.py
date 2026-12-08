@@ -30,10 +30,10 @@ class MotifChordAudioProjector(BasicModel):
         mel: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        # 冻结塔（+ 投影）整段 eager 执行：torch.compile 时把重塔留在图外，
-        # 与 codon/motif/base.py 的 VisionEmbedding.embed_image 同一套做法。
-        # 冻结塔在 no_grad 下运行、不受 autocast 保护：输入必须先对齐塔的 dtype，
-        # 否则半精度训练会报 Input type (float) and weight type (bf16) 之类的错。
+        # The frozen tower (+ projection) runs eagerly as a whole: with torch.compile the heavy tower stays outside the graph,
+        # the same approach as VisionEmbedding.embed_image in codon/motif/base.py.
+        # The frozen tower runs under no_grad and is not protected by autocast: the input must match the tower dtype first,
+        # otherwise half-precision training raises errors such as Input type (float) and weight type (bf16).
         with torch.no_grad():
             feats, _ = self.encoder(
                 mel.to(self._encoder_dtype), attention_mask=attention_mask
