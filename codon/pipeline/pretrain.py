@@ -8,6 +8,7 @@ from codon.optim import build_adamw, Muon, RowSparseAdam
 from codon.utils.plan import ContextTrainingPlanner, StatefulPlanRunner, Stage, TrainingPlan
 
 import math
+import inspect
 
 from tqdm import tqdm
 
@@ -68,6 +69,12 @@ class PretrainConfig:
     engram_lr_multiplier: float = field(default=5.0)
     engram_weight_decay: float = field(default=0.0)
     engram_clip_norm: Optional[float] = field(default=None)
+    # 表优化器的 LR 调度：'cosine' 与 backbone 共用 warmup+cosine；
+    # 'constant' 只 warmup、之后保持 5× 基础 LR（论文里表通常不退火）。
+    engram_lr_schedule: str = field(default='cosine')
+    # 自动从 EOS 推导 document_ids 传给 Engram（避免 packed 序列的 N-gram
+    # 跨文档）；自定义 batch_builder 已带 document_ids 时不覆盖。
+    derive_engram_doc_ids: bool = field(default=True)
     # DDP/分片：表梯度在 backward 里已经跨 rank 求和，而 DDP 会把 dense
     # 梯度取平均 —— 为了让两者语义一致，这里把已求和的表梯度乘 1/world。
     # 如果你手动对 dense 梯度做 SUM all_reduce（不是 DDP 平均），设为 False。
@@ -272,6 +279,7 @@ class PretrainPipeline(BasicPipeline):
         self._dataset = None
         self._runner = None
         self._step_fn = None
+        self._accepts_doc_ids: Optional[bool] = None
 
         # ---- 续训：base 的 load_checkpoint 在 setup() 前调用，先缓存 ----
         self._pending_payload: Optional[Dict[str, Any]] = None
@@ -450,13 +458,24 @@ class PretrainPipeline(BasicPipeline):
             )
 
         self._optimizers = optimizers
-        self._schedulers = {
-            name: WarmupCosineSchedule(
-                opt, warmup_steps=warmup,
-                total_steps=self._total_steps, min_lr_ratio=cfg.min_lr_ratio,
-            )
-            for name, opt in optimizers.items()
-        }
+        schedule = getattr(cfg, 'engram_lr_schedule', 'cosine')
+        if schedule not in ('cosine', 'constant'):
+            raise ValueError(
+                f"engram_lr_schedule must be 'cosine' or 'constant', got {schedule!r}")
+        self._schedulers = {}
+        for name, opt in optimizers.items():
+            if name == 'engram_tables' and schedule == 'constant':
+                # 只做线性 warmup，之后保持 5× 基础 LR（不退火）。
+                self._schedulers[name] = torch.optim.lr_scheduler.LambdaLR(
+                    opt,
+                    lr_lambda=lambda step: min(
+                        1.0, (step + 1) / max(1, warmup)),
+                )
+            else:
+                self._schedulers[name] = WarmupCosineSchedule(
+                    opt, warmup_steps=warmup,
+                    total_steps=self._total_steps, min_lr_ratio=cfg.min_lr_ratio,
+                )
         # 兼容旧代码：_optimizer/_scheduler 指向 backbone。
         self._optimizer = optimizers['backbone']
         self._scheduler = self._schedulers['backbone']
@@ -529,8 +548,44 @@ class PretrainPipeline(BasicPipeline):
                 self._step_fn = self._fwd_loss_bwd
         return self._step_fn
 
+    def _model_accepts_document_ids(self) -> bool:
+        '''模型 forward 是否接受 `document_ids`（Engram 的文档边界）。'''
+        if self._accepts_doc_ids is None:
+            try:
+                params = inspect.signature(self._model.forward).parameters
+            except (TypeError, ValueError):
+                params = {}
+            self._accepts_doc_ids = 'document_ids' in params
+        return self._accepts_doc_ids
+
+    @staticmethod
+    def _derive_document_ids(input_ids, eos_id):
+        '''从 EOS 位置推导文档段 id。
+
+        EOS 归属前一段，EOS 之后的第一个 token 开启新段；这样段首位置会
+        重置 Engram 的 N-gram 窗口，避免跨文档取词。
+        '''
+        is_eos = (input_ids == eos_id).to(torch.int64)
+        return is_eos.cumsum(dim=-1) - is_eos
+
+    def _add_document_ids(self, model_kwargs):
+        '''给带 Engram 的模型补 `document_ids`（仅当 forward 支持）。'''
+        if not getattr(self._config, 'derive_engram_doc_ids', True):
+            return model_kwargs
+        if 'document_ids' in model_kwargs:
+            return model_kwargs
+        input_ids = model_kwargs.get('input_ids')
+        if input_ids is None or self._eos_id is None:
+            return model_kwargs
+        if not self._engram_modules() or not self._model_accepts_document_ids():
+            return model_kwargs
+        out = dict(model_kwargs)
+        out['document_ids'] = self._derive_document_ids(input_ids, self._eos_id)
+        return out
+
     def train_step(self, batch):
         model_kwargs, labels = self._unpack_batch(batch)
+        model_kwargs = self._add_document_ids(model_kwargs)
         model_kwargs = {k: self._to_device(v, self.device) for k, v in model_kwargs.items()}
         labels = labels.to(self.device)
 
@@ -842,6 +897,7 @@ class PretrainPipeline(BasicPipeline):
         with torch.no_grad(), torch.autocast(device_type=self.device.type, dtype=torch.bfloat16):
             for item in dataset:
                 model_kwargs, labels = self._unpack_batch(item)
+                model_kwargs = self._add_document_ids(model_kwargs)
                 model_kwargs = {k: self._to_device(v, self.device) for k, v in model_kwargs.items()}
                 labels = labels.to(self.device)
                 output: CausalLanguageModelOutput = self.model(**model_kwargs)

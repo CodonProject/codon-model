@@ -472,6 +472,65 @@ class TestPretrainIntegration(unittest.TestCase):
             losses.append(pipeline.train_step(batch)['loss/train'])
         self.assertLess(losses[-1], losses[0] * 0.95)
 
+    def test_engram_document_ids_derived_from_eos(self):
+        model = build_tiny_motif(engram_layers=[1])
+        pipeline = self._pipeline(model)
+        ids = torch.tensor([[5, 6, 0, 7, 8], [0, 9, 10, 0, 11]])
+        kwargs = pipeline._add_document_ids({'input_ids': ids})
+        expected = torch.tensor([[0, 0, 0, 1, 1], [0, 1, 1, 1, 2]])
+        self.assertTrue(torch.equal(kwargs['document_ids'], expected))
+
+        # 显式传入的 document_ids 不被覆盖。
+        explicit = torch.zeros_like(ids)
+        kept = pipeline._add_document_ids(
+            {'input_ids': ids, 'document_ids': explicit})
+        self.assertIs(kept['document_ids'], explicit)
+
+        labels = make_ids(seed=1, shape=(2, 5))
+        batch = (types.SimpleNamespace(seq_len=5), ids, labels)
+        loss = pipeline.train_step(batch)['loss/train']
+        self.assertTrue(torch.isfinite(torch.tensor(loss)))
+
+    def test_document_ids_skipped_without_engram(self):
+        model = build_tiny_motif(engram_layers=None)
+        pipeline = self._pipeline(model)
+        ids = torch.tensor([[5, 0, 7]])
+        kwargs = pipeline._add_document_ids({'input_ids': ids})
+        self.assertNotIn('document_ids', kwargs)
+
+    def test_engram_lr_schedule_constant(self):
+        model = build_tiny_motif(engram_layers=[1])
+        pipeline = self._pipeline(
+            model, engram_lr_schedule='constant', warmup_steps=1)
+        sched = pipeline._schedulers['engram_tables']
+        self.assertIsInstance(sched, torch.optim.lr_scheduler.LambdaLR)
+        for _ in range(6):
+            sched.step()
+        lr = pipeline.optimizers()['engram_tables'].param_groups[0]['lr']
+        self.assertAlmostEqual(lr, 5.0 * 3e-4, places=7)
+
+    def test_engram_lr_schedule_invalid(self):
+        with self.assertRaises(ValueError):
+            self._pipeline(build_tiny_motif(), engram_lr_schedule='bogus')
+
+    def test_sparse_grads_survive_torch_compile(self):
+        model = Engram(tiny_config(sparse_grad=True, zero_init_output=False))
+        ids = make_ids(seed=21, shape=(2, 8))
+        hidden = torch.randn(2, 8, D, requires_grad=True)
+
+        def step(h, batch_ids):
+            out = model(h, batch_ids)
+            loss = out.hidden_states.pow(2).mean()
+            loss.backward()
+            return loss
+
+        compiled = torch.compile(step, backend='eager')
+        loss = compiled(hidden, ids)
+        self.assertTrue(torch.isfinite(loss))
+        grad = model.tables.grad
+        self.assertIsNotNone(grad)
+        self.assertTrue(grad.is_sparse)
+
 
 if __name__ == '__main__':
     unittest.main()

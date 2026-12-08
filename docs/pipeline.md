@@ -67,6 +67,16 @@ cfg = PretrainConfig(
 两种模式的 token 预算都由 `ContextTrainingPlanner` 计算，区别只在是否把预算
 拆到多个上下文长度上；单阶段模式仍可用 `global_batch_tokens` 控制词元/步。
 
+### Engram
+
+模型含 Engram 且 `forward` 接受 `document_ids` 时（如 `MotifA1`），
+`PretrainPipeline` 默认（`derive_engram_doc_ids=True`）按 EOS 为每个 packed
+文档推导段 id 并传进模型，使 Engram 的 N-gram 在文档起点重置，不会跨文档
+取词；自定义 `batch_builder` 显式给出的 `document_ids` 优先。
+
+`engram_lr_schedule='constant'` 让 5× 表 LR 在 warmup 后保持恒定；默认
+`'cosine'` 与 backbone 一起退火。
+
 ---
 
 ## SFT

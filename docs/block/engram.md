@@ -286,6 +286,17 @@ What the pipeline does differently for Engram:
   rank-0 full tables plus table shape/world-size metadata. Loading slices or
   broadcasts the full tables back, so a checkpoint can be resumed with a
   different world size.
+- If the model's `forward` has a `document_ids` parameter (e.g. `MotifA1`), the
+  pipeline derives one id per document from the EOS token
+  (`derive_engram_doc_ids=True`, default). Packed documents then reset the Engram
+  n-gram window at their start, so no n-gram crosses a document boundary.
+  Explicit `document_ids` from a custom `batch_builder` are kept.
+- `engram_lr_schedule='constant'` keeps the table group at 5x LR after a short
+  warmup instead of annealing it with the backbone cosine schedule; the default
+  is `'cosine'`.
+- `compile_step=True` is compatible with sparse table gradients: `tables.grad`
+  stays sparse COO after `torch.compile` (a `sparse_coo_tensor` graph break is
+  expected but harmless).
 
 If you are not using `PretrainPipeline`, `engram.engram_parameter_groups()` and
 `engram.embedding_parameters()` are the small building blocks:
