@@ -1,0 +1,44 @@
+{
+  "title": "Codon: A Lightweight PyTorch Toolbox for Research-Driven Model Prototyping",
+  "description": "Codon is a lightweight PyTorch toolbox for research-driven deep-learning prototyping. It provides composable building blocks for Transformer-style models (attention variants, normalization layers, SwiGLU MLPs, mixture-of-experts layers, positional encodings, hyper-connections, and value residuals), ready-to-use model families, a training-pipeline template shared by pretraining, supervised fine-tuning, and preference optimization, quantization-aware training (int8 W8A8 and int4 W4A8), and an inference stack with KV caching, constrained JSON decoding, and an OpenAI-compatible server.\n\nSource code: https://github.com/CodonProject/codon-model\nReference model: https://huggingface.co/CodonProject/MotifA1-SFT",
+  "upload_type": "software",
+  "access_right": "open",
+  "license": "Apache-2.0",
+  "language": "eng",
+  "version": "0.1.1",
+  "publication_date": "2026-12-08",
+  "creators": [
+    {
+      "name": "Li, Yizhou",
+      "orcid": "0009-0007-0924-4967",
+      "affiliation": "School of Artificial Intelligence, Hunan Vocational College of Science and Technology, Changsha, Hunan, China"
+    },
+    {
+      "name": "Jiang, Mingqi",
+      "orcid": "0009-0003-9021-2065",
+      "affiliation": "School of Artificial Intelligence, Hunan Vocational College of Science and Technology, Changsha, Hunan, China"
+    }
+  ],
+  "keywords": [
+    "machine learning",
+    "deep learning",
+    "PyTorch",
+    "transformers",
+    "mixture-of-experts",
+    "multimodal learning",
+    "quantization-aware training",
+    "research software"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "https://github.com/CodonProject/codon-model",
+      "relation": "isSupplementTo",
+      "scheme": "url"
+    },
+    {
+      "identifier": "https://huggingface.co/CodonProject/MotifA1-SFT",
+      "relation": "isSupplementedBy",
+      "scheme": "url"
+    }
+  ]
+}

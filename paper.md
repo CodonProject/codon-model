@@ -165,7 +165,12 @@ correctness.
 reasoning — is archived on Hugging Face with its own DOI
 [@the_codon_project_2026], and the accompanying base model, tokenizers, and
 inference examples are published under the same organization on Hugging Face and
-ModelScope. <!-- TODO: add independent citations (papers, theses, courses, or
+ModelScope.
+
+Source code for this software is archived on Zenodo: the version reviewed here
+is available under a version DOI [@codon2026zenodo], and an all-versions concept
+DOI (`10.5281/zenodo.24973689`) always resolves to the latest release.
+<!-- TODO: add independent citations (papers, theses, courses, or
 third-party projects) that use Codon once available; JOSS reviews ask for
 concrete evidence of research use beyond the authors' own releases. -->
 
