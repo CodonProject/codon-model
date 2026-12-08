@@ -170,23 +170,29 @@ ModelScope.
 Source code for this software is archived on Zenodo: the version reviewed here
 is available under a version DOI [@codon2026zenodo], and an all-versions concept
 DOI (`10.5281/zenodo.24973689`) always resolves to the latest release.
-<!-- TODO: add independent citations (papers, theses, courses, or
-third-party projects) that use Codon once available; JOSS reviews ask for
-concrete evidence of research use beyond the authors' own releases. -->
 
 # AI usage disclosure
 
-Generative AI tools were used during the development of this software and in
-the preparation of this manuscript. Specifically, an AI coding assistant was
-used for code refactoring, documentation, and comment editing, and for drafting
-and copy-editing parts of the text of this paper. All architectural decisions,
-experiments, numerical results, and final code were reviewed, executed, and
-validated by the human authors, who take full responsibility for the content.
+Generative AI tools were used in the development of this software and in the
+preparation of this manuscript. The tool and model used, and the scope of their
+use, were:
+
+- **DeepSeek Harness** (an agentic coding CLI,
+  <https://github.com/deepseek-ai/deepseek-harness>) driving the **DeepSeek 4.1
+  Flash** model — optimising kernels and operators in `codon/block` and
+  `codon/ops`, optimising the training and decoding pipelines in
+  `codon/pipeline` and `codon/utils`, editing tests, documentation, and code
+  comments, and drafting and copy-editing sections of this paper.
+
+AI assistance was limited to the work described above. All architectural
+decisions, experiments, numerical results, and final code were reviewed,
+executed, and validated by the human authors, who take full responsibility for
+the content.
 
 # Acknowledgements
 
-<!-- TODO: funding sources, collaborators, reviewers. -->
 We thank the contributors and users of the Codon Project for discussions and
-feedback.
+feedback. This work received no external funding, and the authors declare no
+competing interests.
 
 # References
