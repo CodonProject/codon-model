@@ -2,9 +2,9 @@ from codon import *
 from .base import BasicOptimizer
 
 
-@torch.compile(fullgraph=True)
+@torch.compile(fullgraph=True, dynamic=True)
 def muon_kernel_step(
-    p_data, grad, buf, lr, momentum, nesterov, ns_steps, scale
+    p_data, grad, buf, step_size, momentum, nesterov, ns_steps
 ):
     '''
     Core kernel step for Muon optimizer.
@@ -15,11 +15,11 @@ def muon_kernel_step(
         p_data: Parameter tensor to be updated in-place.
         grad: Gradient tensor for the parameter.
         buf: Momentum buffer tensor.
-        lr: Learning rate.
         momentum: Momentum coefficient.
         nesterov: Whether to use Nesterov momentum.
         ns_steps: Number of Newton-Schulz iterations.
-        scale: Scaling factor based on matrix dimensions.
+        step_size: 0-dim tensor holding lr * dimension scale. Kept as a tensor so
+            torch.compile does not specialize the graph on the scalar value.
     '''
     original_shape = grad.shape
     
@@ -52,8 +52,11 @@ def muon_kernel_step(
     if len(original_shape) > 2:
         g_orth = g_orth.view(original_shape)
         
-    # Apply the update
-    p_data.add_(g_orth, alpha=-lr * scale)
+    # Apply the update. `step_size` is a 0-dim tensor so the compiled graph does
+    # not specialize on the scalar value (a plain python float would make every
+    # learning-rate change and every distinct matrix size recompile the graph).
+    update = g_orth * step_size
+    p_data.add_(update, alpha=-1.0)
 
 
 class Muon(BasicOptimizer):
@@ -75,19 +78,24 @@ class Muon(BasicOptimizer):
         nesterov (bool): Enables Nesterov momentum. Default: True.
         ns_steps (int): Number of Newton-Schulz iterations for orthogonalization.
                        Higher values give better approximation but cost more. Default: 5.
+        weight_decay (float): Decoupled weight decay coefficient (applied as
+                       ``p *= (1 - lr * weight_decay)`` before the orthogonalized
+                       update). Default: 0.0.
 
     Raises:
         ValueError: If learning rate is negative or momentum is outside [0, 1).
         ValueError: If gradient tensor has fewer than 2 dimensions (Muon only supports 2D/4D weights).
     '''
 
-    def __init__(self, params, lr=1e-3, momentum=0.95, nesterov=True, ns_steps=5, *args, **kwargs):
+    def __init__(self, params, lr=1e-3, momentum=0.95, nesterov=True, ns_steps=5, weight_decay=0.0, *args, **kwargs):
         if lr < 0.0:
             raise ValueError(f'Invalid learning rate: {lr}')
         if not 0.0 <= momentum < 1.0:
             raise ValueError(f'Invalid momentum value: {momentum}')
-            
-        defaults = dict(lr=lr, momentum=momentum, nesterov=nesterov, ns_steps=ns_steps)
+        if weight_decay < 0.0:
+            raise ValueError(f'Invalid weight decay: {weight_decay}')
+
+        defaults = dict(lr=lr, momentum=momentum, nesterov=nesterov, ns_steps=ns_steps, weight_decay=weight_decay)
         super().__init__(params, defaults)
 
     @torch.no_grad()
@@ -113,15 +121,23 @@ class Muon(BasicOptimizer):
             momentum = group['momentum']
             nesterov = group['nesterov']
             ns_steps = group['ns_steps']
-            
+            weight_decay = group.get('weight_decay', 0.0)
+
             for p in group['params']:
                 if p.grad is None:
                     continue
-                
+
                 grad = p.grad
                 if len(grad.shape) < 2:
                     raise ValueError('Muon only supports 2D/4D weights.')
-                
+
+                # Decoupled weight decay (Loshchilov & Hutter), applied to the
+                # parameter before the orthogonalized update so it is independent
+                # of the Newton-Schulz step size. Kept outside the compiled kernel
+                # to preserve a single dynamic graph.
+                if weight_decay != 0.0:
+                    p.data.mul_(1.0 - lr * weight_decay)
+
                 state = self.state[p]
                 
                 if 'momentum_buffer' not in state:
@@ -131,16 +147,16 @@ class Muon(BasicOptimizer):
                 buf = state['momentum_buffer']
                 
                 scale = max(grad.shape[0], grad.shape[1] if len(grad.shape) > 1 else 1) ** 0.5
+                step_size = torch.tensor(lr * scale, dtype=grad.dtype, device=grad.device)
                 
                 muon_kernel_step(
                     p_data=p.data,
                     grad=grad,
                     buf=buf,
-                    lr=lr,
+                    step_size=step_size,
                     momentum=momentum,
                     nesterov=nesterov,
                     ns_steps=ns_steps,
-                    scale=scale
                 )
                 
         return loss

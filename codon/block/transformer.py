@@ -79,7 +79,8 @@ class _TransformerDecoder(BasicModel):
         dropout=0.1,
         attn_type: str = 'multihead',
         attn_bias: bool=False,
-        idx: Union[int, str] = None
+        idx: Union[int, str] = None,
+        attn_fuse_qkv: bool = False
     ):
         '''
         Initializes the Transformer Decoder layer.
@@ -103,6 +104,7 @@ class _TransformerDecoder(BasicModel):
         self.use_attn_gate = use_attn_gate
         self.attn_bias = attn_bias
         self.attn_type = attn_type.lower()
+        self.attn_fuse_qkv = bool(attn_fuse_qkv)
 
         self.attn_norm = RMSNorm(model_dim)
         
@@ -115,7 +117,8 @@ class _TransformerDecoder(BasicModel):
                 use_gate=use_attn_gate,
                 dropout=dropout,
                 is_causal=True,
-                bias=attn_bias
+                bias=attn_bias,
+                fuse_qkv=self.attn_fuse_qkv
             )
 
         elif self.attn_type in ['fourier', 'mhf']:
@@ -248,7 +251,8 @@ class TransformerDenseDecoder(_TransformerDecoder):
         dropout: float = 0.1,
         attn_bias: bool=False,
         mlp_bias: bool=False,
-        idx: Union[int, str] = None
+        idx: Union[int, str] = None,
+        attn_fuse_qkv: bool = False
     ):
         '''
         Initializes the TransformerDenseDecoder.
@@ -273,7 +277,8 @@ class TransformerDenseDecoder(_TransformerDecoder):
             dropout=dropout,
             attn_type=attn_type,
             idx=idx,
-            attn_bias=attn_bias
+            attn_bias=attn_bias,
+            attn_fuse_qkv=attn_fuse_qkv
         )
         self.mlp = MLP(
             in_features=model_dim,
@@ -319,7 +324,8 @@ class TransformerMoEDecoder(_TransformerDecoder):
         attn_type: str = 'multihead',
         dropout: float = 0.1,
         attn_bias: bool=False,
-        idx: Union[int, str] = None
+        idx: Union[int, str] = None,
+        attn_fuse_qkv: bool = False
     ):
         '''
         Initializes the TransformerMoEDecoder.
@@ -347,7 +353,8 @@ class TransformerMoEDecoder(_TransformerDecoder):
             dropout=dropout,
             attn_type=attn_type,
             idx=idx,
-            attn_bias=attn_bias
+            attn_bias=attn_bias,
+            attn_fuse_qkv=attn_fuse_qkv
         )
         self.moe = MoE(
             model_dim=model_dim,

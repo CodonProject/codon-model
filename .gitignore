@@ -223,3 +223,6 @@ runs/
 
 # torch.compile / inductor 本地编译缓存
 .torchinductor/
+
+# 本地训练实验（harness/结果/日志，不入库）
+train_exp/

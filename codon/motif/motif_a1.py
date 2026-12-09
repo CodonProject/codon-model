@@ -1,4 +1,6 @@
 from codon import *
+import torch
+from torch.utils.checkpoint import checkpoint
 from codon.block.transformer import TransformerDenseDecoder
 from codon.block.engram import Engram, EngramConfig, share_engram_indices
 from codon.block.embedding   import RotaryEmbedding
@@ -38,10 +40,13 @@ class MotifA1(CausalLanguageModel):
         engram_layers: Optional[List[int]] = None,
         engram_config: Optional[EngramConfig] = None,
         engram_kwargs: Optional[dict] = None,
+        attn_fuse_qkv: bool = False,
+        grad_checkpointing: bool = False,
     ):
         super().__init__()
         self.vocab_size = vocab_size
         self.model_dim = model_dim
+        self.grad_checkpointing = bool(grad_checkpointing)
         self.token_emb = nn.Embedding(vocab_size, model_dim)
         self.position_emb = RotaryEmbedding(model_dim // num_heads)
         self.dropout = nn.Dropout(dropout)
@@ -56,6 +61,7 @@ class MotifA1(CausalLanguageModel):
                 dropout=dropout,
                 attn_bias=False,
                 attn_type='mha',
+                attn_fuse_qkv=attn_fuse_qkv,
                 idx=str(idx)
             )
             for idx in range(num_layers)
@@ -205,14 +211,22 @@ class MotifA1(CausalLanguageModel):
                     past_key_values[i] = build_cache(layer.attn)
                 layer_past = past_key_values[i]
             
-            out = layer(
-                hidden_states=x,
-                attention_mask=mask,
-                output_attentions=output_attentions,
-                position_emb=self.position_emb,
-                embedding_start=start_pos,
-                past_key_value=layer_past,
-            )
+            if self.grad_checkpointing and self.training:
+                # Recompute the layer activations in backward to trade ~30%
+                # step time for a large drop in activation memory.
+                out = checkpoint(
+                    layer, x, mask, output_attentions, self.position_emb,
+                    start_pos, None, layer_past, use_reentrant=False,
+                )
+            else:
+                out = layer(
+                    hidden_states=x,
+                    attention_mask=mask,
+                    output_attentions=output_attentions,
+                    position_emb=self.position_emb,
+                    embedding_start=start_pos,
+                    past_key_value=layer_past,
+                )
             
             x = out.output
 

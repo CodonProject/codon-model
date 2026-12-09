@@ -55,6 +55,7 @@ class MultiHeadAttention(BasicAttention):
         native_gqa: bool = False,
         qat: str = 'none',
         qat_bits: int = 8,
+        fuse_qkv: bool = False,
     ):
         '''
         Initialize a standard MHA / GQA attention layer.
@@ -109,6 +110,16 @@ class MultiHeadAttention(BasicAttention):
                                   or `4` (`Int4Linear`, W4A8: 4-bit weights,
                                  activations still 8-bit). 4-bit requires `in_features`
                                  to be even for packing. Defaults to 8.
+            fuse_qkv (bool, optional): Replace the three q/k/v GEMMs with a single
+                                 fused `[hidden, hidden + 2 * kv_dim]` projection
+                                 (`qkv_proj`). One larger GEMM plus one split instead
+                                 of three narrow GEMMs (better tensor-core occupancy,
+                                 fewer kernel launches). Only valid for self-attention
+                                 (`kv_states=None`) and incompatible with `qat=`.
+                                 Changes the state-dict parameter names
+                                 (`q_proj/k_proj/v_proj` -> `qkv_proj`), so enable it
+                                 for from-scratch runs, not for loading old
+                                 checkpoints. Defaults to False.
         '''
         # The geometry (head_dim/kv_dim/num_kv_queries and the divisibility asserts) is derived by BasicAttention
         super().__init__(
@@ -126,9 +137,16 @@ class MultiHeadAttention(BasicAttention):
         self.native_gqa = bool(native_gqa)
 
         # 1. Query / Key / Value projections
-        self.q_proj = nn.Linear(hidden_size, hidden_size, bias=bias)
-        self.k_proj = nn.Linear(hidden_size, self.kv_dim, bias=bias)
-        self.v_proj = nn.Linear(hidden_size, self.kv_dim, bias=bias)
+        self.fuse_qkv = bool(fuse_qkv)
+        if self.fuse_qkv:
+            # One fused GEMM instead of three narrow ones (operator fusion).
+            self.qkv_proj = nn.Linear(
+                hidden_size, hidden_size + 2 * self.kv_dim, bias=bias
+            )
+        else:
+            self.q_proj = nn.Linear(hidden_size, hidden_size, bias=bias)
+            self.k_proj = nn.Linear(hidden_size, self.kv_dim, bias=bias)
+            self.v_proj = nn.Linear(hidden_size, self.kv_dim, bias=bias)
 
         # 2. QK normalization (per head)
         if use_qk_norm:
@@ -166,6 +184,9 @@ class MultiHeadAttention(BasicAttention):
             tuple: names of the replaced attributes.
         '''
         from codon.qat import Int4Linear, Int8Linear
+
+        if self.fuse_qkv:
+            raise ValueError('fuse_qkv is incompatible with qat; disable one of them')
 
         cls = Int4Linear if self.qat_bits == 4 else Int8Linear
         modes = {
@@ -239,7 +260,18 @@ class MultiHeadAttention(BasicAttention):
         can_use_triton = self.use_triton and hidden_states.is_cuda and q_len > 1 and not output_attentions
 
         # ---- 1. Query ----
-        q = self.reshape_q(self.q_proj(hidden_states), q_len, batch_size)
+        if self.fuse_qkv:
+            if kv_states is not hidden_states:
+                raise RuntimeError(
+                    'fuse_qkv only supports self-attention (kv_states must be None)'
+                )
+            qkv = self.qkv_proj(hidden_states)
+            q_t, k_t, v_t = qkv.split(
+                (self.hidden_size, self.kv_dim, self.kv_dim), dim=-1
+            )
+            q = self.reshape_q(q_t, q_len, batch_size)
+        else:
+            q = self.reshape_q(self.q_proj(hidden_states), q_len, batch_size)
 
         if self.rope_dim > 0:
             # Partial rotary: normalize the non-rotary part, rotate the last rope_dim
@@ -259,8 +291,12 @@ class MultiHeadAttention(BasicAttention):
         use_cache = isinstance(past_key_value, KVLayerCache)
         # With a fixed-window decode the mask comes from the cache and is already additive (no 0/1 detection needed).
         additive_mask = False
-        k = self.reshape_kv(self.k_proj(kv_states), kv_len_input, batch_size)
-        v = self.reshape_kv(self.v_proj(kv_states), kv_len_input, batch_size)
+        if self.fuse_qkv:
+            k = self.reshape_kv(k_t, kv_len_input, batch_size)
+            v = self.reshape_kv(v_t, kv_len_input, batch_size)
+        else:
+            k = self.reshape_kv(self.k_proj(kv_states), kv_len_input, batch_size)
+            v = self.reshape_kv(self.v_proj(kv_states), kv_len_input, batch_size)
         if self.v_res is not None:
             v = self.v_res(v, value_residual_state)
 
