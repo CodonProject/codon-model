@@ -1,5 +1,6 @@
 import torch
 
+from functools import lru_cache
 from tokenizers  import Tokenizer
 from dataclasses import dataclass
 from enum        import Enum, auto
@@ -23,6 +24,12 @@ def make_padding_mask(src: torch.Tensor, pad_idx: int = 0) -> torch.Tensor:
     return mask
 
 
+@lru_cache(maxsize=32)
+def _cached_lookahead_mask(size: int, device: torch.device) -> torch.Tensor:
+    with torch.inference_mode(False):
+        return torch.tril(torch.ones((size, size), device=device, dtype=torch.bool))
+
+
 def make_lookahead_mask(size: int, device: torch.device = torch.device('cpu')) -> torch.Tensor:
     '''
     Creates a lookahead mask (lower triangular matrix).
@@ -35,8 +42,9 @@ def make_lookahead_mask(size: int, device: torch.device = torch.device('cpu')) -
         torch.Tensor: The lookahead mask. Shape is [size, size].
         True indicates allowed positions to attend to (lower triangular part).
     '''
-    mask = torch.tril(torch.ones((size, size), device=device)).bool()
-    return mask
+    if torch.jit.is_tracing() or torch.onnx.is_in_onnx_export():
+        return torch.tril(torch.ones((size, size), device=device, dtype=torch.bool))
+    return _cached_lookahead_mask(size, device)
 
 
 def make_causal_mask(tgt: torch.Tensor, pad_idx: int = 0) -> torch.Tensor:
@@ -60,6 +68,18 @@ def make_causal_mask(tgt: torch.Tensor, pad_idx: int = 0) -> torch.Tensor:
     return mask
 
 
+@lru_cache(maxsize=32)
+def _cached_window_mask(seq_len: int, window_size: int, causal: bool, device: torch.device) -> torch.Tensor:
+    with torch.inference_mode(False):
+        indices = torch.arange(seq_len, device=device)
+        distance = indices.unsqueeze(1) - indices.unsqueeze(0)
+        if causal:
+            # j <= i AND j >= i - window_size
+            return (distance >= 0) & (distance <= window_size)
+        # |i - j| <= window_size
+        return distance.abs() <= window_size
+
+
 def make_sliding_window_mask(
     tensor: torch.Tensor, window_size: int, pad_idx: int = 0, causal: bool = True
 ) -> torch.Tensor:
@@ -80,18 +100,16 @@ def make_sliding_window_mask(
     pad_mask = make_padding_mask(tensor, pad_idx)  # [B, 1, 1, L]
     seq_len = tensor.size(1)
 
-    ones = torch.ones((seq_len, seq_len), device=tensor.device, dtype=torch.bool)
-
-    if causal:
-        # j <= i AND j >= i - window_size
-        window_mask = torch.tril(ones, diagonal=0) & torch.triu(
-            ones, diagonal=-window_size
+    if torch.jit.is_tracing() or torch.onnx.is_in_onnx_export():
+        indices = torch.arange(seq_len, device=tensor.device)
+        distance = indices.unsqueeze(1) - indices.unsqueeze(0)
+        window_mask = (
+            (distance >= 0) & (distance <= window_size)
+            if causal
+            else distance.abs() <= window_size
         )
     else:
-        # j <= i + window_size AND j >= i - window_size
-        window_mask = torch.tril(ones, diagonal=window_size) & torch.triu(
-            ones, diagonal=-window_size
-        )
+        window_mask = _cached_window_mask(seq_len, window_size, causal, tensor.device)
 
     mask = pad_mask & window_mask
     return mask
@@ -179,8 +197,8 @@ class TokenMask:
         ids = encoded.ids
 
         candidates = []
-        if isinstance(special_token, list):
-            candidates = special_token
+        if isinstance(special_token, (list, tuple)):
+            candidates = list(special_token)
         else:
             candidates = [special_token]
 

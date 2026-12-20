@@ -98,7 +98,10 @@ class TextFileDataset(CodonDataset):
             rg = self.parquet_file.metadata.row_group(i)
             offsets.append(offsets[-1] + rg.num_rows)
         self.row_group_offsets = offsets[:-1]
-        self.files = [self.parquet_path] * self.total_rows
+        # Parquet paths are synthesised as "parquet_row_<idx>"; no per-row list.
+        self.files = []
+        self.row_group_cache = {}
+        self.cache_order = []
 
     def _scan_txt_files(self) -> None:
         """Collect .txt files from root directory."""
@@ -132,10 +135,9 @@ class TextFileDataset(CodonDataset):
                 texts = col.to_pylist()
                 self.data.extend(texts)
                 pbar.update(len(texts))
-        # Ensure length matches
-        if len(self.data) != total:
-            # In case some rows are None, replace with ""
-            self.data = ["" if x is None else x for x in self.data]
+        # Null content cells come back as None from to_pylist(); normalise them
+        # unconditionally (not only when the row count looks off).
+        self.data = ["" if x is None else x for x in self.data]
 
     def _preload_txt_files(self) -> None:
         """Read all .txt files into self.data with progress bar."""
@@ -203,15 +205,18 @@ class TextFileDataset(CodonDataset):
 
     def _get_row_group_table(self, rg_idx: int):
         """Lazy cache for row groups (only used when lazy_mode=True)."""
-        if rg_idx in self.row_group_cache:
+        if self.cache_size > 0 and rg_idx in self.row_group_cache:
+            # True LRU: a hit makes this row group the most recently used.
+            self.cache_order.remove(rg_idx)
+            self.cache_order.append(rg_idx)
             return self.row_group_cache[rg_idx]
         table = self.parquet_file.read_row_group(rg_idx, columns=['content'])
-        # Simple LRU
-        if len(self.row_group_cache) >= self.cache_size:
-            oldest = self.cache_order.pop(0)
-            self.row_group_cache.pop(oldest, None)
-        self.row_group_cache[rg_idx] = table
-        self.cache_order.append(rg_idx)
+        if self.cache_size > 0:
+            while len(self.row_group_cache) >= self.cache_size:
+                oldest = self.cache_order.pop(0)
+                self.row_group_cache.pop(oldest, None)
+            self.row_group_cache[rg_idx] = table
+            self.cache_order.append(rg_idx)
         return table
 
     # ---------- stateful protocol ----------

@@ -8,6 +8,13 @@ try:
 except ImportError:
     HAS_TRITON = False
 
+from ._dispatch import (
+    TRITON_ATTN_DTYPES,
+    check_forward_only,
+    check_no_tracing,
+    triton_dim_ok,
+)
+
 
 if HAS_TRITON:
     @triton.jit
@@ -18,9 +25,10 @@ if HAS_TRITON:
         stride_wk_d, stride_wk_h,
         stride_wv_d, stride_wv_h,
         stride_oz, stride_oh, stride_om, stride_ok,
-        B, H, L_q, Num_Blocks, Latent_Dim, Head_Dim,
+        B, H, L_q, Num_Blocks,
+        Latent_Dim: tl.constexpr, Head_Dim: tl.constexpr,
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
-        SM_SCALE: tl.constexpr
+        SM_SCALE: tl.constexpr, IS_FP32: tl.constexpr
     ):
         start_m = tl.program_id(0)
         off_hz = tl.program_id(1)
@@ -43,29 +51,37 @@ if HAS_TRITON:
         wv_ptrs = W_v + offs_lat[:, None] * stride_wv_d + off_h * Head_Dim + offs_d[None, :]
         w_k = tl.load(wk_ptrs)
         w_v = tl.load(wv_ptrs)
+        if IS_FP32:
+            w_k = w_k.to(tl.float32)
+            w_v = w_v.to(tl.float32)
 
         for start_n in range(0, Num_Blocks, BLOCK_N):
             cols = start_n + offs_n
             kv_ptrs = Merged_KV + off_z * stride_kz + cols[:, None] * stride_kn + offs_lat[None, :] * stride_kd
             merged_lat = tl.load(kv_ptrs, mask=cols[:, None] < Num_Blocks, other=0.0)
 
-            k = tl.dot(merged_lat, w_k)
-            v = tl.dot(merged_lat, w_v)
-
-            qk = tl.dot(q, k.t()) * SM_SCALE
+            if IS_FP32:
+                k = tl.dot(merged_lat, w_k, input_precision="ieee")
+                v = tl.dot(merged_lat, w_v, input_precision="ieee")
+                qk = tl.dot(q, tl.trans(k), input_precision="ieee") * SM_SCALE
+            else:
+                k = tl.dot(merged_lat, w_k).to(q.dtype)
+                v = tl.dot(merged_lat, w_v).to(q.dtype)
+                qk = tl.dot(q, tl.trans(k)) * SM_SCALE
             qk = tl.where(offs_m[:, None] < L_q, qk, float("-inf"))
             qk = tl.where(cols[None, :] < Num_Blocks, qk, float("-inf"))
 
             m_ij = tl.max(qk, 1)
             m_next = tl.maximum(m_i, m_ij)
             alpha = tl.exp(m_i - m_next)
-            beta = tl.exp(m_ij - m_next)
-
-            l_i = l_i * alpha + tl.sum(beta[:, None] * tl.exp(qk - m_ij[:, None]), 1)
+            p = tl.exp(qk - m_next[:, None])
+            l_i = l_i * alpha + tl.sum(p, 1)
             m_i = m_next
-            p = tl.exp(qk - m_i[:, None])
 
-            acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+            if IS_FP32:
+                acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v, input_precision="ieee")
+            else:
+                acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
 
         acc = acc / l_i[:, None]
         o_ptrs = Out + off_z * stride_oz + off_h * stride_oh + (offs_m[:, None] * stride_om + offs_d[None, :] * stride_ok)
@@ -75,15 +91,32 @@ if HAS_TRITON:
 def triton_hca_forward(q: torch.Tensor, merged_kv: torch.Tensor, w_k: torch.Tensor, w_v: torch.Tensor, sm_scale: float = None) -> torch.Tensor:
     if not HAS_TRITON or not q.is_cuda:
         raise NotImplementedError("Triton HCA is not available or input is not CUDA tensor.")
-
-    q, merged_kv, w_k, w_v = q.contiguous(), merged_kv.contiguous(), w_k.contiguous(), w_v.contiguous()
-
-    orig_dtype = q.dtype
-    if orig_dtype == torch.float32:
-        q, merged_kv, w_k, w_v = q.half(), merged_kv.half(), w_k.half(), w_v.half()
+    if q.dtype not in TRITON_ATTN_DTYPES:
+        raise TypeError(f"triton_hca_forward supports float16/bfloat16/float32, got {q.dtype}")
+    if q.dim() != 4 or merged_kv.dim() != 3 or w_k.dim() != 2 or w_v.dim() != 2:
+        raise ValueError("triton_hca_forward expects q [B,H,L,D], merged_kv [B,N,Lat], w_k/w_v [Lat,H*D]")
 
     B, H, L_q, Head_Dim = q.shape
-    _, Num_Blocks, Latent_Dim = merged_kv.shape
+    B_kv, Num_Blocks, Latent_Dim = merged_kv.shape
+    if B_kv != B or Num_Blocks < 1:
+        raise ValueError(f"incompatible shapes: q={tuple(q.shape)} merged_kv={tuple(merged_kv.shape)}")
+    if tuple(w_k.shape) != (Latent_Dim, H * Head_Dim) or tuple(w_v.shape) != (Latent_Dim, H * Head_Dim):
+        raise ValueError(
+            f"triton_hca_forward expects w_k/w_v of shape ({Latent_Dim}, {H * Head_Dim}), "
+            f"got {tuple(w_k.shape)} and {tuple(w_v.shape)}"
+        )
+    if not triton_dim_ok(Head_Dim) or not triton_dim_ok(Latent_Dim):
+        raise ValueError(
+            f"Triton HCA requires power-of-two head_dim and latent_dim >= 16; "
+            f"got head_dim={Head_Dim}, latent_dim={Latent_Dim}"
+        )
+    check_forward_only((q, merged_kv, w_k, w_v), "triton_hca_forward")
+    check_no_tracing(q, "triton_hca_forward")
+
+    q = q.contiguous()
+    merged_kv = merged_kv.to(q.dtype).contiguous()
+    w_k = w_k.to(q.dtype).contiguous()
+    w_v = w_v.to(q.dtype).contiguous()
 
     out = torch.empty_like(q)
     if sm_scale is None:
@@ -99,7 +132,9 @@ def triton_hca_forward(q: torch.Tensor, merged_kv: torch.Tensor, w_k: torch.Tens
         w_k.stride(0), w_k.stride(1),
         w_v.stride(0), w_v.stride(1),
         out.stride(0), out.stride(1), out.stride(2), out.stride(3),
-        B, H, L_q, Num_Blocks, Latent_Dim, Head_Dim,
-        BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, SM_SCALE=sm_scale
+        B, H, L_q, Num_Blocks,
+        Latent_Dim=Latent_Dim, Head_Dim=Head_Dim,
+        BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, SM_SCALE=sm_scale,
+        IS_FP32=(q.dtype == torch.float32),
     )
-    return out.to(orig_dtype)
+    return out

@@ -249,7 +249,8 @@ class KimiDeltaAttention(BasicLinearAttention):
             g + self.dt_bias.view(1, 1, self.num_heads, self.dk))
         g = g.transpose(1, 2)                                             # [B,H,L,dk]
 
-        qf, kf, vf, bf, gf = (t.float() for t in (q, k, v, beta, g))
+        compute_dtype = torch.float64 if hidden_states.dtype == torch.float64 else torch.float32
+        qf, kf, vf, bf, gf = (t.to(compute_dtype) for t in (q, k, v, beta, g))
         if L == 1:
             o, S = recurrent_kimi_delta_rule(qf, kf, vf, bf, gf, S0)
         else:

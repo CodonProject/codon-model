@@ -133,7 +133,7 @@ class TokenMask:
     def mask(
         self,
         content: str,
-        special_token: Union[str, int, list],
+        special_token: Union[str, int, list, tuple],
         mode: MaskMode = MaskMode.FIRST_MASK_PRE,
         tensor_mask: bool = True
     ) -> MaskedContent

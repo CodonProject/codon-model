@@ -5,6 +5,11 @@ from codon.ops import (
     apply_attention
 )
 from codon.ops.attn_cuda import *
+from codon.ops.attn_cuda import (
+    triton_attention_eligible,
+    triton_dim_ok,
+    triton_gqa_shape_ok,
+)
 from codon.model.cache import (
     BasicLayerCache,
     KVLayerCache,
@@ -226,9 +231,6 @@ class MultiHeadAttentionLegacy(BasicModel):
         if self.use_gate:
             G = torch.sigmoid(self.g_proj(hidden_states))
         
-        # Enable the Triton block kernel only in prefill (q_len > 1) and when the GPU supports it
-        can_use_triton = self.use_triton and hidden_states.is_cuda and q_len > 1 and not output_attentions
-
         # 1. Query Processing
         if self.q_lora_rank > 0:
             q = self.q_b_proj(self.q_a_norm(self.q_a_proj(hidden_states)))
@@ -250,6 +252,15 @@ class MultiHeadAttentionLegacy(BasicModel):
             if position_emb is not None:
                 q = position_emb(q, start_pos=embedding_start, positions=embedding_pos)
 
+        # Triton kernels are inference-only (forward-only autograd, no export support,
+        # fp16/bf16/fp32, power-of-two dims). See attn_cuda._dispatch.
+        can_use_triton = triton_attention_eligible(
+            q,
+            use_triton=self.use_triton,
+            output_attentions=output_attentions,
+            dropout=self.dropout if self.training else 0.0,
+        )
+
         # 2. Key & Value Processing Based on Mode
         current_key_value = None
         if self.use_hca:
@@ -266,18 +277,20 @@ class MultiHeadAttentionLegacy(BasicModel):
                 current_key_value = past_key_value
             
             # Triton HCA Prefill
-            if can_use_triton and HAS_TRITON_HCA:
-                try:
-                    out = triton_hca_forward(
-                        q, merged_kv,
-                        self.hca_k_decompress.weight.t(),
-                        self.hca_v_decompress.weight.t()
-                    )
-                    out = out.transpose(1, 2).contiguous().view(batch_size, q_len, self.hidden_size)
-                    out = self.o_proj(out)
-                    if self.use_gate: out = out * G
-                    return AttentionOutput(output=out, past_key_value=current_key_value)
-                except Exception: pass
+            if (
+                can_use_triton and HAS_TRITON_HCA and attention_mask is None
+                and not self.use_qk_norm
+                and triton_dim_ok(self.head_dim) and triton_dim_ok(self.hca_latent_dim)
+            ):
+                out = triton_hca_forward(
+                    q, merged_kv,
+                    self.hca_k_decompress.weight.t(),
+                    self.hca_v_decompress.weight.t()
+                )
+                out = out.transpose(1, 2).contiguous().view(batch_size, q_len, self.hidden_size)
+                out = self.o_proj(out)
+                if self.use_gate: out = out * G
+                return AttentionOutput(output=out, past_key_value=current_key_value)
 
             num_blocks = merged_kv.shape[1]
             K_res = self.hca_k_decompress(merged_kv)
@@ -306,18 +319,21 @@ class MultiHeadAttentionLegacy(BasicModel):
             ], dim=0)
 
             # Triton CSA Prefill
-            if can_use_triton and HAS_TRITON_CSA:
-                try:
-                    out = triton_csa_forward(
-                        q, selected_kv,
-                        self.k_proj.weight.t(),
-                        self.v_proj.weight.t()
-                    )
-                    out = out.transpose(1, 2).contiguous().view(batch_size, q_len, self.hidden_size)
-                    out = self.o_proj(out)
-                    if self.use_gate: out = out * G
-                    return AttentionOutput(output=out, past_key_value=current_key_value)
-                except Exception: pass
+            if (
+                can_use_triton and HAS_TRITON_CSA and attention_mask is None
+                and not self.use_qk_norm
+                and self.num_kv_heads == self.num_heads
+                and triton_dim_ok(self.head_dim) and triton_dim_ok(self.csa_compressed_dim)
+            ):
+                out = triton_csa_forward(
+                    q, selected_kv,
+                    self.k_proj.weight.t(),
+                    self.v_proj.weight.t()
+                )
+                out = out.transpose(1, 2).contiguous().view(batch_size, q_len, self.hidden_size)
+                out = self.o_proj(out)
+                if self.use_gate: out = out * G
+                return AttentionOutput(output=out, past_key_value=current_key_value)
 
             k = self.k_proj(selected_kv).view(batch_size, top_k, self.num_kv_heads, self.head_dim).transpose(1, 2)
             v = self.v_proj(selected_kv).view(batch_size, top_k, self.num_kv_heads, self.head_dim).transpose(1, 2)
@@ -350,17 +366,22 @@ class MultiHeadAttentionLegacy(BasicModel):
                     k_p = position_emb(k_p, start_pos=embedding_start, positions=embedding_pos)
             
             # Triton MLA Prefill
-            if can_use_triton and HAS_TRITON_MLA:
-                try:
-                    q_c, q_p = q.split([self.head_dim - self.rope_dim, self.rope_dim], dim=-1)
-                    w_kc = self.kv_b_proj.weight.view(self.num_heads, self.head_dim - self.rope_dim, self.kv_lora_rank)
-                    w_vc = self.v_proj.weight.view(self.num_heads, self.kv_lora_rank, self.head_dim)
-                    out = triton_mla_forward(q_c, q_p, kv_latent, k_p, w_kc, w_vc)
-                    out = out.transpose(1, 2).contiguous().view(batch_size, q_len, self.hidden_size)
-                    out = self.o_proj(out)
-                    if self.use_gate: out = out * G
-                    return AttentionOutput(output=out, past_key_value=current_key_value)
-                except Exception: pass
+            if (
+                can_use_triton and HAS_TRITON_MLA and attention_mask is None
+                and not self.use_qk_norm
+                and triton_dim_ok(self.head_dim - self.rope_dim)
+                and triton_dim_ok(self.rope_dim)
+                and triton_dim_ok(self.kv_lora_rank)
+                and triton_dim_ok(self.head_dim)
+            ):
+                q_c, q_p = q.split([self.head_dim - self.rope_dim, self.rope_dim], dim=-1)
+                w_kc = self.kv_b_proj.weight.view(self.num_heads, self.head_dim - self.rope_dim, self.kv_lora_rank)
+                w_vc = self.v_proj.weight.view(self.num_heads, self.head_dim, self.kv_lora_rank)
+                out = triton_mla_forward(q_c, q_p, kv_latent, k_p, w_kc, w_vc, is_causal=self.is_causal)
+                out = out.transpose(1, 2).contiguous().view(batch_size, q_len, self.hidden_size)
+                out = self.o_proj(out)
+                if self.use_gate: out = out * G
+                return AttentionOutput(output=out, past_key_value=current_key_value)
 
             k = torch.cat([k_c, k_p], dim=-1)
         else:
@@ -389,14 +410,15 @@ class MultiHeadAttentionLegacy(BasicModel):
                 current_key_value = past_key_value
                 
             # Triton GQA Prefill
-            if can_use_triton and HAS_TRITON_GQA and attention_mask is None:
-                try:
-                    out = triton_gqa_forward(q, k, v)
-                    out = out.transpose(1, 2).contiguous().view(batch_size, q_len, self.hidden_size)
-                    out = self.o_proj(out)
-                    if self.use_gate: out = out * G
-                    return AttentionOutput(output=out, past_key_value=current_key_value)
-                except Exception: pass
+            if (
+                can_use_triton and HAS_TRITON_GQA and attention_mask is None
+                and triton_gqa_shape_ok(self.head_dim, self.num_heads, self.num_kv_heads)
+            ):
+                out = triton_gqa_forward(q, k, v, is_causal=self.is_causal)
+                out = out.transpose(1, 2).contiguous().view(batch_size, q_len, self.hidden_size)
+                out = self.o_proj(out)
+                if self.use_gate: out = out * G
+                return AttentionOutput(output=out, past_key_value=current_key_value)
 
         # 3. GQA Expansion (Native Fallback)
         if self.num_kv_queries > 1 and not (self.kv_lora_rank > 0 or self.use_hca):
@@ -510,6 +532,7 @@ class MultiHeadAttentionKEV(BasicModel):
         embedding_start: int = 0,
         embedding_pos: torch.Tensor = None,
         past_key_value: Optional[BasicLayerCache] = None,
+        use_cache: bool = False,
         optimize_kv_cache: bool = True
     ) -> AttentionOutput:
         ''' 
@@ -528,6 +551,14 @@ class MultiHeadAttentionKEV(BasicModel):
             embedding_start (int, optional): Starting position for embedding. Defaults to 0.
             embedding_pos (torch.Tensor, optional): Explicit position indices for positional embedding. 
                                                     Defaults to None.
+            past_key_value (Optional[BasicLayerCache], optional): KV cache object
+                (TensorLayerCache when optimize_kv_cache=True, KVLayerCache when
+                optimize_kv_cache=False) or, for the legacy call contract, a raw
+                tensor / (K, V) tuple returned by a previous call. Defaults to None.
+            use_cache (bool, optional): Legacy call contract flag. Passing a
+                past_key_value tensor / tuple together with use_cache=True enables
+                the raw-tensor cache path; a cache object always enables caching.
+                Defaults to False.
             optimize_kv_cache (bool, optional): Whether to optimize KV cache to store a single tensor.
                                                  Defaults to True.
         
@@ -544,7 +575,48 @@ class MultiHeadAttentionKEV(BasicModel):
         if self.use_gate:
             G = torch.sigmoid(self.g_proj(hidden_states))
         
-        use_cache = isinstance(past_key_value, BasicLayerCache)
+        cache_obj = isinstance(past_key_value, BasicLayerCache)
+        if cache_obj:
+            # New contract: passing a cache object enables caching; the flag picks the cache contract.
+            use_cache = True
+            if optimize_kv_cache and not isinstance(past_key_value, TensorLayerCache):
+                raise TypeError(
+                    f'MultiHeadAttentionKEV(optimize_kv_cache=True) requires TensorLayerCache, '
+                    f'got {type(past_key_value).__name__}'
+                )
+            if not optimize_kv_cache and not isinstance(past_key_value, KVLayerCache):
+                raise TypeError(
+                    f'MultiHeadAttentionKEV(optimize_kv_cache=False) requires KVLayerCache, '
+                    f'got {type(past_key_value).__name__}'
+                )
+        elif past_key_value is not None:
+            if not use_cache:
+                # Legacy contract: past_key_value is ignored unless use_cache=True.
+                past_key_value = None
+            elif not (torch.is_tensor(past_key_value) or isinstance(past_key_value, tuple)):
+                raise TypeError(
+                    f'MultiHeadAttentionKEV past_key_value must be a cache object, tensor or tuple, '
+                    f'got {type(past_key_value).__name__}'
+                )
+
+        past_kv = None
+        if use_cache and not cache_obj and past_key_value is not None:
+            if torch.is_tensor(past_key_value):
+                past_kv = past_key_value
+            elif len(past_key_value) == 1:
+                past_kv = past_key_value[0]
+            elif len(past_key_value) == 2:
+                past_kv = past_key_value[1]  # Use V as unnormalized KV
+            else:
+                raise TypeError(
+                    f'MultiHeadAttentionKEV legacy cache tuple must have length 1 or 2, '
+                    f'got {len(past_key_value)}'
+                )
+        past_len = (
+            past_key_value.seq_length
+            if cache_obj
+            else (past_kv.shape[2] if past_kv is not None else 0)
+        )
 
         Q = self.q_proj(hidden_states)
         KV = self.kv_proj(kv_states)
@@ -553,11 +625,13 @@ class MultiHeadAttentionKEV(BasicModel):
         KV = KV.view(batch_size, kv_len_input, self.num_kv_heads, self.head_dim).transpose(1, 2)
 
         if optimize_kv_cache:
-            # Expects TensorLayerCache with concat_dim=2
-            past_len = past_key_value.seq_length if use_cache else 0
-            if use_cache:
+            if cache_obj:
                 KV = past_key_value.update(KV)
                 current_key_value = past_key_value
+            elif use_cache:
+                if past_kv is not None:
+                    KV = torch.cat((past_kv, KV), dim=2)
+                current_key_value = KV
             else:
                 current_key_value = None
 
@@ -587,7 +661,6 @@ class MultiHeadAttentionKEV(BasicModel):
                 else:
                     K = position_emb(K, start_pos=k_start, positions=None)
         else:
-            # Expects KVLayerCache
             K = KV
             V = KV
 
@@ -599,9 +672,18 @@ class MultiHeadAttentionKEV(BasicModel):
                 Q = position_emb(Q, start_pos=embedding_start, positions=embedding_pos)
                 K = position_emb(K, start_pos=embedding_start, positions=embedding_pos)
             
-            if use_cache:
+            if cache_obj:
                 K, V = past_key_value.update(K, V, dim=2)
                 current_key_value = past_key_value
+            elif use_cache:
+                if past_kv is not None:
+                    if isinstance(past_key_value, tuple) and len(past_key_value) == 2:
+                        past_k, past_v = past_key_value
+                    else:
+                        past_k, past_v = past_kv, past_kv
+                    K = torch.cat((past_k, K), dim=2)
+                    V = torch.cat((past_v, V), dim=2)
+                current_key_value = (K, V)
             else:
                 current_key_value = None
 
@@ -635,5 +717,3 @@ class MultiHeadAttentionKEV(BasicModel):
             attention_weights=attention_weights,
             past_key_value=current_key_value
         )
-
-

@@ -3,7 +3,7 @@ From Huawei 'Caracal: Causal Architecture via Spectral Mixing' [arXiv:2605.00292
 '''
 from codon import *
 from codon.ops import AttentionOutput, apply_fourier_mixing
-from codon.model.cache import BasicLayerCache
+from codon.model.cache import BasicLayerCache, FourierLayerCache
 
 
 class MultiHeadFourier(BasicModel):
@@ -59,17 +59,21 @@ class MultiHeadFourier(BasicModel):
         x_permuted = hidden_states.permute(0, 2, 1)  # [B, D, L]
         
         # Determine caching behavior
-        use_cache = isinstance(past_key_value, BasicLayerCache)
+        if past_key_value is not None and not isinstance(past_key_value, FourierLayerCache):
+            raise TypeError(
+                f'MultiHeadFourier requires FourierLayerCache, got {type(past_key_value).__name__}'
+            )
+        use_cache = past_key_value is not None
         is_cache_populated = use_cache and past_key_value.v_cache is not None
+        padding = self.pre_conv.kernel_size[0] - 1
         
         # Conv state processing
         if is_cache_populated:
             conv_state = past_key_value.conv_state
             x_padded = torch.cat([conv_state, x_permuted], dim=2)
-            x = self.pre_conv(x_padded).permute(0, 2, 1)  # [B, 1, D]
-            new_conv_state = x_padded[:, :, 1:]
+            x = self.pre_conv(x_padded).permute(0, 2, 1)  # [B, L, D]
+            new_conv_state = x_padded[:, :, -padding:]
         else:
-            padding = self.pre_conv.kernel_size[0] - 1
             x_padded = F.pad(x_permuted, (padding, 0))
             x = self.pre_conv(x_padded).permute(0, 2, 1)  # [B, L, D]
             new_conv_state = x_padded[:, :, -padding:] if use_cache else None
@@ -86,8 +90,15 @@ class MultiHeadFourier(BasicModel):
             _, new_v_cache, new_g_cache = past_key_value.update(
                 new_conv_state, x_v, x_g
             )
-            g_flipped = torch.flip(new_g_cache, dims=[2])
-            x_mixed = torch.sum(new_v_cache * g_flipped, dim=2, keepdim=True)
+            if seq_len == 1:
+                # Fast decode path: y_T = sum_j v_j * g_{T-j}
+                g_flipped = torch.flip(new_g_cache, dims=[2])
+                x_mixed = torch.sum(new_v_cache * g_flipped, dim=2, keepdim=True)
+            else:
+                # Chunk continuation: causal mixing over the full (cached + new) history,
+                # keeping only the outputs of the new positions.
+                cache_len = new_v_cache.shape[2]
+                x_mixed = apply_fourier_mixing(new_v_cache, new_g_cache, cache_len)[:, :, -seq_len:, :]
         else:
             x_mixed = apply_fourier_mixing(x_v, x_g, seq_len)
             if use_cache:

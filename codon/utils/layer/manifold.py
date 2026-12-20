@@ -1,3 +1,6 @@
+import torch
+import torch.nn as nn
+
 from codon.block import BasicManifoldLinear, RiemannianManifoldLinear
 from codon.base  import *
 
@@ -26,7 +29,7 @@ def to_manifold(model: Union[nn.Module, 'BasicModel'], use_exp: bool = False) ->
             new_layer = TargetClass(
                 in_features=child.in_features,
                 out_features=child.out_features
-            )
+            ).to(device=child.weight.device, dtype=child.weight.dtype)
             
             with torch.no_grad():
                 new_layer.weight.data.copy_(child.weight.data)
@@ -53,15 +56,18 @@ def to_linear(model: Union[nn.Module, 'BasicModel']) -> Union[nn.Module, 'BasicM
     '''
     for name, child in model.named_children():
         if isinstance(child, BasicManifoldLinear):
+            has_bias = hasattr(child, 'bias') and child.bias is not None
             new_layer = nn.Linear(
                 in_features=child.in_features,
                 out_features=child.out_features,
-                bias=True
+                bias=has_bias
             )
             
             with torch.no_grad():
-                new_layer.weight.data.copy_(child.weight.data)
-                new_layer.bias.data.copy_(child.bias.data)
+                new_layer.weight.copy_(child.weight)
+                if has_bias:
+                    new_layer.bias.copy_(child.bias)
+            new_layer = new_layer.to(device=child.weight.device, dtype=child.weight.dtype)
             
             setattr(model, name, new_layer)
         else:

@@ -31,7 +31,7 @@ os.environ['PYTHONIOENCODING'] = 'utf-8'
 sys.stdout.reconfigure(encoding='utf-8')
 
 
-__version__ = '0.1.2a1'
+__version__ = '0.1.2a2'
 3
 __seed__: int | None = None
 

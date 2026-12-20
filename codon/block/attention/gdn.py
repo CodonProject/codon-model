@@ -25,9 +25,10 @@ class GatedRMSNorm(BasicModel):
 
     def forward(self, x, gate=None):
         dtype = x.dtype
-        xf = x.float()
+        compute_dtype = torch.float64 if dtype == torch.float64 else torch.float32
+        xf = x.to(compute_dtype)
         xf = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)
-        out = (xf * self.weight.float()).to(dtype)
+        out = (xf * self.weight.to(compute_dtype)).to(dtype)
         if gate is not None:
             out = out * (torch.sigmoid(gate) if self.activation == 'sigmoid' else F.silu(gate))
         return out
@@ -123,7 +124,8 @@ class GatedDeltaAttention(BasicLinearAttention):
         g = -self.A_log.exp() * F.softplus(self.a_proj(hidden_states) + self.dt_bias)
         g = g.transpose(1, 2)
 
-        qf, kf, vf, bf, gf = (t.float() for t in (q, k, v, beta, g))
+        compute_dtype = torch.float64 if hidden_states.dtype == torch.float64 else torch.float32
+        qf, kf, vf, bf, gf = (t.to(compute_dtype) for t in (q, k, v, beta, g))
         if L == 1:
             o, S = recurrent_gated_delta_rule(qf, kf, vf, bf, gf, S0)
         elif HAS_TRITON_GDN and self.dk in (32, 64, 128) and self.dv % 64 == 0:
@@ -144,4 +146,3 @@ class GatedDeltaAttention(BasicLinearAttention):
             'conv_state': tuple(c.detach() for c in (cq, ck, cv)),
         }
         return AttentionOutput(output=output, payload=payload)
-

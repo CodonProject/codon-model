@@ -62,6 +62,8 @@ def chat(
 
 **Yields:** `ChatChunk` objects with generated content.
 
+`chat()` 会在生成期间将模型切换到 eval 模式，并在生成器结束（含异常提前退出）时恢复调用前的 train/eval 状态。
+
 **Message format:**
 ```python
 {

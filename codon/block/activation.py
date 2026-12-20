@@ -268,7 +268,7 @@ class Threshold(BasicModel):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if is_exporting():
-            return torch.where(x > self.threshold, x, torch.tensor(self.value, dtype=x.dtype, device=x.device))
+            return torch.where(x > self.threshold, x, self.value)
         return F.threshold(x, self.threshold, self.value)
 
 

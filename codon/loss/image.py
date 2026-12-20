@@ -100,6 +100,13 @@ class PerceptualFeatureExtractor(BasicModel):
         Returns:
             torch.Tensor: Concatenated feature vectors after global adaptive pooling.
         '''
+        # Match the surrounding network's device/dtype: the pretrained CNN is
+        # fp32 while callers may feed bf16/fp16 or CPU/CUDA tensors.
+        try:
+            ref = next(self.parameters())
+        except StopIteration:
+            ref = next(self.buffers())
+        x = x.to(device=ref.device, dtype=ref.dtype)
         if self.use_normalize:
             # Expect input in [0,1], normalize to ImageNet
             x = (x - self.mean) / self.std
@@ -138,7 +145,8 @@ class ImageCombinedLoss(BasicLoss):
         weight_alex (Optional[float]): Weight for AlexNet perceptual loss.
         weight_lpips (Optional[float]): Weight for LPIPS loss.
         input_range (str): '01' for [0,1] or '-11' for [-1,1].
-        device (torch.device): Device where loss modules reside.
+        device (torch.device): Read-only device of the loss modules (inferred from
+            parameters/buffers via DeviceDtypeMixin).
     '''
 
     def __init__(
@@ -174,7 +182,6 @@ class ImageCombinedLoss(BasicLoss):
         self.input_range = input_range
         if device is None:
             device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-        self.device = device
 
         # Store weights
         self.weight_l1 = weight_l1 or 0.0
@@ -227,10 +234,7 @@ class ImageCombinedLoss(BasicLoss):
         return x
 
     def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        total_loss = 0.0
-
-        pred = pred.to(self.device)
-        target = target.to(self.device)
+        total_loss = pred.sum() * 0.0
 
         # Pixel-level losses (expect same range as input)
         if self.l1_loss is not None:
@@ -249,22 +253,29 @@ class ImageCombinedLoss(BasicLoss):
         if self.weight_vgg > 0:
             pred_01 = self._to_01(pred)
             target_01 = self._to_01(target)
-            pred_feat = self.vgg_extractor(pred_01)
-            target_feat = self.vgg_extractor(target_01)
+            vgg_dev = self.vgg_extractor.mean.device
+            vgg_dtype = self.vgg_extractor.mean.dtype
+            pred_feat = self.vgg_extractor(pred_01.to(device=vgg_dev, dtype=vgg_dtype))
+            target_feat = self.vgg_extractor(target_01.to(device=vgg_dev, dtype=vgg_dtype))
             total_loss += self.weight_vgg * F.mse_loss(pred_feat, target_feat, reduction='mean')
 
         # AlexNet perceptual loss (expects [0,1])
         if self.weight_alex > 0:
             pred_01 = self._to_01(pred)
             target_01 = self._to_01(target)
-            pred_feat = self.alex_extractor(pred_01)
-            target_feat = self.alex_extractor(target_01)
+            alex_dev = self.alex_extractor.mean.device
+            alex_dtype = self.alex_extractor.mean.dtype
+            pred_feat = self.alex_extractor(pred_01.to(device=alex_dev, dtype=alex_dtype))
+            target_feat = self.alex_extractor(target_01.to(device=alex_dev, dtype=alex_dtype))
             total_loss += self.weight_alex * F.mse_loss(pred_feat, target_feat, reduction='mean')
 
         # LPIPS loss (expects [-1,1])
         if self.weight_lpips > 0:
             pred_m11 = self._to_minus11(pred)
             target_m11 = self._to_minus11(target)
+            lpips_param = next(self.lpips_model.parameters())
+            pred_m11 = pred_m11.to(device=lpips_param.device, dtype=lpips_param.dtype)
+            target_m11 = target_m11.to(device=lpips_param.device, dtype=lpips_param.dtype)
             # LPIPS returns a tensor of shape (batch, 1, 1, 1), we average over batch
             lpips_val = self.lpips_model(pred_m11, target_m11).mean()
             total_loss += self.weight_lpips * lpips_val

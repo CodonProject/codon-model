@@ -427,6 +427,7 @@ class HCALayerCache(BasicLayerCache):
             self.quantized = quantized.detach()
             self.min_val = min_val.detach()
             self.scale = scale.detach()
+            self._seq_blocks = num_blocks
         else:
             if self.quantized.device != quantized.device:
                 self.to(quantized.device)
@@ -435,7 +436,7 @@ class HCALayerCache(BasicLayerCache):
             self.quantized = torch.cat([self.quantized, quantized], dim=1)
             self.min_val = torch.cat([self.min_val, min_val], dim=1)
             self.scale = torch.cat([self.scale, scale], dim=1)
-        self._seq_blocks = self.quantized.shape[1]
+            self._seq_blocks += num_blocks
         return self.quantized, self.min_val, self.scale
 
     def reset(self):

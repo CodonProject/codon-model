@@ -67,6 +67,8 @@ class TokenCompression:
     use_nfkc: bool = True
     lower: bool = True
     strip: bool = True
+    # Per-device cache of the remap tensor for apply_token_compression_to_batch.
+    _mapping_cache: Dict[Any, Any] = field(default_factory=dict, init=False, repr=False, compare=False)
 
     @property
     def vocab_size(self) -> int:
@@ -133,7 +135,15 @@ def apply_token_compression_to_batch(
     def remap(ids):
         if not torch.is_tensor(ids):
             raise TypeError('token ids must be a torch.Tensor')
-        return compression.mapping.to(ids.device)[ids]
+        mapping = compression.mapping
+        key = (id(mapping), mapping._version, ids.device)
+        cache = compression._mapping_cache
+        cached = cache.get(key)
+        if cached is None:
+            cached = mapping.to(ids.device)
+            cache.clear()
+            cache[key] = cached
+        return cached[ids]
 
     if torch.is_tensor(data):
         return remap(data)

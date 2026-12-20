@@ -7,6 +7,12 @@ from .math import angle_diff, solve_3x3, l2_hys_normalize
 
 from .attention import AttentionOutput, apply_attention
 from .value_residual import ValueResidualState
+from .scan import (
+    linear_recurrence_scan,
+    linear_recurrence_scan_reference,
+    parallel_scan,
+    parallel_scan_reference,
+)
 from .bio import (
     anti_hebbian_update,
     bcm_update,
@@ -82,6 +88,11 @@ __all__ = [
     'apply_attention',
     # value_residual
     'ValueResidualState',
+    # scan
+    'parallel_scan',
+    'parallel_scan_reference',
+    'linear_recurrence_scan',
+    'linear_recurrence_scan_reference',
     # bio
     'anti_hebbian_update',
     'bcm_update',

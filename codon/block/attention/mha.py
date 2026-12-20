@@ -7,7 +7,9 @@ from codon.ops import (
 )
 from codon.ops.attn_cuda import (
     triton_gqa_forward,
-    HAS_TRITON_GQA
+    HAS_TRITON_GQA,
+    triton_attention_eligible,
+    triton_gqa_shape_ok,
 )
 from codon.model.cache import (
     BasicLayerCache,
@@ -78,7 +80,10 @@ class MultiHeadAttention(BasicAttention):
                                       head and inject RoPE only there (partial rotary).
                                       Defaults to 0 (full-head RoPE via position_emb).
             use_triton (bool, optional): Enable Triton GQA kernels on CUDA prefill.
-                                         Defaults to False.
+                                         The kernel is forward-only (inference /
+                                         ``torch.no_grad()`` only); training,
+                                         export and unsupported shapes fall back
+                                         to the PyTorch path. Defaults to False.
             value_residual (str, optional): Value Residual (ResFormer) mode in
                                             'none' / 'identity' / 'constant' /
                                             'learnable'. Defaults to 'none'.
@@ -135,6 +140,10 @@ class MultiHeadAttention(BasicAttention):
         self.rope_dim = rope_dim
         self.use_triton = use_triton
         self.native_gqa = bool(native_gqa)
+        if rope_dim < 0 or rope_dim >= self.head_dim:
+            raise ValueError(
+                f'rope_dim must satisfy 0 <= rope_dim < head_dim ({self.head_dim}), got {rope_dim}'
+            )
 
         # 1. Query / Key / Value projections
         self.fuse_qkv = bool(fuse_qkv)
@@ -149,9 +158,12 @@ class MultiHeadAttention(BasicAttention):
             self.v_proj = nn.Linear(hidden_size, self.kv_dim, bias=bias)
 
         # 2. QK normalization (per head)
+        # With partial rotary only the non-rotary part (head_dim - rope_dim) is normalized;
+        # the rotated slice is left untouched (same convention as the legacy MLA block).
         if use_qk_norm:
-            self.q_norm = NativeRMSNorm(self.head_dim)
-            self.k_norm = NativeRMSNorm(self.head_dim)
+            norm_dim = self.head_dim - self.rope_dim if self.rope_dim > 0 else self.head_dim
+            self.q_norm = NativeRMSNorm(norm_dim)
+            self.k_norm = NativeRMSNorm(norm_dim)
 
         # 3. Optional output gate
         if use_gate:
@@ -250,14 +262,17 @@ class MultiHeadAttention(BasicAttention):
         if kv_states is None:
             kv_states = hidden_states
 
+        if past_key_value is not None and not isinstance(past_key_value, KVLayerCache):
+            raise TypeError(
+                f'MultiHeadAttention requires KVLayerCache, '
+                f'got {type(past_key_value).__name__}'
+            )
+
         batch_size, q_len, _ = hidden_states.shape
         kv_len_input = kv_states.shape[1]
 
         if self.use_gate:
             G = torch.sigmoid(self.g_proj(hidden_states))
-
-        # Triton kernel eligibility: CUDA prefill (q_len > 1), no attn-weights request
-        can_use_triton = self.use_triton and hidden_states.is_cuda and q_len > 1 and not output_attentions
 
         # ---- 1. Query ----
         if self.fuse_qkv:
@@ -287,8 +302,20 @@ class MultiHeadAttention(BasicAttention):
             if position_emb is not None:
                 q = position_emb(q, start_pos=embedding_start, positions=embedding_pos)
 
+        # Triton kernel eligibility (forward-only, inference only, fp16/bf16/fp32,
+        # power-of-two head_dim, export/meta guarded). See attn_cuda._dispatch.
+        can_use_triton = (
+            triton_attention_eligible(
+                q,
+                use_triton=self.use_triton,
+                output_attentions=output_attentions,
+                dropout=self.dropout if self.training else 0.0,
+            )
+            and triton_gqa_shape_ok(self.head_dim, self.num_heads, self.num_kv_heads)
+        )
+
         # ---- 2. Key / Value (standard MHA / GQA) ----
-        use_cache = isinstance(past_key_value, KVLayerCache)
+        use_cache = past_key_value is not None
         # With a fixed-window decode the mask comes from the cache and is already additive (no 0/1 detection needed).
         additive_mask = False
         if self.fuse_qkv:
@@ -325,15 +352,12 @@ class MultiHeadAttention(BasicAttention):
 
         # Triton GQA Prefill
         if can_use_triton and HAS_TRITON_GQA and attention_mask is None:
-            try:
-                out = triton_gqa_forward(q, k, v)
-                out = out.transpose(1, 2).contiguous().view(batch_size, q_len, self.hidden_size)
-                out = self.o_proj(out)
-                if self.use_gate:
-                    out = out * G
-                return AttentionOutput(output=out, past_key_value=current_key_value)
-            except Exception:
-                pass
+            out = triton_gqa_forward(q, k, v, is_causal=self.is_causal)
+            out = out.transpose(1, 2).contiguous().view(batch_size, q_len, self.hidden_size)
+            out = self.o_proj(out)
+            if self.use_gate:
+                out = out * G
+            return AttentionOutput(output=out, past_key_value=current_key_value)
 
         # ---- 3. GQA heads ----
         # By default K/V is explicitly copied to the query head count so SDPA can use the mem-efficient / flash fused kernels.

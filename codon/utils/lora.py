@@ -298,14 +298,16 @@ def cast_lora_precision(model: nn.Module, dtype: torch.dtype = torch.float32) ->
     for module in orig.modules():
         module_orig = getattr(module, 'original_model', module)
         if isinstance(module_orig, BasicLoRA):
-            if hasattr(module_orig, 'lora_a') and module_orig.lora_a is not None:
-                module_orig.lora_a.to(dtype)
-            if hasattr(module_orig, 'lora_b') and module_orig.lora_b is not None:
-                module_orig.lora_b.to(dtype)
-            if hasattr(module_orig, 'lora_gate') and module_orig.lora_gate is not None:
-                module_orig.lora_gate.to(dtype)
-            if hasattr(module_orig, 'dora_m') and module_orig.dora_m is not None:
-                module_orig.dora_m.to(dtype)
+            for name in ('lora_a', 'lora_b', 'lora_gate', 'dora_m'):
+                value = getattr(module_orig, name, None)
+                if value is None:
+                    continue
+                if isinstance(value, torch.Tensor):
+                    # Tensor.to returns a new tensor; assign via .data so the
+                    # Parameter/buffer keeps its identity and type.
+                    value.data = value.data.to(dtype)
+                elif isinstance(value, nn.Module):
+                    value.to(dtype)
     return model
 
 def get_lora_state_dict(model: nn.Module) -> Dict[str, torch.Tensor]:

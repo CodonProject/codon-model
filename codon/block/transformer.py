@@ -80,7 +80,8 @@ class _TransformerDecoder(BasicModel):
         attn_type: str = 'multihead',
         attn_bias: bool=False,
         idx: Union[int, str] = None,
-        attn_fuse_qkv: bool = False
+        attn_fuse_qkv: bool = False,
+        use_triton: bool = False,
     ):
         '''
         Initializes the Transformer Decoder layer.
@@ -93,6 +94,9 @@ class _TransformerDecoder(BasicModel):
             use_attn_gate (bool, optional): Whether to apply gating to attention output. Defaults to False.
             dropout (float, optional): Dropout probability. Defaults to 0.1.
             idx (Union[int, str], optional): Layer identifier. Defaults to None.
+            use_triton (bool, optional): Enable Triton GQA kernels in the
+                MultiHeadAttention branch (CUDA prefill, inference only).
+                Defaults to False.
         '''
         super().__init__()
 
@@ -118,7 +122,8 @@ class _TransformerDecoder(BasicModel):
                 dropout=dropout,
                 is_causal=True,
                 bias=attn_bias,
-                fuse_qkv=self.attn_fuse_qkv
+                fuse_qkv=self.attn_fuse_qkv,
+                use_triton=use_triton,
             )
 
         elif self.attn_type in ['fourier', 'mhf']:
@@ -154,7 +159,6 @@ class _TransformerDecoder(BasicModel):
             embedding_start (int, optional): Starting position for embedding. Defaults to 0.
             embedding_pos (torch.Tensor, optional): Explicit positions for embedding. Defaults to None.
             past_key_value (tuple[torch.Tensor, torch.Tensor], optional): Past KV cache. Defaults to None.
-            use_cache (bool, optional): Whether to use/update KV cache. Defaults to False.
 
         Returns:
             TransformerDecoderOutput: Output object containing hidden states and other information.
@@ -252,7 +256,8 @@ class TransformerDenseDecoder(_TransformerDecoder):
         attn_bias: bool=False,
         mlp_bias: bool=False,
         idx: Union[int, str] = None,
-        attn_fuse_qkv: bool = False
+        attn_fuse_qkv: bool = False,
+        use_triton: bool = False,
     ):
         '''
         Initializes the TransformerDenseDecoder.
@@ -267,6 +272,8 @@ class TransformerDenseDecoder(_TransformerDecoder):
             use_attn_gate (bool, optional): Whether to apply gating to attention output. Defaults to False.
             dropout (float, optional): Dropout probability. Defaults to 0.1.
             idx (Union[int, str], optional): Layer identifier. Defaults to None.
+            use_triton (bool, optional): Enable Triton GQA kernels in the
+                MultiHeadAttention branch. Defaults to False.
         '''
         super().__init__(
             model_dim=model_dim,
@@ -278,7 +285,8 @@ class TransformerDenseDecoder(_TransformerDecoder):
             attn_type=attn_type,
             idx=idx,
             attn_bias=attn_bias,
-            attn_fuse_qkv=attn_fuse_qkv
+            attn_fuse_qkv=attn_fuse_qkv,
+            use_triton=use_triton,
         )
         self.mlp = MLP(
             in_features=model_dim,
@@ -325,7 +333,8 @@ class TransformerMoEDecoder(_TransformerDecoder):
         dropout: float = 0.1,
         attn_bias: bool=False,
         idx: Union[int, str] = None,
-        attn_fuse_qkv: bool = False
+        attn_fuse_qkv: bool = False,
+        use_triton: bool = False,
     ):
         '''
         Initializes the TransformerMoEDecoder.
@@ -343,6 +352,8 @@ class TransformerMoEDecoder(_TransformerDecoder):
             use_attn_gate (bool, optional): Whether to apply gating to attention output. Defaults to False.
             dropout (float, optional): Dropout probability. Defaults to 0.1.
             idx (Union[int, str], optional): Layer identifier. Defaults to None.
+            use_triton (bool, optional): Enable Triton GQA kernels in the
+                MultiHeadAttention branch. Defaults to False.
         '''
         super().__init__(
             model_dim=model_dim,
@@ -354,7 +365,8 @@ class TransformerMoEDecoder(_TransformerDecoder):
             attn_type=attn_type,
             idx=idx,
             attn_bias=attn_bias,
-            attn_fuse_qkv=attn_fuse_qkv
+            attn_fuse_qkv=attn_fuse_qkv,
+            use_triton=use_triton,
         )
         self.moe = MoE(
             model_dim=model_dim,

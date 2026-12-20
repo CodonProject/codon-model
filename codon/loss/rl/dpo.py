@@ -80,21 +80,34 @@ class DPOLoss(BasicLoss):
         core_loss = per_example.mean()
 
         # --- Optional NLL anchor on chosen ---
-        nll_term = torch.tensor(0.0, device=core_loss.device)
+        nll_term = None
         if self.nll_alpha > 0:
             # pc is per-token if length_normalized else sequence-sum
             nll_term = -pc.mean()
-        loss = core_loss + self.nll_alpha * nll_term
+        loss = core_loss + self.nll_alpha * nll_term if nll_term is not None else core_loss
 
         with torch.no_grad():
+            values = [
+                loss, core_loss,
+                chosen_rewards.mean(), rejected_rewards.mean(),
+                margin.mean(), (margin > 0).float().mean(),
+            ]
+            if nll_term is not None:
+                values.insert(2, nll_term)
+            vals = torch.stack([v.detach().float() for v in values]).tolist()
+            if nll_term is not None:
+                total, core, nll, rw, rl, m, acc = vals
+            else:
+                total, core, rw, rl, m, acc = vals
+                nll = 0.0
             metrics = {
-                'loss/total': loss.item(),
-                'loss/core': core_loss.item(),
-                'loss/nll_term': float(nll_term),
-                'rewards/chosen': chosen_rewards.mean().item(),
-                'rewards/rejected': rejected_rewards.mean().item(),
-                'rewards/margin': margin.mean().item(),
-                'rewards/accuracy': (margin > 0).float().mean().item(),
+                'loss/total': total,
+                'loss/core': core,
+                'loss/nll_term': nll,
+                'rewards/chosen': rw,
+                'rewards/rejected': rl,
+                'rewards/margin': m,
+                'rewards/accuracy': acc,
             }
         return LossOutput(loss=loss, metrics=metrics)
 

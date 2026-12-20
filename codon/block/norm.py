@@ -14,6 +14,35 @@ def _reshape_parameter(param: torch.Tensor, ndim: int, channel_first: bool) -> t
 
 HAS_NATIVE_RMSNORM = hasattr(nn, 'RMSNorm')
 
+
+def _cast_weight_cached(module, name: str, weight: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    '''Cast a norm parameter to the input dtype, caching the cast for inference.
+    Training paths always cast fresh so autograd keeps the link to the fp32
+    parameter. The cache is keyed by the parameter identity/version/device.
+    '''
+    if weight.dtype == dtype:
+        return weight
+    is_tracing = False
+    try:
+        is_tracing = is_exporting() or torch.compiler.is_compiling()
+    except Exception:
+        pass
+    if torch.is_grad_enabled() or is_tracing:
+        return weight.to(dtype)
+    cache = module.__dict__.get('_norm_cast_cache')
+    if cache is None:
+        cache = {}
+        module.__dict__['_norm_cast_cache'] = cache
+    key = (id(weight), weight._version, dtype, weight.device)
+    entry = cache.get(name)
+    if entry is not None and entry[0] == key:
+        return entry[1]
+    with torch.inference_mode(False), torch.no_grad():
+        cast = weight.to(dtype)
+    cache[name] = (key, cast)
+    return cast
+
+
 class _RMSNormFunc(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, gamma, eps, dim, zero_centered: bool):
@@ -145,7 +174,7 @@ class RMSNorm(BasicModel):
             # (autocast), cast gamma to x.dtype to avoid "Mismatch dtype ... Cannot
             # dispatch to fused implementation" and a silent fallback to the slow path. Gradients still flow back to
             # the original fp32 parameter (the cast's backward is identity plus a dtype conversion).
-            weight = self.gamma if self.gamma.dtype == x.dtype else self.gamma.to(x.dtype)
+            weight = _cast_weight_cached(self, 'gamma', self.gamma, x.dtype)
             return F.rms_norm(x, self.gamma.shape, weight=weight, eps=self.eps)
         else:
             return _RMSNormFunc.apply(x, self.gamma, self.eps, dim, False)
@@ -163,8 +192,8 @@ if HAS_NATIVE_RMSNORM:
         '''
         def forward(self, x):
             weight = self.weight
-            if weight is not None and weight.dtype != x.dtype:
-                weight = weight.to(x.dtype)
+            if weight is not None:
+                weight = _cast_weight_cached(self, 'weight', weight, x.dtype)
             return F.rms_norm(x, self.normalized_shape, weight, self.eps)
 else:
     NativeRMSNorm = RMSNorm
@@ -209,8 +238,8 @@ class LayerNorm(BasicModel):
         
         if not self.channel_first and not is_exporting():
             # As with RMSNorm: the fused layer_norm requires weight and input to share a dtype.
-            weight = self.weight if self.weight.dtype == x.dtype else self.weight.to(x.dtype)
-            bias = self.bias if self.bias.dtype == x.dtype else self.bias.to(x.dtype)
+            weight = _cast_weight_cached(self, 'weight', self.weight, x.dtype)
+            bias = _cast_weight_cached(self, 'bias', self.bias, x.dtype)
             return F.layer_norm(x, (x.size(-1),), weight, bias, self.eps)
             
         orig_dtype = x.dtype
@@ -242,10 +271,14 @@ class ZCLayerNorm(BasicModel):
         var = x_f32.var(dim=dim, keepdim=True, unbiased=False)
         x_normed = (x_f32 - mean) * torch.rsqrt(var + self.eps)
         
-        weight = _reshape_parameter(self.weight, x.ndim, self.channel_first)
-        bias = _reshape_parameter(self.bias, x.ndim, self.channel_first)
+        weight = _reshape_parameter(
+            _cast_weight_cached(self, 'weight', self.weight, orig_dtype),
+            x.ndim, self.channel_first)
+        bias = _reshape_parameter(
+            _cast_weight_cached(self, 'bias', self.bias, orig_dtype),
+            x.ndim, self.channel_first)
         
-        return (x_normed.to(orig_dtype) * (1.0 + weight.to(orig_dtype)) + bias.to(orig_dtype))
+        return (x_normed.to(orig_dtype) * (1.0 + weight) + bias)
 
 
 class ScaleNorm(BasicModel):
@@ -264,8 +297,10 @@ class ScaleNorm(BasicModel):
         l2_norm = torch.rsqrt(x_f32.pow(2).sum(dim=dim, keepdim=True) + self.eps)
         x_normed = (x_f32 * l2_norm).to(orig_dtype)
         
-        g = _reshape_parameter(self.g, x.ndim, self.channel_first)
-        return x_normed * g.to(orig_dtype)
+        g = _reshape_parameter(
+            _cast_weight_cached(self, 'g', self.g, orig_dtype),
+            x.ndim, self.channel_first)
+        return x_normed * g
 
 
 class L1RMSNorm(BasicModel):

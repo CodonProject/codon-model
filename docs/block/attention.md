@@ -43,7 +43,7 @@ MultiHeadAttention(
 | dropout | float | 0.1 | Dropout probability |
 | bias | bool | True | Whether to use bias in linear layers |
 | is_causal | bool | True | Whether to apply a causal mask |
-| rope_dim | int | 0 | If > 0, apply RoPE to only the last `rope_dim` dims per head |
+| rope_dim | int | 0 | If > 0, apply partial RoPE to the last `rope_dim` dims per head; QK-norm applies to the remaining `head_dim - rope_dim` dims. Must satisfy `0 <= rope_dim < head_dim` (0 means full-head RoPE via `position_emb`) |
 | use_triton | bool | False | Enable the Triton GQA kernel on CUDA prefill |
 | native_gqa | bool | False | Let SDPA group KV heads instead of expanding them (only worth it with a fused kernel) |
 | value_residual | str | None | Value-residual mode (`identity`/`constant`/`learnable`), see `block/value_residual.py` |
@@ -147,6 +147,11 @@ MultiHeadAttentionKEV(
 1. **Single KV Projection**: Uses `kv_proj` instead of separate `k_proj` and `v_proj`
 2. **Optimized KV Cache**: Can store a single tensor for both K and V when `optimize_kv_cache=True`
 3. **Memory Efficient**: Reduces memory footprint by 50% for KV cache during inference
+4. **Cache contracts**: Passing a cache object (`TensorLayerCache` for `optimize_kv_cache=True`,
+   `KVLayerCache` for `optimize_kv_cache=False`) enables caching and returns that object;
+   the legacy raw cache contract is also supported: pass a tensor / `(K, V)` tuple together
+   with `use_cache=True` to keep the raw-tensor return. A raw `past_key_value` is ignored
+   unless `use_cache=True`, and passing a cache object of the wrong class raises `TypeError`.
 
 #### Example Usage
 
@@ -169,7 +174,7 @@ output = attention(
     hidden_states,
     use_cache=True
 )
-print(f"KV cache shape: {output.past_key_value.shape}")
+print(f"KV cache shape: {output.past_key_value.shape}")  # legacy raw-tensor contract
 ```
 
 ---
@@ -240,6 +245,11 @@ output = attention(next_token, past_key_value=cache)
 instead of re-concatenating per step; see `docs/ops/attention.md` for the
 measured cost of the old `torch.cat` behaviour.
 
+`MultiHeadAttention(use_triton=True)` enables the forward-only Triton GQA fast
+path (CUDA prefill, fp16/bf16/fp32, no autograd, no dropout/attention weights,
+no export tracing); `TransformerDenseDecoder` / `TransformerMoEDecoder` forward
+the same flag to their attention block.
+
 ---
 
 ### MultiHeadFourier
@@ -279,8 +289,7 @@ MultiHeadFourier(
 ```python
 def forward(
     hidden_states: torch.Tensor,
-    use_cache: bool = False,
-    past_key_value: tuple = None,
+    past_key_value: Optional[FourierLayerCache] = None,
     **kwargs
 ) -> AttentionOutput
 ```
@@ -290,13 +299,12 @@ def forward(
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | hidden_states | torch.Tensor | - | Input hidden states |
-| use_cache | bool | False | Whether to use cache |
-| past_key_value | tuple | None | Past cache (conv_state, v_cache, g_cache) |
+| past_key_value | FourierLayerCache | None | Cache object; passing one enables caching. Any other type raises `TypeError` |
 
 **Returns:** `AttentionOutput` object containing:
 - `output`: Output tensor
 - `attention_weights`: None (not computed in Fourier mixing)
-- `past_key_value`: Cache tuple (if use_cache=True)
+- `past_key_value`: The `FourierLayerCache` passed in (or None when no cache was passed)
 
 #### Example Usage
 
@@ -315,9 +323,14 @@ hidden_states = torch.randn(2, 64, 768)  # [batch, seq_len, hidden_size]
 output = fourier_attn(hidden_states)
 print(f"Output shape: {output.output.shape}")  # [2, 64, 768]
 
-# With KV caching
-output = fourier_attn(hidden_states, use_cache=True)
-print(f"Cache state shapes: conv={output.past_key_value[0].shape}, v={output.past_key_value[1].shape}, g={output.past_key_value[2].shape}")
+# Incremental prefill / decode with the Fourier cache (chunked continuation is supported)
+from codon.model.cache import FourierLayerCache, build_cache
+
+cache = build_cache(fourier_attn)  # FourierLayerCache
+prefill = fourier_attn(hidden_states[:, :32], past_key_value=cache)
+chunk = fourier_attn(hidden_states[:, 32:], past_key_value=cache)  # matches a full prefill
+decode = fourier_attn(hidden_states[:, :1], past_key_value=cache)
+print(f"Cache length: {cache.seq_length}")
 ```
 
 ---

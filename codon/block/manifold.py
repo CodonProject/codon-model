@@ -72,7 +72,7 @@ class BasicManifoldLinear(BasicModel):
         w_norm = F.normalize(self.weight, p=2, dim=1)
         
         C = torch.matmul(w_norm, w_norm.T)
-        I = torch.eye(self.out_features, device=C.device)
+        I = torch.eye(self.out_features, device=C.device, dtype=C.dtype)
 
         return torch.sum((C * (1 - I)) ** 2) / (self.out_features * (self.out_features - 1))
     
@@ -87,7 +87,7 @@ class BasicManifoldLinear(BasicModel):
         w_norm = F.normalize(self.weight, p=2, dim=1)
         
         C = torch.matmul(w_norm, w_norm.T)
-        I = torch.eye(self.out_features, device=C.device)
+        I = torch.eye(self.out_features, device=C.device, dtype=C.dtype)
         
         _, topk_idx = torch.topk(C, self.k_neighbors + 1, dim=1)
         
@@ -108,7 +108,7 @@ class BasicManifoldLinear(BasicModel):
         w_norm = F.normalize(self.weight, p=2, dim=1)
 
         C = torch.matmul(w_norm, w_norm.T)
-        I = torch.eye(self.out_features, device=C.device)
+        I = torch.eye(self.out_features, device=C.device, dtype=C.dtype)
 
         loss_cos = torch.sum((C * (1 - I)) ** 2) / (self.out_features * (self.out_features - 1))
         
@@ -291,7 +291,7 @@ class BasicManifoldConv2d(BasicModel):
         w_flat = self._flatten_weight()
         w_norm = F.normalize(w_flat, p=2, dim=1)
         C = torch.matmul(w_norm, w_norm.T)
-        I = torch.eye(self.out_channels, device=C.device)
+        I = torch.eye(self.out_channels, device=C.device, dtype=C.dtype)
         return torch.sum((C * (1 - I)) ** 2) / (self.out_channels * (self.out_channels - 1))
     
     @property
@@ -305,7 +305,7 @@ class BasicManifoldConv2d(BasicModel):
         w_flat = self._flatten_weight()
         w_norm = F.normalize(w_flat, p=2, dim=1)
         C = torch.matmul(w_norm, w_norm.T)
-        I = torch.eye(self.out_channels, device=C.device)
+        I = torch.eye(self.out_channels, device=C.device, dtype=C.dtype)
         
         _, topk_idx = torch.topk(C, self.k_neighbors + 1, dim=1)
         A = torch.zeros_like(C)
@@ -326,7 +326,7 @@ class BasicManifoldConv2d(BasicModel):
         w_norm = F.normalize(w_flat, p=2, dim=1)
 
         C = torch.matmul(w_norm, w_norm.T)
-        I = torch.eye(self.out_channels, device=C.device)
+        I = torch.eye(self.out_channels, device=C.device, dtype=C.dtype)
 
         loss_cos = torch.sum((C * (1 - I)) ** 2) / (self.out_channels * (self.out_channels - 1))
         

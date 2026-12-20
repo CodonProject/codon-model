@@ -122,6 +122,7 @@ codon/
   - [Fourier Operations](ops/fourier.md) - apply_fourier_mixing
   - [Pixel Shuffle Operations](ops/pixelshuffle.md) - pixel_shuffle / unpixel_shuffle
   - [Manifold Operations](ops/manifold.md) - Riemannian manifold operators (vMF + Gravity + Triton)
+  - [Scan Operations](ops/scan.md) - parallel_scan / linear_recurrence_scan (Triton + analytic backward + torch/export fallback)
 
 - [Utilities](utils/)
   - [Tokenization](utils/tokens.md) - PackedTokenizer

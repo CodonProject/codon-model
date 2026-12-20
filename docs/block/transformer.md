@@ -26,7 +26,9 @@ TransformerDenseDecoder(
     dropout: float = 0.1,
     attn_bias: bool = False,
     mlp_bias: bool = False,
-    idx: Union[int, str] = None
+    idx: Union[int, str] = None,
+    attn_fuse_qkv: bool = False,
+    use_triton: bool = False
 )
 ```
 
@@ -47,6 +49,7 @@ TransformerDenseDecoder(
 | attn_bias | bool | False | Whether to use bias in attention projections |
 | mlp_bias | bool | False | Whether to use bias in MLP layers |
 | idx | Union[int, str] | None | Layer identifier |
+| use_triton | bool | False | Enable Triton GQA kernels in the MultiHeadAttention branch (CUDA prefill, inference only) |
 
 #### Attributes
 
@@ -131,7 +134,9 @@ TransformerMoEDecoder(
     attn_type: str = 'multihead',
     dropout: float = 0.1,
     attn_bias: bool = False,
-    idx: Union[int, str] = None
+    idx: Union[int, str] = None,
+    attn_fuse_qkv: bool = False,
+    use_triton: bool = False
 )
 ```
 
@@ -153,6 +158,7 @@ TransformerMoEDecoder(
 | dropout | float | 0.1 | Dropout probability |
 | attn_bias | bool | False | Whether to use bias in attention projections |
 | idx | Union[int, str] | None | Layer identifier |
+| use_triton | bool | False | Enable Triton GQA kernels in the MultiHeadAttention branch (CUDA prefill, inference only) |
 
 #### Attributes
 

@@ -8,6 +8,14 @@ try:
 except ImportError:
     HAS_TRITON = False
 
+from ._dispatch import (
+    TRITON_ATTN_DTYPES,
+    check_forward_only,
+    check_no_tracing,
+    triton_dim_ok,
+    triton_gqa_shape_ok,
+)
+
 
 if HAS_TRITON:
     @triton.jit
@@ -19,7 +27,8 @@ if HAS_TRITON:
         stride_oz, stride_oh, stride_om, stride_ok,
         Z, H_q, H_kv, N_CTX_Q, N_CTX_KV,
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, HEAD_DIM: tl.constexpr,
-        GQA_GROUP: tl.constexpr, SM_SCALE: tl.constexpr
+        GQA_GROUP: tl.constexpr, SM_SCALE: tl.constexpr,
+        IS_CAUSAL: tl.constexpr, IS_FP32: tl.constexpr
     ):
         start_m = tl.program_id(0)
         off_hz = tl.program_id(1)
@@ -51,42 +60,77 @@ if HAS_TRITON:
             v_ptrs = V + v_offset + (cols[:, None] * stride_vn + offs_d[None, :] * stride_vk)
 
             k = tl.load(k_ptrs, mask=cols[None, :] < N_CTX_KV, other=0.0)
-            
-            qk = tl.dot(q, k) * SM_SCALE
+
+            if IS_FP32:
+                qk = tl.dot(q, k, input_precision="ieee") * SM_SCALE
+            else:
+                qk = tl.dot(q, k) * SM_SCALE
             qk = tl.where(offs_m[:, None] < N_CTX_Q, qk, float("-inf"))
             qk = tl.where(cols[None, :] < N_CTX_KV, qk, float("-inf"))
+            if IS_CAUSAL:
+                # Right-bottom aligned causal mask, matching apply_attention when L_q != L_kv
+                qk = tl.where(cols[None, :] <= (offs_m[:, None] + N_CTX_KV - N_CTX_Q), qk, float("-inf"))
 
             m_ij = tl.max(qk, 1)
             m_next = tl.maximum(m_i, m_ij)
             alpha = tl.exp(m_i - m_next)
-            beta = tl.exp(m_ij - m_next)
-
-            l_i = l_i * alpha + tl.sum(beta[:, None] * tl.exp(qk - m_ij[:, None]), 1)
+            p = tl.exp(qk - m_next[:, None])
+            l_i = l_i * alpha + tl.sum(p, 1)
             m_i = m_next
-
-            p = tl.exp(qk - m_i[:, None])
             v = tl.load(v_ptrs, mask=cols[:, None] < N_CTX_KV, other=0.0)
-            
-            acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+
+            if IS_FP32:
+                acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v, input_precision="ieee")
+            else:
+                acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
 
         acc = acc / l_i[:, None]
         tl.store(o_ptrs, acc.to(Out.dtype.element_ty), mask=offs_m[:, None] < N_CTX_Q)
 
 
-def triton_gqa_forward(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, sm_scale: float = None) -> torch.Tensor:
+def triton_gqa_forward(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    sm_scale: float = None,
+    is_causal: bool = False,
+) -> torch.Tensor:
+    """Triton GQA / MHA forward (non-causal by default for backward compatibility).
+
+    Forward-only kernel: no autograd, no export support. Supports fp16, bf16 and
+    fp32 (IEEE fp32 math), power-of-two ``head_dim >= 16`` and
+    ``num_heads % num_kv_heads == 0``.
+    """
     if not HAS_TRITON or not q.is_cuda:
         raise NotImplementedError("Triton GQA is not available or input is not CUDA tensor.")
-
-    q = q.contiguous()
-    k = k.contiguous()
-    v = v.contiguous()
-
-    orig_dtype = q.dtype
-    if orig_dtype == torch.float32:
-        q, k, v = q.half(), k.half(), v.half()
+    if q.dtype not in TRITON_ATTN_DTYPES:
+        raise TypeError(
+            f"triton_gqa_forward supports float16/bfloat16/float32, got {q.dtype}"
+        )
+    if q.dim() != 4 or k.dim() != 4 or v.dim() != 4:
+        raise ValueError(
+            f"triton_gqa_forward expects 4D q/k/v [B, H, L, D], got "
+            f"{tuple(q.shape)}, {tuple(k.shape)}, {tuple(v.shape)}"
+        )
 
     B, H_q, L_q, D = q.shape
-    _, H_kv, L_kv, _ = k.shape
+    B_k, H_kv, L_kv, D_k = k.shape
+    if B_k != B or D_k != D or tuple(v.shape) != (B_k, H_kv, L_kv, D):
+        raise ValueError(
+            f"incompatible shapes: q={tuple(q.shape)} k={tuple(k.shape)} v={tuple(v.shape)}"
+        )
+    if not triton_gqa_shape_ok(D, H_q, H_kv):
+        raise ValueError(
+            f"Triton GQA requires power-of-two head_dim >= 16 and num_heads % num_kv_heads == 0; "
+            f"got head_dim={D}, num_heads={H_q}, num_kv_heads={H_kv}"
+        )
+    check_forward_only((q, k, v), "triton_gqa_forward")
+    check_no_tracing(q, "triton_gqa_forward")
+
+    q = q.contiguous()
+    k = k.to(q.dtype).contiguous()
+    v = v.to(q.dtype).contiguous()
+
     gqa_group = H_q // H_kv
     if sm_scale is None:
         sm_scale = 1.0 / math.sqrt(D)
@@ -105,6 +149,7 @@ def triton_gqa_forward(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, sm_sca
         out.stride(0), out.stride(1), out.stride(2), out.stride(3),
         B, H_q, H_kv, L_q, L_kv,
         BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, HEAD_DIM=D,
-        GQA_GROUP=gqa_group, SM_SCALE=sm_scale
+        GQA_GROUP=gqa_group, SM_SCALE=sm_scale,
+        IS_CAUSAL=bool(is_causal), IS_FP32=(q.dtype == torch.float32),
     )
-    return out.to(orig_dtype)
+    return out

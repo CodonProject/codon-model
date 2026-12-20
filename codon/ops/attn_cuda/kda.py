@@ -29,7 +29,8 @@ lower triangle exactly once, the whole C×C decay kernel is batched matmul, and 
 Performance notes (measured here: one kernel launch ≈ 320 us on Windows/WDDM):
   1. The old "64 iterations per column + python loop per chunk" version issued hundreds of kernels per forward -
      324 ms at L=2048. The in-chunk kernel now uses binary-split matmuls and hands the cross-chunk recurrence to
-     `linalg.linear_recurrence_scan` (log2(N) batched matmuls), bringing the same shape down to ~5 ms.
+     `codon.ops.scan.linear_recurrence_scan` (Triton scan kernel on CUDA, Hillis-Steele torch fallback elsewhere),
+     bringing the same shape down to ~5 ms.
   2. All triangular solves go through `linalg.solve_unit_lower`, which upcasts to fp32 internally (on CUDA
      `triangular_solve_cuda` does not support bf16), so this operator now **accepts bf16 input**
      (computing in fp32 and casting the result back to the input dtype).
@@ -41,7 +42,8 @@ import functools
 import torch
 import torch.nn.functional as F
 
-from .linalg import linear_recurrence_scan, solve_unit_lower
+from ..scan import linear_recurrence_scan
+from .linalg import solve_unit_lower
 
 
 def _disable_autocast(fn):
@@ -138,7 +140,8 @@ def chunk_kimi_delta_rule(q, k, v, beta, g, S=None, chunk_size=None, tile_size=N
         tile_size: width of the old two-level tiling, no longer used (kept for call compatibility).
     '''
     orig_dtype = q.dtype
-    if orig_dtype != torch.float32:
+    compute_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32
+    if orig_dtype != compute_dtype:
         q, k, v, beta, g = (t.float() for t in (q, k, v, beta, g))
         S = None if S is None else S.float()
 
@@ -159,8 +162,8 @@ def chunk_kimi_delta_rule(q, k, v, beta, g, S=None, chunk_size=None, tile_size=N
     g = g.reshape(B, H, N, C, Dk).cumsum(-2)                   # cumulative in-chunk log-decay γ
 
     dev = q.device
-    eye_c = torch.eye(C, device=dev)
-    eye_k = torch.eye(Dk, device=dev)
+    eye_c = torch.eye(C, device=dev, dtype=q.dtype)
+    eye_k = torch.eye(Dk, device=dev, dtype=q.dtype)
 
     g_last = g[..., -1:, :]                                   # [B,H,N,1,Dk]
     q_act = q * g.exp()                                       # q̂ = exp(γ)⊙q

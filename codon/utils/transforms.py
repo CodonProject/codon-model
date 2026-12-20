@@ -14,7 +14,8 @@ class AddGaussianNoise(object):
         
     def __call__(self, tensor: torch.Tensor) -> torch.Tensor:
         current_std = torch.rand(1).item() * self.std if self.random else self.std
-        return tensor + torch.randn(tensor.size()) * current_std + self.mean
+        # Match input device/dtype (CUDA / bf16 / fp16 safe).
+        return tensor + torch.randn_like(tensor) * current_std + self.mean
 
     def __repr__(self) -> str:
         return self.__class__.__name__ + f'(mean={self.mean}, std={self.std}, random={self.random})'

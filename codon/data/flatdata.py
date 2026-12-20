@@ -1,6 +1,8 @@
 import csv
+import bisect
 import json
 import random
+from collections import OrderedDict
 import pandas as pd
 import pyarrow.parquet as pq
 
@@ -68,7 +70,15 @@ class FlatColumnDataset(CodonDataset):
         Returns:
             Any: The value in the configured column at the given index.
         '''
-        return self.dataset.get_value(idx, self.column)
+        parent = self.dataset
+        if not isinstance(idx, int):
+            raise TypeError(f"Index must be int or str, got {type(idx)}")
+        if idx < 0 or idx >= parent._length:
+            raise IndexError("Index out of range")
+        # Resolve the parent's shuffle mapping, then read only the requested
+        # column (for Parquet this avoids decoding the other columns).
+        real_idx = parent._indices[idx]
+        return parent.get_value(real_idx, self.column)
 
     def to_flat_dataset(self) -> 'MappedFlatDataset':
         '''
@@ -155,6 +165,10 @@ class FlatDataset(CodonDataset):
         # Parquet specific
         self._pq_file = None
         self._pq_meta = None
+        self._rg_offsets = []
+        self._rg_cache = OrderedDict()
+        self._rg_cache_size = 4
+        # Reused file handle for lazy JSONL / CSV reads
 
         if self.in_memory:
             self._load_all()
@@ -244,6 +258,25 @@ class FlatDataset(CodonDataset):
             self._pq_meta = self._pq_file.metadata
             self._length = self._pq_meta.num_rows
             self._columns = self._pq_file.schema.names
+            offsets = []
+            acc = 0
+            for i in range(self._pq_file.num_row_groups):
+                offsets.append(acc)
+                acc += self._pq_meta.row_group(i).num_rows
+            self._rg_offsets = offsets
+
+    def _read_row_group(self, rg_idx: int, columns):
+        '''Small LRU cache over row-group tables for lazy Parquet access.'''
+        key = (rg_idx, tuple(columns))
+        cache = self._rg_cache
+        if key in cache:
+            cache.move_to_end(key)
+            return cache[key]
+        table = self._pq_file.read_row_group(rg_idx, columns=list(columns))
+        cache[key] = table
+        while len(cache) > self._rg_cache_size:
+            cache.popitem(last=False)
+        return table
 
     @property
     def fields(self) -> list[str]:
@@ -316,39 +349,35 @@ class FlatDataset(CodonDataset):
 
         # Handle lazy loading
         if self._file_type == 'jsonl':
-            with open(self.path, 'r', encoding='utf-8') as f:
+            # Read with a scoped handle: persistent handles would keep the file
+            # locked on Windows and break temp-dir cleanup.
+            with open(self.path, 'r', encoding='utf-8', newline='') as f:
                 f.seek(self._offsets[idx])
                 row = json.loads(f.readline())
-                if column:
-                    return row[column]
-                return row
+            if column:
+                return row[column]
+            return row
                 
         elif self._file_type == 'csv':
             with open(self.path, 'r', encoding='utf-8', newline='') as f:
                 f.seek(self._offsets[idx])
                 reader = csv.reader(f)
                 values = next(reader)
-                row = dict(zip(self._columns, values))
-                if column:
-                    return row[column]
-                return row
+            row = dict(zip(self._columns, values))
+            if column:
+                return row[column]
+            return row
                 
         elif self._file_type == 'parquet':
-            # Map idx to row group
-            row_group_index = 0
-            row_in_group = idx
-            for i in range(self._pq_file.num_row_groups):
-                num_rows = self._pq_meta.row_group(i).num_rows
-                if row_in_group < num_rows:
-                    row_group_index = i
-                    break
-                row_in_group -= num_rows
+            # Map idx to row group via precomputed offsets (O(log G))
+            row_group_index = bisect.bisect_right(self._rg_offsets, idx) - 1
+            row_in_group = idx - self._rg_offsets[row_group_index]
             
             # Optimization: Read specific column only if requested
             cols_to_read = [column] if column else self._columns
             
-            # Read just the necessary columns from that row group
-            table = self._pq_file.read_row_group(row_group_index, columns=cols_to_read)
+            # Read just the necessary columns from that row group (cached)
+            table = self._read_row_group(row_group_index, cols_to_read)
             
             if column:
                 # If single column requested, return the value directly
@@ -407,7 +436,7 @@ class MappedFlatDataset(FlatDataset):
 
         # Peek first row to determine columns
         if self._length > 0:
-            first_row = self.map_fn(parent_dataset.get_value(0))
+            first_row = self.map_fn(parent_dataset[0])
             self._columns = list(first_row.keys())
 
         if self.in_memory:
@@ -425,7 +454,7 @@ class MappedFlatDataset(FlatDataset):
         '''
         self._data = []
         for i in range(self._length):
-            row = self.parent_dataset.get_value(i)
+            row = self.parent_dataset[i]
             mapped_row = self.map_fn(row)
             self._data.append(mapped_row)
 
@@ -448,7 +477,7 @@ class MappedFlatDataset(FlatDataset):
             return row
 
         # Lazy loading: fetch from parent and apply mapping
-        parent_row = self.parent_dataset.get_value(idx)
+        parent_row = self.parent_dataset[idx]
         mapped_row = self.map_fn(parent_row)
         if column:
             return mapped_row[column]

@@ -34,7 +34,7 @@ class ChatChunk:
     finish_reason: Optional[str] = None
 
 
-def chat(
+def _chat_stream(
     model: CausalLanguageModel,
     tokenizer: PackedTokenizer,
     device: torch.device,
@@ -97,8 +97,6 @@ def chat(
     Yields:
         ChatChunk: Generated text chunks containing content and Chain of Thought states.
     '''
-    model.eval()
-
     capabilities = model_modalities(model)
     default_patch_size, default_audio_stride, default_mel_bins = modal_config(model)
     patch_size = default_patch_size if patch_size is None else int(patch_size)
@@ -205,6 +203,10 @@ def chat(
 
         # Decode
         stopped = False
+        first_cache = (
+            next(iter(kv_cache.layer_caches.values()))
+            if len(kv_cache.layer_caches) > 0 else None
+        )
         for _ in range(max_new_tokens - 1):
             token_val = next_token.item()
 
@@ -229,10 +231,9 @@ def chat(
                 
             if cot_ended: cot_ended = False
 
-            current_pos = 0
-            if len(kv_cache.layer_caches) > 0:
+            if first_cache is None and len(kv_cache.layer_caches) > 0:
                 first_cache = next(iter(kv_cache.layer_caches.values()))
-                current_pos = first_cache.seq_length
+            current_pos = first_cache.seq_length if first_cache is not None else 0
 
             outputs = model.forward(
                 input_ids=next_token,
@@ -241,6 +242,10 @@ def chat(
             )
             if outputs.past_key_values is not None:
                 kv_cache = outputs.past_key_values
+                first_cache = (
+                    next(iter(kv_cache.layer_caches.values()))
+                    if len(kv_cache.layer_caches) > 0 else None
+                )
 
             sampler.constraint = constraint if (constraint is not None and not is_cot) else None
             next_token = sampler(outputs.logits[:, -1, :], input_ids=buffer[:, :filled])
@@ -251,3 +256,42 @@ def chat(
     complete = stopped and (constraint is None or constraint.is_complete)
     yield ChatChunk(content='', is_cot=False, cot_ended=False,
                     finish_reason='stop' if complete else 'length')
+
+
+def chat(
+    model: CausalLanguageModel,
+    tokenizer: PackedTokenizer,
+    device: torch.device,
+    messages: List[Dict[str, Any]],
+    max_new_tokens: int = 1024,
+    temperature: float = 0.3,
+    top_k: Optional[int] = None,
+    top_p: Optional[float] = None,
+    enable_thinking: bool = True,
+    response_format: Optional[Dict[str, Any]] = None,
+    patch_size: Optional[int] = None,
+    audio_pool_stride: Optional[int] = None,
+    num_mel_bins: Optional[int] = None,
+) -> Generator[ChatChunk, None, None]:
+    '''Streaming chat generation; restores the model's training mode when done.'''
+    was_training = model.training
+    model.eval()
+    try:
+        yield from _chat_stream(
+            model, tokenizer, device, messages,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            enable_thinking=enable_thinking,
+            response_format=response_format,
+            patch_size=patch_size,
+            audio_pool_stride=audio_pool_stride,
+            num_mel_bins=num_mel_bins,
+        )
+    finally:
+        if was_training:
+            model.train()
+
+
+chat.__doc__ = _chat_stream.__doc__

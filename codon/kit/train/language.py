@@ -85,9 +85,8 @@ def run_chat_turn(
         print_full (bool): If True, also print the full decoded sequence (incl. prompt).
     '''
     print(f'\n[*] Chat turn (Step {step})...')
-    model_instance.eval()
-
     was_training = model_instance.training
+    model_instance.eval()
     try:
         # Build the prompt via Session so the chat template is faithfully reproduced.
         # Modality placeholder parameters (patch size / audio pooling stride / mel bins) are derived from the model.

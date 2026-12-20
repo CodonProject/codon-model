@@ -1,4 +1,10 @@
-from .attention import AttentionOutput, MultiHeadAttention, MultiHeadAttentionKEV
+from .attention import (
+    AttentionOutput,
+    GatedDeltaAttention,
+    KimiDeltaAttention,
+    MultiHeadAttention,
+    MultiHeadAttentionKEV,
+)
 from .attention_residuals import AttnResState, AttnResOutput, AttnResWrapper
 from .value_residual import ValueResidualGate, ValueResidualState
 from .hyper_connections import HyperConnection, HyperConnectionBlock, HyperConnectionOutput
@@ -70,6 +76,8 @@ from .engram import (
 __all__ = [
     # attention
     'AttentionOutput',
+    'GatedDeltaAttention',
+    'KimiDeltaAttention',
     'MultiHeadAttention',
     'MultiHeadAttentionKEV',
     # attention_residuals

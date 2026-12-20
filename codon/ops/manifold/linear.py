@@ -12,7 +12,7 @@ if JIT:
     @triton.jit
     def manifold_linear_fuse_kernel_forward(
         c_ptr, scale_ptr, bias_ptr, out_ptr,
-        kappa_val, lambda_val,
+        kappa_ptr, lambda_ptr,
         n_elements, N,
         BLOCK_SIZE: tl.constexpr, RULE_IS_NEAR: tl.constexpr
     ):
@@ -24,6 +24,8 @@ if JIT:
         block_start = pid * BLOCK_SIZE
         offsets = block_start + tl.arange(0, BLOCK_SIZE)
         mask = offsets < n_elements
+        kappa_val = tl.load(kappa_ptr).to(tl.float32)
+        lambda_val = tl.load(lambda_ptr).to(tl.float32)
         
         # Determine which feature (column) this thread is computing
         feat_idx = offsets % N
@@ -61,8 +63,8 @@ if JIT:
     @triton.jit
     def manifold_linear_fuse_kernel_backward(
         grad_out_ptr, c_ptr, scale_ptr,
-        grad_c_ptr, grad_k_ptr, grad_l_ptr, grad_s_ptr, grad_b_ptr,
-        kappa_val, lambda_val,
+        grad_c_ptr, grad_k_ptr, grad_l_ptr, grad_s_ptr,
+        kappa_ptr, lambda_ptr,
         n_elements, N,
         BLOCK_SIZE: tl.constexpr, RULE_IS_NEAR: tl.constexpr
     ):
@@ -74,6 +76,8 @@ if JIT:
         block_start = pid * BLOCK_SIZE
         offsets = block_start + tl.arange(0, BLOCK_SIZE)
         mask = offsets < n_elements
+        kappa_val = tl.load(kappa_ptr).to(tl.float32)
+        lambda_val = tl.load(lambda_ptr).to(tl.float32)
         feat_idx = offsets % N
 
         # Load gradients and saved tensors
@@ -102,7 +106,6 @@ if JIT:
         sin_teff = tl.sin(effective_theta)
         
         grad_s = grad_out * cos_teff
-        grad_b = grad_out
 
         # -- Gradients for Theta_eff --
         g_teff = grad_out * (-scale * sin_teff)
@@ -138,16 +141,21 @@ if JIT:
 
         # Store gradients to HBM
         tl.store(grad_c_ptr + offsets, grad_c, mask=mask)
-        tl.store(grad_k_ptr + offsets, grad_k, mask=mask)
-        tl.store(grad_l_ptr + offsets, grad_l, mask=mask)
         tl.store(grad_s_ptr + offsets, grad_s, mask=mask)
-        tl.store(grad_b_ptr + offsets, grad_b, mask=mask)
+        # Scalar (kappa/lambda) gradients: reduce within each program and write
+        # one partial per program instead of a full n_elements grid.
+        grad_k_part = tl.sum(tl.where(mask, grad_k, 0.0), axis=0)
+        grad_l_part = tl.sum(tl.where(mask, grad_l, 0.0), axis=0)
+        tl.store(grad_k_ptr + pid, grad_k_part)
+        tl.store(grad_l_ptr + pid, grad_l_part)
 
 
     class ManifoldLinearFuseFunction(torch.autograd.Function):
         @staticmethod
         def forward(ctx, cosine, kappa, lambda_rate, scale, bias, rule):
             cosine = cosine.contiguous()
+            kappa = kappa.contiguous()
+            lambda_rate = lambda_rate.contiguous()
             scale = scale.contiguous()
             bias = bias.contiguous()
 
@@ -160,7 +168,7 @@ if JIT:
 
             manifold_linear_fuse_kernel_forward[grid](
                 cosine, scale, bias, out,
-                kappa.item(), lambda_rate.item(),
+                kappa, lambda_rate,
                 n_elements, N,
                 BLOCK_SIZE=1024, RULE_IS_NEAR=rule_is_near
             )
@@ -175,12 +183,14 @@ if JIT:
             rule = ctx.rule
             grad_out = grad_out.contiguous()
 
-            # Allocate gradient grids
+            # Allocate gradient buffers: full grids only for cosine and scale;
+            # kappa/lambda get one scalar partial per program.
+            BLOCK_SIZE = 1024
+            num_blocks = triton.cdiv(cosine.numel(), BLOCK_SIZE)
             grad_c = torch.empty_like(cosine)
-            grad_k_grid = torch.empty_like(cosine)
-            grad_l_grid = torch.empty_like(cosine)
             grad_s_grid = torch.empty_like(cosine)
-            grad_b_grid = torch.empty_like(cosine)
+            grad_k_parts = torch.empty(num_blocks, device=cosine.device, dtype=torch.float32)
+            grad_l_parts = torch.empty(num_blocks, device=cosine.device, dtype=torch.float32)
 
             n_elements = cosine.numel()
             N = cosine.size(-1)
@@ -189,22 +199,22 @@ if JIT:
 
             manifold_linear_fuse_kernel_backward[grid](
                 grad_out, cosine, scale,
-                grad_c, grad_k_grid, grad_l_grid, grad_s_grid, grad_b_grid,
-                kappa.item(), lambda_rate.item(),
+                grad_c, grad_k_parts, grad_l_parts, grad_s_grid,
+                kappa, lambda_rate,
                 n_elements, N,
-                BLOCK_SIZE=1024, RULE_IS_NEAR=rule_is_near
+                BLOCK_SIZE=BLOCK_SIZE, RULE_IS_NEAR=rule_is_near
             )
 
-            # Python-level reduction
-            grad_kappa = grad_k_grid.sum().view_as(kappa)
-            grad_lambda = grad_l_grid.sum().view_as(lambda_rate)
+            grad_kappa = grad_k_parts.sum().to(kappa.dtype).view_as(kappa)
+            grad_lambda = grad_l_parts.sum().to(lambda_rate.dtype).view_as(lambda_rate)
 
-            # Gate lambda gradients based on forward clamp bounds
-            l_val = lambda_rate.item()
-            if l_val <= 1e-6 or l_val >= 1.0 - 1e-4:
-                grad_lambda.zero_()
+            # Gate lambda gradients based on forward clamp bounds (device-side, no sync)
+            lambda_clamped = (lambda_rate <= 1e-6) | (lambda_rate >= 1.0 - 1e-4)
+            grad_lambda = torch.where(
+                lambda_clamped, torch.zeros_like(grad_lambda), grad_lambda
+            )
 
             grad_scale = grad_s_grid.view(-1, N).sum(dim=0).view_as(scale)
-            grad_bias = grad_b_grid.view(-1, N).sum(dim=0).view_as(bias)
+            grad_bias = grad_out.view(-1, N).sum(dim=0).view_as(bias)
 
             return grad_c, grad_kappa, grad_lambda, grad_scale, grad_bias, None

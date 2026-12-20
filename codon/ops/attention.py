@@ -1,4 +1,6 @@
 from codon import *
+from functools import lru_cache
+import torch.utils._pytree as _pytree
 
 
 @dataclass
@@ -18,6 +20,14 @@ class AttentionOutput:
     payload: Optional[dict] = None
 
 
+# Register as a pytree node so torch.export can handle blocks that return the
+# dataclass directly (e.g. `torch.export.export(block, (x,))`), not only wrappers
+# that unwrap `.output`. Non-tensor fields (None / cache objects / payload dicts)
+# are handled by the dataclass flatten/unflatten functions.
+if hasattr(_pytree, 'register_dataclass') and AttentionOutput not in _pytree.SUPPORTED_NODES:
+    _pytree.register_dataclass(AttentionOutput)
+
+
 # torch >= 2.5 SDPA natively supports GQA (`enable_gqa`), avoiding the copy of K/V to the query head count.
 # Probe it with one tiny-tensor call instead of inspect.signature (that builtin has no signature on some platforms).
 def _probe_gqa_sdpa() -> bool:
@@ -34,13 +44,35 @@ def _probe_gqa_sdpa() -> bool:
 _SUPPORTS_GQA_SDPA = _probe_gqa_sdpa()
 
 
+def _is_tracing_or_compiling() -> bool:
+    '''True while tracing/exporting/compiling; tensor caches must not be used then.'''
+    if torch.jit.is_tracing() or torch.onnx.is_in_onnx_export():
+        return True
+    try:
+        if torch.compiler.is_compiling():
+            return True
+    except Exception:
+        pass
+    return False
+
+
+@lru_cache(maxsize=32)
+def _cached_additive_causal_mask(tgt_len: int, src_len: int, dtype, device) -> torch.Tensor:
+    # Build outside inference_mode so the cached constant can be reused from a
+    # normal (grad-enabled) forward as well.
+    with torch.inference_mode(False):
+        causal = torch.tril(
+            torch.ones((tgt_len, src_len), device=device, dtype=torch.bool),
+            diagonal=src_len - tgt_len,
+        ).view(1, 1, tgt_len, src_len)
+        return torch.zeros((), dtype=dtype, device=device).masked_fill(~causal, float('-inf'))
+
+
 def _additive_causal_mask(tgt_len: int, src_len: int, dtype, device) -> torch.Tensor:
     '''Right-bottom aligned additive causal mask [1, 1, tgt_len, src_len], dtype matching query.'''
-    causal = torch.tril(
-        torch.ones((tgt_len, src_len), device=device, dtype=torch.bool),
-        diagonal=src_len - tgt_len,
-    ).view(1, 1, tgt_len, src_len)
-    return torch.zeros((), dtype=dtype, device=device).masked_fill(~causal, float('-inf'))
+    if _is_tracing_or_compiling():
+        return _cached_additive_causal_mask.__wrapped__(tgt_len, src_len, dtype, device)
+    return _cached_additive_causal_mask(tgt_len, src_len, dtype, device)
 
 
 def _expand_gqa_heads(key_states, value_states, num_q_heads: int):
@@ -127,20 +159,29 @@ def apply_attention(
                 attention_mask.size(0), 1, 1, attention_mask.size(-1)
             )
 
-        # Match query dtype rather than forcing FP32, so mixed-precision graphs
-        # (e.g. FP16 ONNX exports) stay type-consistent end-to-end.
-        if attention_mask.dtype != query_states.dtype:
-            attention_mask = attention_mask.to(query_states.dtype)
+        # 0/1 mask detection: bool/integer masks are 0/1 by convention, so they
+        # need no host sync. Only float masks not declared additive need the
+        # max/min probe that distinguishes 0/1 masks from additive ones.
+        mask_is_binary = (
+            not attention_mask.dtype.is_floating_point
+            and not attention_mask.dtype.is_complex
+        )
+        if not additive_mask and not mask_is_binary and attention_mask.dtype.is_floating_point:
+            mask_is_binary = bool(
+                attention_mask.max() <= 1.0 and attention_mask.min() >= 0
+            )
 
-        if not additive_mask and attention_mask.max() <= 1.0 and attention_mask.min() >= 0:
-            # 0/1 (incl. bool) mask: 0 = masked -> -inf; additive masks (with -inf / large negatives) are kept as is.
-            neg_inf = torch.tensor(
-                float('-inf'), dtype=attention_mask.dtype, device=attention_mask.device
+        if mask_is_binary:
+            # 0 = masked -> -inf; 1 = keep -> 0. Build directly in the query
+            # dtype; no scalar tensors and no extra cast/copy.
+            keep = attention_mask != 0
+            attention_mask = torch.zeros_like(keep, dtype=query_states.dtype).masked_fill_(
+                ~keep, float('-inf')
             )
-            zero = torch.tensor(
-                0.0, dtype=attention_mask.dtype, device=attention_mask.device
-            )
-            attention_mask = torch.where(attention_mask == 0, neg_inf, zero)
+        elif attention_mask.dtype != query_states.dtype:
+            # Match query dtype rather than forcing FP32, so mixed-precision graphs
+            # (e.g. FP16 ONNX exports) stay type-consistent end-to-end.
+            attention_mask = attention_mask.to(query_states.dtype)
 
     # ---- fast path: hand what the backend can take without building a mask ourselves ----
     # The goal is to let the flash / mem-efficient backend receive `is_causal=True` (no mask, fused kernel).

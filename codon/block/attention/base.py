@@ -212,6 +212,14 @@ class BasicLinearAttention(BasicAttention):
             )
 
         # 3. per-token causal state recurrence
+        # Keep the running state in local (differentiable) tensors so every token receives gradients;
+        # the cache is updated once at the end with the detached total increment, so subsequent
+        # (inference) steps still see the accumulated state. Updating the cache inside the loop would
+        # detach the past state and cut the gradient of all earlier tokens.
+        running_state = past_key_value.state
+        running_norm = past_key_value.norm_state if (use_norm and past_key_value.norm_state is not None) else None
+        total_state_inc = None
+        total_norm_inc = None
         outputs = []
         for t in range(q_len):
             q_t = q_feat[:, :, t:t+1, :]     # [B, H, 1, D]
@@ -230,8 +238,11 @@ class BasicLinearAttention(BasicAttention):
             norm_inc = k_g.sum(dim=-1) if use_norm else None       # [B, H, 1]
 
             # Compute the output with the state that already includes this step -> causal (the current token sees itself)
-            S_t = state_inc if past_key_value.state is None else (past_key_value.state + state_inc)
-            z_t = norm_inc if norm_inc is None or past_key_value.norm_state is None else (past_key_value.norm_state + norm_inc)
+            running_state = state_inc if running_state is None else (running_state + state_inc)
+            if use_norm:
+                running_norm = norm_inc if running_norm is None else (running_norm + norm_inc)
+            S_t = running_state
+            z_t = running_norm if use_norm else None
 
             num = torch.matmul(q_t, S_t)                           # [B, H, 1, Dv]
             if z_t is not None:
@@ -241,12 +252,16 @@ class BasicLinearAttention(BasicAttention):
             out = num.transpose(1, 2).reshape(batch_size, 1, self.num_heads * self.head_dim)  # [B,1,D]
             outputs.append(out)
 
-            # Accumulate the state into the cache (for the next token)
-            past_key_value.update(
-                state_inc.detach(),
-                steps=1,
-                norm_increment=norm_inc.detach() if norm_inc is not None else None,
-            )
+            total_state_inc = state_inc if total_state_inc is None else (total_state_inc + state_inc)
+            if norm_inc is not None:
+                total_norm_inc = norm_inc if total_norm_inc is None else (total_norm_inc + norm_inc)
+
+        # Accumulate the total state into the cache (for the next token/segment)
+        past_key_value.update(
+            total_state_inc.detach(),
+            steps=q_len,
+            norm_increment=total_norm_inc.detach() if total_norm_inc is not None else None,
+        )
 
         output = torch.cat(outputs, dim=1)                         # [B, L, D]
         output = self.o_proj(self.dropout(output))

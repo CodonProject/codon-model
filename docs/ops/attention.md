@@ -211,3 +211,46 @@ The pre-allocated path is flat (~30–80 µs/step); concatenation grows linearly
 (~17 → 140 → 298 µs/step) and additionally churns the allocator, which at 8k
 context produced occasional 40 ms/step stalls. For a single layer the end-to-end
 decode difference is hidden under launch overhead; it matters at depth.
+
+---
+
+## Triton Kernels & Compatibility
+
+Triton kernels live in `codon/ops/attn_cuda/` and are **opt-in** (`use_triton=True`).
+`codon/ops/attn_cuda/_dispatch.py` centralises eligibility so blocks and kernels agree:
+
+| Requirement | `triton_attention_eligible` |
+|-------------|-----------------------------|
+| Device / Triton | CUDA and Triton available |
+| Dtype | fp16 / bf16 / fp32 (`TRITON_ATTN_DTYPES`) |
+| Shape | `q_len > 1` (prefill; decode uses the torch path) |
+| Features | no `output_attentions`, no dropout, no explicit `attention_mask` |
+| Autograd | forward-only kernels — rejected when grad is enabled and an input requires grad |
+| Export | not eligible under `is_exporting()` / FakeTensor / meta tensors (falls back to torch) |
+| Dims | power-of-two head dims `>= 16`; GQA also requires `num_heads % num_kv_heads == 0` |
+
+Kernel-specific notes:
+
+- **GQA** (`triton_gqa_forward`): supports `is_causal` (right-bottom aligned for
+  `q_len != kv_len`), fp32 accumulates with `input_precision="ieee"`; non-causal by
+  default at kernel level, blocks pass `self.is_causal`.
+- **HCA / CSA** (`triton_hca_forward` / `triton_csa_forward`): non-causal only;
+  latent/compressed dims and head dims are `tl.constexpr`; blocks gate on
+  `not use_qk_norm` (and CSA requires `num_kv_heads == num_heads`).
+- **MLA** (`triton_mla_forward`): supports `is_causal`; `D_c`, `D_p`, `R_kv` must
+  be power-of-two `>= 16` and `D = D_c + D_p` power-of-two; `D_c + D_p >= 16`.
+- All kernels fix the online-softmax mask handling so fully-masked tiles never
+  produce `NaN` (`p = exp(qk - m_next)` formulation).
+- Block wrappers (`MultiHeadAttention`, `MultiHeadAttentionLegacy`) never swallow
+  kernel errors: eligibility is decided up front and fallback is explicit.
+
+### Export & Precision
+
+- `torch.export` / FakeTensor: `codon.ops.meta.is_exporting()` and `is_meta()` make
+  `parallel_scan`, `linear_recurrence_scan`, `chunk_gated_delta_rule`,
+  `chunk_kimi_delta_rule`, and attention blocks fall back to export-safe torch paths.
+- `chunk_gated_delta_rule` / `chunk_kimi_delta_rule` / `solve_unit_lower` compute in
+  fp64 when inputs are fp64 (not silently downcast to fp32) and disable autocast on
+  their accumulation paths; Triton chunk/scan paths accumulate in fp32.
+- Compatibility matrix is exercised by `test/test_compat.py` (kernels vs reference,
+  constraint rejection, export, block integration, fp64 chunk precision).

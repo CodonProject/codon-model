@@ -121,6 +121,8 @@ from codon.utils.data import FlatDataset
 dataset = FlatDataset('data.jsonl')
 texts = dataset['text']  # Get text column
 
+# 列视图、映射视图与嵌套 FlatDataset 均遵循父数据集的访问顺序（含 shuffle）
+
 for text in texts:
     print(text)
 ```

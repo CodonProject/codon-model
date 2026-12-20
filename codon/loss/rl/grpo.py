@@ -46,7 +46,12 @@ class GRPOLoss(BasicLoss):
         centered = rewards - rewards.mean(dim=-1, keepdim=True)
         if not scale:
             return centered
-        return centered / (rewards.std(dim=-1, keepdim=True) + eps)
+        # A singleton group (G == 1) has zero deviation by definition; torch.std
+        # (unbiased) would emit NaN / a degrees-of-freedom warning there.
+        if rewards.shape[-1] < 2:
+            return centered
+        std = rewards.std(dim=-1, keepdim=True)
+        return centered / (std + eps)
 
     # ------------------------------------------------------------------ #
 
@@ -83,7 +88,7 @@ class GRPOLoss(BasicLoss):
                 raise ValueError('kl_beta > 0 requires ref_logprobs')
             lr_ref = policy_logprobs - ref_logprobs      # log(π_θ/π_ref)
             if self.kl_estimator == 'k1':
-                kl_per_token = (torch.exp(lr_ref) - 1.0) - lr_ref
+                kl_per_token = lr_ref
             else:  # k3
                 kl_per_token = torch.exp(lr_ref) - lr_ref - 1.0
 
@@ -95,12 +100,11 @@ class GRPOLoss(BasicLoss):
             loss = (per_token * token_mask).sum() / denom
             pol_loss = (per_token_policy * token_mask).sum() / denom
             kl_loss = (kl_per_token * token_mask).sum() / denom
-            approx_kl = (((torch.exp(log_ratio) - 1.0) - log_ratio)
-                         * token_mask).sum() / denom
+            approx_kl = ((ratio - 1.0 - log_ratio) * token_mask).sum() / denom
             clip_ratio = (((ratio < eps_lo) | (ratio > eps_hi)).float()
                           * token_mask).sum() / denom
             mean_ratio = (ratio * token_mask).sum() / denom
-            n_tok = float(denom)
+            n_tok_tensor = denom.float()
         else:
             # Sequence-level: mean over per-sequence means
             seq_denom = token_mask.sum(-1).clamp(min=1)
@@ -110,22 +114,31 @@ class GRPOLoss(BasicLoss):
                         / seq_denom).mean()
             kl_loss = ((kl_per_token * token_mask).sum(-1)
                        / seq_denom).mean()
-            approx_kl = ((((torch.exp(log_ratio) - 1.0) - log_ratio)
+            approx_kl = (((ratio - 1.0 - log_ratio)
                           * token_mask).sum(-1) / seq_denom).mean()
             clip_ratio = ((((ratio < eps_lo) | (ratio > eps_hi)).float()
                            * token_mask).sum(-1) / seq_denom).mean()
             mean_ratio = ((ratio * token_mask).sum(-1) / seq_denom).mean()
-            n_tok = float(token_mask.sum())
+            n_tok_tensor = token_mask.sum().float()
 
         with torch.no_grad():
+            stats = torch.stack([
+                loss.detach().float(),
+                pol_loss.detach().float(),
+                kl_loss.detach().float(),
+                approx_kl.float(),
+                clip_ratio.float(),
+                mean_ratio.float(),
+                n_tok_tensor,
+            ]).tolist()
             metrics = {
-                'loss/total': loss.item(),
-                'loss/policy': float(pol_loss),
-                'loss/kl': float(kl_loss) * self.kl_beta,
-                'approx_kl': float(approx_kl),
-                'clip_ratio': float(clip_ratio),
-                'mean_ratio': float(mean_ratio),
-                'num_tokens': n_tok,
+                'loss/total': stats[0],
+                'loss/policy': stats[1],
+                'loss/kl': stats[2] * self.kl_beta,
+                'approx_kl': stats[3],
+                'clip_ratio': stats[4],
+                'mean_ratio': stats[5],
+                'num_tokens': stats[6],
             }
         return LossOutput(loss=loss, metrics=metrics)
 

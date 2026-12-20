@@ -12,7 +12,14 @@ from .kda import (
     recurrent_kimi_delta_rule,
     chunk_kimi_delta_rule,
 )
-from .linalg import linear_recurrence_scan, solve_unit_lower
+from ..scan import linear_recurrence_scan
+from .linalg import solve_unit_lower
+from ._dispatch import (
+    TRITON_ATTN_DTYPES,
+    triton_dim_ok,
+    triton_gqa_shape_ok,
+    triton_attention_eligible,
+)
 
 __all__ = [
     'triton_gqa_forward',
@@ -31,4 +38,8 @@ __all__ = [
     'chunk_kimi_delta_rule',
     'linear_recurrence_scan',
     'solve_unit_lower',
+    'TRITON_ATTN_DTYPES',
+    'triton_dim_ok',
+    'triton_gqa_shape_ok',
+    'triton_attention_eligible',
 ]

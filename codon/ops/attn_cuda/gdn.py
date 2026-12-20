@@ -9,18 +9,21 @@ Three implementations, numerically equivalent (err < 1e-6 in float32):
 The cross-chunk state recurrence S_{i+1} = A_tilde_i @ S_i + B_tilde_i is a first-order linear recurrence (sequence dependent).
 The old version advanced one chunk at a time in a python for loop, firing 4~5 kernels per chunk; on this machine
 (Windows/WDDM) a single kernel launch costs ~320 us, so at L=2048 that loop alone took 70 ms. It now goes through
-the parallel prefix scan of `linalg.linear_recurrence_scan` (log2(N) rounds of batched matmul), which brought
-the whole chunk operator from 27.8 ms down to ~5 ms at L=512.
+the shared `linear_recurrence_scan` operator (`codon.ops.scan`: one Triton scan kernel per forward / backward on CUDA,
+Hillis-Steele torch fallback otherwise).
 
 Since then `chunk_gated_delta_rule_triton` is no longer a separate implementation: the old Triton kernel down-cast the
 accumulator of the cross-iteration `tl.dot` to tf32, which degraded accuracy (see the _s_scan notes in git history),
 while the pure-torch parallel scan already reduced the kernel count of this step to very few, so both share one path.
 This name is only kept so that existing imports keep working.
 '''
+import functools
+
 import torch
 import torch.nn.functional as F
 
-from .linalg import linear_recurrence_scan, solve_unit_lower
+from ..scan import linear_recurrence_scan
+from .linalg import solve_unit_lower
 
 try:
     import triton  # noqa: F401
@@ -30,9 +33,26 @@ except Exception:
     HAS_TRITON = False
 
 
+def _disable_autocast(fn):
+    '''Force the operator to always compute in an explicit dtype (fp32 / fp64).
+
+    Mirrors ``kda._disable_autocast``: inside ``torch.autocast`` the matmuls are
+    on the autocast whitelist and would be downcast to bf16/fp16, conflicting
+    with the explicit compute-dtype intermediates of the chunk implementation.
+    '''
+
+    @functools.wraps(fn)
+    def wrapper(q, k, v, beta, g, *args, **kwargs):
+        with torch.autocast(device_type=q.device.type, enabled=False):
+            return fn(q, k, v, beta, g, *args, **kwargs)
+
+    return wrapper
+
+
 # ============================================================
 # Token-by-token recurrence (for decoding)
 # ============================================================
+@_disable_autocast
 def recurrent_gated_delta_rule(q, k, v, beta, g, S=None):
     """
     Token-by-token recurrence (for decoding).
@@ -58,10 +78,16 @@ def recurrent_gated_delta_rule(q, k, v, beta, g, S=None):
 # ============================================================
 # Chunk-wise parallel (for training / prefill)
 # ============================================================
+@_disable_autocast
 def _chunk_gated_delta_rule(q, k, v, beta, g, S=None, chunk_size=64):
-    '''Common implementation of the chunk version (computed in fp32, output cast back to the input dtype).'''
+    '''Common implementation of the chunk version.
+
+    Compute dtype is fp32 for fp16/bf16/fp32 inputs and fp64 for fp64 inputs;
+    the output is cast back to the input dtype.
+    '''
     orig_dtype = q.dtype
-    if orig_dtype != torch.float32:
+    compute_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32
+    if orig_dtype != compute_dtype:
         q, k, v, beta, g = (t.float() for t in (q, k, v, beta, g))
         S = None if S is None else S.float()
 
@@ -83,8 +109,8 @@ def _chunk_gated_delta_rule(q, k, v, beta, g, S=None, chunk_size=64):
     dev = q.device
     tril = torch.tril(torch.ones(C, C, dtype=torch.bool, device=dev))
     strict_tril = torch.tril(torch.ones(C, C, dtype=torch.bool, device=dev), diagonal=-1)
-    eye_c = torch.eye(C, device=dev)
-    eye_k = torch.eye(Dk, device=dev)
+    eye_c = torch.eye(C, device=dev, dtype=q.dtype)
+    eye_k = torch.eye(Dk, device=dev, dtype=q.dtype)
 
     # D_ij = exp(gamma_i - gamma_j) (i>=j), upper triangle is 0; [B,H,N,C,C] is small, done in one shot
     decay_mask = (g[..., :, None] - g[..., None, :]).masked_fill(~tril, float("-inf")).exp()
@@ -118,7 +144,8 @@ def _chunk_gated_delta_rule(q, k, v, beta, g, S=None, chunk_size=64):
 def chunk_gated_delta_rule(q, k, v, beta, g, S=None, chunk_size=64):
     """
     Chunk-wise parallel (for training / prefill), numerically equivalent to the recurrent version.
-    Shapes follow recurrent_gated_delta_rule; accepts bf16/fp16 inputs (computed in fp32 internally).
+    Shapes follow recurrent_gated_delta_rule; accepts bf16/fp16/fp32 (computed in fp32
+    internally) and fp64 (computed in fp64 internally).
     """
     return _chunk_gated_delta_rule(q, k, v, beta, g, S, chunk_size)
 
@@ -127,8 +154,8 @@ def chunk_gated_delta_rule_triton(q, k, v, beta, g, S=None, chunk_size=64):
     """
     Historical entry point: same implementation as chunk_gated_delta_rule.
 
-    The cross-chunk scan has been replaced by a pure-torch parallel prefix scan (log2(N) rounds of batched matmul),
-    one to two orders of magnitude fewer kernel launches than the per-chunk python loop; the original Triton kernel was removed
-    because the cross-iteration `tl.dot` was reduced to tf32, degrading accuracy.
+    The cross-chunk scan goes through the shared `codon.ops.scan.linear_recurrence_scan` (Triton scan kernel on CUDA,
+    Hillis-Steele torch fallback otherwise), one to two orders of magnitude fewer kernel launches than the per-chunk python loop;
+    the original Triton kernel was replaced because its cross-iteration `tl.dot` was reduced to tf32, degrading accuracy.
     """
     return _chunk_gated_delta_rule(q, k, v, beta, g, S, chunk_size)
