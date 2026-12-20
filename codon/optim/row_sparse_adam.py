@@ -195,17 +195,30 @@ class RowSparseAdam(BasicOptimizer):
             new_ids = unique[new_mask]
             n_new = new_ids.numel()
             dtype = state_dtype or param.dtype
-            pad = torch.zeros(
-                (n_new, head_dim), dtype=dtype, device=param.device
-            )
-            row_ids = torch.cat([row_ids, new_ids])
-            exp_avg = torch.cat([exp_avg, pad], 0)
-            exp_avg_sq = torch.cat([exp_avg_sq, pad.clone()], 0)
-            order = torch.argsort(row_ids)
-            row_ids = row_ids[order]
-            exp_avg = exp_avg[order]
-            exp_avg_sq = exp_avg_sq[order]
-            slot = torch.searchsorted(row_ids, unique)
+            if row_ids.numel() == 0:
+                # First touch: ``unique`` is already sorted (it comes from a
+                # coalesced COO gradient), so skip the concat/argsort/searchsorted
+                # round-trip entirely.
+                row_ids = new_ids
+                exp_avg = torch.zeros(
+                    (n_new, head_dim), dtype=dtype, device=param.device
+                )
+                exp_avg_sq = torch.zeros(
+                    (n_new, head_dim), dtype=dtype, device=param.device
+                )
+                slot = torch.arange(n_new, device=param.device)
+            else:
+                pad = torch.zeros(
+                    (n_new, head_dim), dtype=dtype, device=param.device
+                )
+                row_ids = torch.cat([row_ids, new_ids])
+                exp_avg = torch.cat([exp_avg, pad], 0)
+                exp_avg_sq = torch.cat([exp_avg_sq, pad], 0)
+                order = torch.argsort(row_ids)
+                row_ids = row_ids[order]
+                exp_avg = exp_avg[order]
+                exp_avg_sq = exp_avg_sq[order]
+                slot = torch.searchsorted(row_ids, unique)
             state['row_ids'] = row_ids
             state['exp_avg'] = exp_avg
             state['exp_avg_sq'] = exp_avg_sq

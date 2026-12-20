@@ -189,23 +189,30 @@ def auto_vision_train(
     optimizer_g.step()
     
     # Calculate codebook utilization if applicable
+    # Collect the scalars into one tensor so the step pays a single GPU->CPU
+    # sync instead of one per loss component.
+    scalars = [loss_g, loss_d, loss_recon, loss_perceptual_val,
+               loss_quant_val, loss_adv]
+    if encoder_out.perplexity is not None:
+        scalars.append(encoder_out.perplexity)
+    values = torch.stack([s.detach().float() for s in scalars]).tolist()
+    (loss_g_val, loss_d_val, loss_recon_val, loss_perceptual_val_out,
+     loss_quant_val_out, loss_adv_val, *rest) = values
+    perplexity_val = float(rest[0]) if rest else 0.0
+
     usage_rate = 0.0
     if encoder_out.indices is not None:
         indices = encoder_out.indices
         unique_indices = torch.unique(indices)
         usage_rate = unique_indices.numel() / codebook_size
 
-    perplexity_val = 0.0
-    if encoder_out.perplexity is not None:
-        perplexity_val = encoder_out.perplexity.item()
-
     return AutoVisionTrainResult(
-        loss_g=loss_g.item(),
-        loss_d=loss_d.item(),
-        loss_recon=loss_recon.item(),
-        loss_perceptual=loss_perceptual_val.item(),
-        loss_quant=loss_quant_val.item(),
-        loss_adv=loss_adv.item(),
+        loss_g=loss_g_val,
+        loss_d=loss_d_val,
+        loss_recon=loss_recon_val,
+        loss_perceptual=loss_perceptual_val_out,
+        loss_quant=loss_quant_val_out,
+        loss_adv=loss_adv_val,
         codebook_usage_rate=float(usage_rate),
         perplexity=float(perplexity_val),
         real_patches=real_patches,

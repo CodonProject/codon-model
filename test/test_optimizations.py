@@ -212,3 +212,178 @@ def test_manifold_conv_kernel_matches_torch(rule):
     gp = torch.autograd.grad(out_p, (xp, wp, k2, l2, sp, bp), g)
     for a, b in zip(gt, gp):
         assert torch.allclose(a, b, atol=1e-5, rtol=1e-4)
+
+
+def test_sampler_greedy_top_k_one_fast_path():
+    from codon.model.sampler import Sampler
+
+    torch.manual_seed(0)
+    logits = torch.randn(4, 33, device=DEVICE)
+    ids = torch.randint(0, 33, (4, 7), device=DEVICE)
+    greedy = Sampler(temperature=0.7, top_k=1, top_p=0.9, repetition_penalty=1.1)(logits, ids)
+    expected = Sampler(temperature=0.7, top_k=1, top_p=None, repetition_penalty=1.1)(logits, ids)
+    assert torch.equal(greedy, expected)
+    assert greedy.shape == (4, 1)
+
+
+def test_chunked_token_stream_drains_large_record_in_order():
+    from codon.data.chunked import ChunkedTokenStream
+
+    records = [[1, 2, 3, 4, 5], [6, 7], list(range(8, 23)), [23]]
+    stream = ChunkedTokenStream(records, chunk_len=8, batch_size=2, seq_len=3, eos_token_id=99)
+    chunks = list(stream.iter_from(0))
+    rebuilt = []
+    for inputs, labels in chunks:
+        assert inputs.shape == (2, 3) and labels.shape == (2, 3)
+        # Same chunk is inputs[:, :3] and labels = chunk[:, 1:]; recover chunk[:, 3]
+        # from labels[:, 2]. Rebuild row-major order.
+        for row in range(2):
+            rebuilt.append(int(inputs[row, 0]))
+            rebuilt.append(int(inputs[row, 1]))
+            rebuilt.append(int(inputs[row, 2]))
+            rebuilt.append(int(labels[row, 2]))
+    # Rebuild the expected stream from the source records (each followed by EOS).
+    expected = []
+    for r in records:
+        expected.extend(r)
+        expected.append(99)
+    consumed = 2 * 4 * len(chunks)
+    assert rebuilt == expected[:consumed]
+    assert stream.state_dict()['token_buffer'] == expected[consumed:]
+
+
+def test_message_mask_slice_operations():
+    from codon.utils.session import Message
+
+    m = Message([1, 2, 3, 4, 5])
+    m.mask_before(2)
+    assert m.ignore_mask == [True, True, False, False, False]
+    m.unmask_all()
+    m.mask_after(2)
+    assert m.ignore_mask == [False, False, True, True, True]
+    m.unmask_all()
+    m.mask_between(1, 3, include_boundaries=(True, True))
+    assert m.ignore_mask == [False, True, True, True, False]
+    m.unmask_between(1, 3, include_boundaries=(True, True))
+    assert m.ignore_mask == [False] * 5
+
+
+def test_growing_layer_caches_match_torch_cat():
+    from codon.model.cache import (
+        TensorLayerCache, FourierLayerCache, CSALayerCache, HCALayerCache,
+    )
+
+    torch.manual_seed(0)
+    # TensorLayerCache with concat_dim=1 and concat_dim=2
+    for dim in (1, 2):
+        cache = TensorLayerCache(concat_dim=dim)
+        ref = None
+        for n in (3, 5, 1, 70):
+            shape = [2, 4, 7]
+            shape[dim] = n
+            chunk = torch.randn(shape, device=DEVICE)
+            got = cache.update(chunk)
+            ref = chunk if ref is None else torch.cat([ref, chunk], dim=dim)
+            assert torch.equal(got, ref)
+            assert torch.equal(cache.tensor, ref)
+            assert cache.seq_length == ref.shape[dim]
+        cache.reset()
+        assert cache.tensor is None and cache.seq_length == 0
+
+    fc = FourierLayerCache()
+    v_ref = g_ref = None
+    for n in (2, 3, 9):
+        conv = torch.randn(2, 8, 3, device=DEVICE)
+        v = torch.randn(2, 4, n, 8, device=DEVICE)
+        g = torch.randn(2, 4, n, 8, device=DEVICE)
+        _, vc, gc = fc.update(conv, v, g)
+        v_ref = v if v_ref is None else torch.cat([v_ref, v], dim=2)
+        g_ref = g if g_ref is None else torch.cat([g_ref, g], dim=2)
+        assert torch.equal(vc, v_ref) and torch.equal(gc, g_ref)
+        assert fc.seq_length == v_ref.shape[2]
+
+    cc = CSALayerCache()
+    ref = None
+    for n in (2, 3, 70):
+        chunk = torch.randn(2, n, 16, device=DEVICE)
+        got = cc.update(chunk)
+        ref = chunk if ref is None else torch.cat([ref, chunk], dim=1)
+        assert torch.equal(got, ref) and cc.seq_length == ref.shape[1]
+
+    hc = HCALayerCache()
+    ref_q = ref_m = ref_s = ref_raw = None
+    for n in (2, 5):
+        q = torch.randn(2, n, 8, device=DEVICE)
+        mn = torch.randn(2, n, 1, device=DEVICE)
+        sc = torch.randn(2, n, 1, device=DEVICE)
+        qv, mv, sv = hc.update_fp4(q, mn, sc, n)
+        ref_q = q if ref_q is None else torch.cat([ref_q, q], dim=1)
+        ref_m = mn if ref_m is None else torch.cat([ref_m, mn], dim=1)
+        ref_s = sc if ref_s is None else torch.cat([ref_s, sc], dim=1)
+        assert torch.equal(qv, ref_q) and torch.equal(mv, ref_m) and torch.equal(sv, ref_s)
+        raw = torch.randn(2, n, 8, device=DEVICE)
+        rv = hc.update_raw(raw)
+        ref_raw = raw if ref_raw is None else torch.cat([ref_raw, raw], dim=1)
+        assert torch.equal(rv, ref_raw)
+
+
+def test_kv_cache_attention_mask_incremental_updates():
+    from codon.model.cache import KVLayerCache
+
+    cache = KVLayerCache()
+    cache.update(torch.randn(1, 2, 3, 8, device=DEVICE), torch.randn(1, 2, 3, 8, device=DEVICE), dim=2)
+    cap = cache.capacity
+    m = cache.attention_mask()
+    assert torch.equal(m[0, 0, 0, :3], torch.zeros(3, device=DEVICE, dtype=m.dtype))
+    assert torch.isneginf(m[0, 0, 0, 3:cap]).all()
+    cache.enable_static_window(capacity=cap)
+    cache.set_length(0)
+    m0 = cache.attention_mask()
+    assert torch.isneginf(m0).all()
+    cache.set_length(5)
+    m5 = cache.attention_mask()
+    assert torch.equal(m5[0, 0, 0, :5], torch.zeros(5, device=DEVICE, dtype=m5.dtype))
+    assert torch.isneginf(m5[0, 0, 0, 5:cap]).all()
+    cache.set_length(2)
+    m2 = cache.attention_mask()
+    assert torch.equal(m2[0, 0, 0, :2], torch.zeros(2, device=DEVICE, dtype=m2.dtype))
+    assert torch.isneginf(m2[0, 0, 0, 2:cap]).all()
+
+
+def test_timestep_sinusoidal_embedding_matches_reference():
+    from codon.block.embedding import TimestepSinusoidalEmbedding
+    import math
+
+    torch.manual_seed(0)
+    t = torch.tensor([0.0, 1.5, 17.0], device=DEVICE)
+    for dim in (5, 8):
+        emb_module = TimestepSinusoidalEmbedding(dim, max_period=10000).to(DEVICE)
+        out = emb_module.get_embedding(t)
+        half = dim // 2
+        exponent = -math.log(10000) * torch.arange(half, dtype=torch.float32, device=DEVICE) / half
+        arg = t.float()[:, None] * torch.exp(exponent)[None, :]
+        ref = torch.cat([torch.sin(arg), torch.cos(arg)], dim=-1)
+        if dim % 2:
+            ref = torch.cat([ref, torch.zeros(t.size(0), 1, device=DEVICE)], dim=-1)
+        assert torch.allclose(out, ref, atol=1e-6)
+        out_int = emb_module.get_embedding(7)
+        assert out_int.shape == (1, dim) and torch.isfinite(out_int).all()
+
+
+def test_json_constraint_mask_does_not_modify_input():
+    from codon.model.grammar import TokenVocab, JSONConstraint
+
+    texts = {0: '{', 1: '}', 2: ' ', 3: '"', 4: ':', 5: 'a', 6: '1'}
+    vocab = TokenVocab(texts, vocab_size=7)
+    constraint = JSONConstraint(vocab, mode='object')
+    torch.manual_seed(0)
+    logits = torch.randn(2, 7, device=DEVICE)
+    original = logits.clone()
+    out = constraint.mask_logits(logits)
+    assert torch.equal(logits, original)
+    allowed = [i for i in constraint.allowed_token_ids(0) if i < 7]
+    for i in range(7):
+        if i in allowed:
+            assert torch.equal(out[0, i], original[0, i])
+        else:
+            assert torch.isneginf(out[0, i])

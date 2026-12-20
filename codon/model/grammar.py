@@ -1057,7 +1057,10 @@ class JSONConstraint:
                 continue
             mask[row, index] = 0.0
 
-        return logits + mask
+        # Write the additive mask in place into the freshly allocated buffer
+        # instead of materialising a second full [batch, vocab] tensor.
+        mask.add_(logits)
+        return mask
 
     def apply_forcing(self, next_token: torch.Tensor) -> torch.Tensor:
         '''Force eos on rows whose document is complete (unchanged when no eos is configured).'''

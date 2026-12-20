@@ -16,6 +16,72 @@ class BasicLayerCache:
         raise NotImplementedError
 
 
+class _GrowingBuffer:
+    '''Append-only logical tensor backed by an exponentially growing pre-allocated buffer.
+
+    Replaces repeated ``torch.cat([cached, new], dim=...)`` (which reallocates and
+    copies the whole cache every step, O(L^2) total during decoding) with a
+    view into a buffer that doubles when full.  ``value`` always exposes only
+    the logical (written) prefix, matching the shapes callers saw before.
+    '''
+
+    def __init__(self, concat_dim: int, grow_factor: float = 2.0, min_grow: int = 64):
+        self.concat_dim = int(concat_dim)
+        self.grow_factor = float(grow_factor)
+        self.min_grow = int(min_grow)
+        self.buf: Optional[torch.Tensor] = None
+        self.length: int = 0
+
+    @property
+    def value(self) -> Optional[torch.Tensor]:
+        if self.buf is None:
+            return None
+        return self.buf.narrow(self.concat_dim, 0, self.length)
+
+    def append(self, new: torch.Tensor) -> torch.Tensor:
+        new = new.detach()
+        if self.buf is None:
+            n = new.shape[self.concat_dim]
+            shape = list(new.shape)
+            shape[self.concat_dim] = max(n, self.min_grow)
+            self.buf = torch.empty(shape, dtype=new.dtype, device=new.device)
+            self.length = 0
+        else:
+            if self.buf.device != new.device:
+                self.buf = self.buf.to(device=new.device)
+            promoted = torch.promote_types(self.buf.dtype, new.dtype)
+            if promoted != self.buf.dtype:
+                self.buf = self.buf.to(dtype=promoted)
+
+        n = new.shape[self.concat_dim]
+        need = self.length + n
+        cap = self.buf.shape[self.concat_dim]
+        if need > cap:
+            grown = max(int(cap * self.grow_factor), cap + self.min_grow)
+            shape = list(self.buf.shape)
+            shape[self.concat_dim] = max(need, grown)
+            new_buf = torch.empty(shape, dtype=self.buf.dtype, device=self.buf.device)
+            if self.length > 0:
+                new_buf.narrow(self.concat_dim, 0, self.length).copy_(
+                    self.buf.narrow(self.concat_dim, 0, self.length)
+                )
+            self.buf = new_buf
+
+        if n > 0:
+            with torch.no_grad():
+                self.buf.narrow(self.concat_dim, self.length, n).copy_(new)
+            self.length = need
+        return self.value
+
+    def to(self, device: torch.device = None, dtype: Optional[torch.dtype] = None) -> None:
+        if self.buf is not None:
+            self.buf = self.buf.to(device=device, dtype=dtype)
+
+    def reset(self) -> None:
+        self.buf = None
+        self.length = 0
+
+
 class KVLayerCache(BasicLayerCache):
     '''KV cache for standard MHA/GQA (K and V stored separately)
 
@@ -44,6 +110,7 @@ class KVLayerCache(BasicLayerCache):
         self.min_grow = int(min_grow)
         self._static = False
         self._mask_buf: Optional[torch.Tensor] = None
+        self._mask_len: int = 0
 
     @property
     def is_static(self) -> bool:
@@ -93,6 +160,16 @@ class KVLayerCache(BasicLayerCache):
     def set_length(self, length: int) -> None:
         '''Set the logical length to `length` (used in fixed-window mode to align the write pointer to a position).'''
         self._len = int(length)
+        # Keep the incremental mask state consistent with the rewind: positions past the
+        # new length must be masked again, and `_mask_len` must not claim them as valid
+        # (CUDA Graph capture warm-up rewinds the length between runs without replaying
+        # the Python-side mask bookkeeping).
+        if self._mask_buf is not None:
+            cap = self._mask_buf.shape[-1]
+            valid = max(0, min(self._len, cap))
+            if valid < self._mask_len:
+                self._mask_buf[..., valid:self._mask_len] = float('-inf')
+                self._mask_len = valid
         self._sync_views()
 
     def attention_mask(self) -> torch.Tensor:
@@ -105,14 +182,26 @@ class KVLayerCache(BasicLayerCache):
         if self._k_buf is None:
             raise RuntimeError('attention_mask() called before the cache has any content')
         cap = self._k_buf.shape[self._dim]
-        if self._mask_buf is None or self._mask_buf.shape[-1] != cap:
+        if (
+            self._mask_buf is None
+            or self._mask_buf.shape[-1] != cap
+            or self._mask_buf.device != self._k_buf.device
+            or self._mask_buf.dtype != self._k_buf.dtype
+        ):
             self._mask_buf = torch.full(
                 (1, 1, 1, cap), float('-inf'),
                 dtype=self._k_buf.dtype, device=self._k_buf.device,
             )
-        self._mask_buf.fill_(float('-inf'))
-        if self._len > 0:
-            self._mask_buf[..., :self._len] = 0.0
+            self._mask_len = 0
+        # Update only the range whose validity changed instead of refilling the
+        # whole capacity every decode step (a capacity-sized kernel each step).
+        valid = max(0, min(self._len, cap))
+        prev = self._mask_len
+        if valid > prev:
+            self._mask_buf[..., prev:valid] = 0.0
+        elif valid < prev:
+            self._mask_buf[..., valid:prev] = float('-inf')
+        self._mask_len = valid
         return self._mask_buf
 
     @property
@@ -200,6 +289,7 @@ class KVLayerCache(BasicLayerCache):
         self._len = 0
         self._cap = 0
         self._mask_buf = None
+        self._mask_len = 0
 
     def to(self, device: torch.device = None, dtype: Optional[torch.dtype] = None) -> 'KVLayerCache':
         # Support dtype-only calls such as `cache.to(torch.float64)`
@@ -208,6 +298,8 @@ class KVLayerCache(BasicLayerCache):
         if self._k_buf is not None:
             self._k_buf = self._k_buf.to(device=device, dtype=dtype)
             self._v_buf = self._v_buf.to(device=device, dtype=dtype)
+            self._mask_buf = None
+            self._mask_len = 0
             self._sync_views()
         return self
 
@@ -215,31 +307,25 @@ class KVLayerCache(BasicLayerCache):
 class TensorLayerCache(BasicLayerCache):
     '''Single-tensor cache. Suits MLA (kv_latent) and the optimised KEV (a single KV matrix)'''
     def __init__(self, concat_dim: int = 1):
-        self.tensor: Optional[torch.Tensor] = None
         self.concat_dim = concat_dim
+        self._buf = _GrowingBuffer(concat_dim)
+
+    @property
+    def tensor(self) -> Optional[torch.Tensor]:
+        return self._buf.value
     
     @property
     def seq_length(self) -> int:
-        if self.tensor is None:
-            return 0
-        return self.tensor.shape[self.concat_dim]
+        return self._buf.length
     
     def update(self, tensor_new: torch.Tensor) -> torch.Tensor:
-        if self.tensor is None:
-            self.tensor = tensor_new.detach()
-        else:
-            # detect a device mismatch and move automatically
-            if self.tensor.device != tensor_new.device:
-                self.to(tensor_new.device)
-            self.tensor = torch.cat([self.tensor, tensor_new], dim=self.concat_dim)
-        return self.tensor
+        return self._buf.append(tensor_new)
     
     def reset(self):
-        self.tensor = None
+        self._buf.reset()
 
     def to(self, device: torch.device, dtype: Optional[torch.dtype] = None) -> 'TensorLayerCache':
-        if self.tensor is not None:
-            self.tensor = self.tensor.to(device=device, dtype=dtype)
+        self._buf.to(device, dtype)
         return self
 
 
@@ -247,37 +333,37 @@ class FourierLayerCache(BasicLayerCache):
     '''Fourier Mixing specific cache (conv state + V cache + G cache)'''
     def __init__(self):
         self.conv_state: Optional[torch.Tensor] = None
-        self.v_cache: Optional[torch.Tensor] = None
-        self.g_cache: Optional[torch.Tensor] = None
+        self._v_buf = _GrowingBuffer(concat_dim=2)
+        self._g_buf = _GrowingBuffer(concat_dim=2)
+
+    @property
+    def v_cache(self) -> Optional[torch.Tensor]:
+        return self._v_buf.value
+
+    @property
+    def g_cache(self) -> Optional[torch.Tensor]:
+        return self._g_buf.value
 
     @property
     def seq_length(self) -> int:
-        return self.v_cache.shape[2] if self.v_cache is not None else 0
+        return self._v_buf.length
 
     def update(self, new_conv_state: torch.Tensor, v_new: torch.Tensor, g_new: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         self.conv_state = new_conv_state.detach()
-        if self.v_cache is None:
-            self.v_cache = v_new.detach()
-            self.g_cache = g_new.detach()
-        else:
-            # detect a device mismatch and move automatically
-            if self.v_cache.device != v_new.device:
-                self.to(v_new.device)
-            self.v_cache = torch.cat([self.v_cache, v_new], dim=2)
-            self.g_cache = torch.cat([self.g_cache, g_new], dim=2)
-        return self.conv_state, self.v_cache, self.g_cache
+        v_cache = self._v_buf.append(v_new)
+        g_cache = self._g_buf.append(g_new)
+        return self.conv_state, v_cache, g_cache
 
     def reset(self):
         self.conv_state = None
-        self.v_cache = None
-        self.g_cache = None
+        self._v_buf.reset()
+        self._g_buf.reset()
 
     def to(self, device: torch.device, dtype: Optional[torch.dtype] = None) -> 'FourierLayerCache':
         if self.conv_state is not None:
             self.conv_state = self.conv_state.to(device=device, dtype=dtype)
-        if self.v_cache is not None:
-            self.v_cache = self.v_cache.to(device=device, dtype=dtype)
-            self.g_cache = self.g_cache.to(device=device, dtype=dtype)
+        self._v_buf.to(device, dtype)
+        self._g_buf.to(device, dtype)
         return self
 
 
@@ -402,83 +488,85 @@ class KimiDeltaAttentionLayerCache(GatedDeltaAttentionLayerCache):
 class HCALayerCache(BasicLayerCache):
     def __init__(self, fp4_storage: bool = True):
         self.fp4_storage = fp4_storage
-        self.quantized: Optional[torch.Tensor] = None
-        self.min_val: Optional[torch.Tensor] = None
-        self.scale: Optional[torch.Tensor] = None
-        self.raw_tensor: Optional[torch.Tensor] = None
+        self._q_buf = _GrowingBuffer(concat_dim=1)
+        self._min_buf = _GrowingBuffer(concat_dim=1)
+        self._scale_buf = _GrowingBuffer(concat_dim=1)
+        self._raw_buf = _GrowingBuffer(concat_dim=1)
         self._seq_blocks = 0
+
+    @property
+    def quantized(self) -> Optional[torch.Tensor]:
+        return self._q_buf.value
+
+    @property
+    def min_val(self) -> Optional[torch.Tensor]:
+        return self._min_buf.value
+
+    @property
+    def scale(self) -> Optional[torch.Tensor]:
+        return self._scale_buf.value
+
+    @property
+    def raw_tensor(self) -> Optional[torch.Tensor]:
+        return self._raw_buf.value
 
     @property
     def seq_length(self) -> int:
         return self._seq_blocks
 
     def update_raw(self, tensor_new: torch.Tensor) -> torch.Tensor:
-        if self.raw_tensor is None:
-            self.raw_tensor = tensor_new.detach()
-        else:
-            if self.raw_tensor.device != tensor_new.device:
-                self.to(tensor_new.device)
-            self.raw_tensor = torch.cat([self.raw_tensor, tensor_new], dim=1)
-        self._seq_blocks = self.raw_tensor.shape[1]
-        return self.raw_tensor
+        raw = self._raw_buf.append(tensor_new)
+        self._seq_blocks = self._raw_buf.length
+        return raw
 
     def update_fp4(self, quantized: torch.Tensor, min_val: torch.Tensor, scale: torch.Tensor, num_blocks: int):
-        if self.quantized is None:
-            self.quantized = quantized.detach()
-            self.min_val = min_val.detach()
-            self.scale = scale.detach()
+        first = self._q_buf.buf is None
+        q = self._q_buf.append(quantized)
+        m = self._min_buf.append(min_val)
+        s = self._scale_buf.append(scale)
+        if first:
             self._seq_blocks = num_blocks
         else:
-            if self.quantized.device != quantized.device:
-                self.to(quantized.device)
-            # quantized: [B, num_blocks, D]
-            # min_val & scale: [B, num_blocks, 1]
-            self.quantized = torch.cat([self.quantized, quantized], dim=1)
-            self.min_val = torch.cat([self.min_val, min_val], dim=1)
-            self.scale = torch.cat([self.scale, scale], dim=1)
             self._seq_blocks += num_blocks
-        return self.quantized, self.min_val, self.scale
+        return q, m, s
 
     def reset(self):
-        self.quantized = None
-        self.min_val = None
-        self.scale = None
-        self.raw_tensor = None
+        self._q_buf.reset()
+        self._min_buf.reset()
+        self._scale_buf.reset()
+        self._raw_buf.reset()
         self._seq_blocks = 0
 
     def to(self, device: torch.device, dtype: Optional[torch.dtype] = None) -> 'HCALayerCache':
-        if self.quantized is not None:
-            self.quantized = self.quantized.to(device=device)
-            self.min_val = self.min_val.to(device=device, dtype=dtype)
-            self.scale = self.scale.to(device=device, dtype=dtype)
-        if self.raw_tensor is not None:
-            self.raw_tensor = self.raw_tensor.to(device=device, dtype=dtype)
+        if self._q_buf.buf is not None:
+            self._q_buf.to(device=device)
+            self._min_buf.to(device=device, dtype=dtype)
+            self._scale_buf.to(device=device, dtype=dtype)
+        if self._raw_buf.buf is not None:
+            self._raw_buf.to(device=device, dtype=dtype)
         return self
 
     
 class CSALayerCache(BasicLayerCache):
     def __init__(self):
-        self.kv_blocks: Optional[torch.Tensor] = None
+        self._buf = _GrowingBuffer(concat_dim=1)
+
+    @property
+    def kv_blocks(self) -> Optional[torch.Tensor]:
+        return self._buf.value
 
     @property
     def seq_length(self) -> int:
-        return self.kv_blocks.shape[1] if self.kv_blocks is not None else 0
+        return self._buf.length
     
     def update(self, new_kv_blocks: torch.Tensor) -> torch.Tensor:
-        if self.kv_blocks is None:
-            self.kv_blocks = new_kv_blocks.detach()
-        else:
-            if self.kv_blocks.device != new_kv_blocks.device:
-                self.to(new_kv_blocks.device)
-            self.kv_blocks = torch.cat([self.kv_blocks, new_kv_blocks], dim=1)
-        return self.kv_blocks
+        return self._buf.append(new_kv_blocks)
     
     def reset(self):
-        self.kv_blocks = None
+        self._buf.reset()
 
     def to(self, device: torch.device, dtype: Optional[torch.dtype] = None) -> 'CSALayerCache':
-        if self.kv_blocks is not None:
-            self.kv_blocks = self.kv_blocks.to(device=device, dtype=dtype)
+        self._buf.to(device, dtype)
         return self
 
 

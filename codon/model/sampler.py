@@ -127,6 +127,15 @@ class Sampler:
         if self.constraint is not None:
             logits = self.constraint.mask_logits(logits)
 
+        # Greedy fast path: top_k=1 always selects the argmax, so the top-k
+        # threshold, top-p sort and softmax+multinomial are pure overhead.
+        if self.top_k == 1:
+            next_token = logits.argmax(dim=-1, keepdim=True)
+            if self.constraint is not None:
+                next_token = self.constraint.apply_forcing(next_token)
+                self.constraint.advance(next_token)
+            return next_token
+
         # 3. Top-K
         if self.top_k is not None and self.top_k > 0:
             top_k = min(self.top_k, logits.size(-1))

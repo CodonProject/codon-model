@@ -139,15 +139,21 @@ class ChunkedTokenStream(CodonIterableDataset):
         Returns:
             Iterator[Any]: Stream of ``(input_ids, labels)`` tensor tuples.
         '''
-        while len(self._token_buffer) >= self.chunk_len:
-            chunk = self._token_buffer[:self.chunk_len]
-            self._token_buffer = self._token_buffer[self.chunk_len:]
-            tensor = torch.tensor(chunk, dtype=torch.long).view(
-                self.batch_size, self.seq_len + 1
-            )
+        n_chunks = len(self._token_buffer) // self.chunk_len
+        if n_chunks == 0:
+            return
+        consumed = n_chunks * self.chunk_len
+        # Build one tensor for the whole drained region instead of slicing a
+        # Python list once per chunk (O(n^2) copies when a single record yields
+        # a very large token buffer).
+        tensor = torch.tensor(self._token_buffer[:consumed], dtype=torch.long)
+        del self._token_buffer[:consumed]
+        tensor = tensor.view(n_chunks, self.batch_size, self.seq_len + 1)
+        for i in range(n_chunks):
+            chunk = tensor[i]
             yield (
-                tensor[:, :-1].contiguous(),
-                tensor[:, 1:].contiguous(),
+                chunk[:, :-1].contiguous(),
+                chunk[:, 1:].contiguous(),
             )
 
     def iter_from(self, offset: int) -> Iterator[Any]:

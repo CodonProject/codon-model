@@ -595,16 +595,24 @@ class PretrainPipeline(BasicPipeline):
         # so gradients match one big batch (otherwise they are amplified N times).
         accum = max(1, int(getattr(self._config, 'grad_accum_steps', 1) or 1))
         batch_size = labels.shape[0]
-        total_valid = int((labels != -100).sum().item())
-        total_loss, total_tokens = 0.0, 0
+        # Keep the token statistics on-device and sync to Python only once at the
+        # end: the old code called .item()/float() per micro-batch, stalling the
+        # GPU between every forward/backward in gradient accumulation.
+        valid_mask = (labels != -100)
+        total_valid = valid_mask.sum()
+        total_loss = labels.new_zeros((), dtype=torch.float32)
+        total_tokens = labels.new_zeros((), dtype=torch.float32)
+        ones = torch.ones((), dtype=torch.float32, device=labels.device)
         for chunk in split_chunk_slices(batch_size, accum):
             chunk_kwargs = {k: slice_batch_value(v, chunk, batch_size)
                             for k, v in model_kwargs.items()}
             chunk_labels = labels[chunk]
-            n_tok = int((chunk_labels != -100).sum().item())
-            scale = n_tok / total_valid if total_valid > 0 else 1.0
+            n_tok = valid_mask[chunk].sum().float()
+            scale = torch.where(
+                total_valid > 0, n_tok / total_valid.clamp(min=1).float(), ones,
+            )
             loss = self._get_step_fn()(chunk_kwargs, chunk_labels, scale)
-            total_loss += float(loss.detach().float()) * n_tok
+            total_loss = total_loss + loss.detach().float() * n_tok
             total_tokens += n_tok
 
         self._scale_sharded_table_grads()
@@ -624,7 +632,7 @@ class PretrainPipeline(BasicPipeline):
             scheduler.step()
 
         return {
-            'loss/train': total_loss / max(total_tokens, 1),
+            'loss/train': float(total_loss / total_tokens.clamp(min=1)),
             'lr': self.current_lr,
             # take seq_len from the plan when batch[0] is a stage; custom batch_builders may omit it
             'seq_len': float(getattr(batch[0], 'seq_len', labels.shape[-1])),

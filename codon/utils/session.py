@@ -183,13 +183,13 @@ class Message:
         return self
 
     def mask_before(self, index: int) -> 'Message':
-        for i in range(max(0, min(index, len(self.ids)))):
-            self.ignore_mask[i] = True
+        end = max(0, min(index, len(self.ids)))
+        self.ignore_mask[:end] = [True] * end
         return self
 
     def mask_after(self, index: int) -> 'Message':
-        for i in range(max(0, index), len(self.ids)):
-            self.ignore_mask[i] = True
+        start = max(0, index)
+        self.ignore_mask[start:] = [True] * len(self.ignore_mask[start:])
         return self
 
     def mask_between(
@@ -197,8 +197,7 @@ class Message:
         include_boundaries: tuple[bool, bool] = (False, False)
     ) -> 'Message':
         lo, hi = self._resolve_range(begin, end, include_boundaries)
-        for i in range(lo, hi):
-            self.ignore_mask[i] = True
+        self.ignore_mask[lo:hi] = [True] * (hi - lo)
         return self
 
     def unmask_between(
@@ -206,8 +205,7 @@ class Message:
         include_boundaries: tuple[bool, bool] = (False, False)
     ) -> 'Message':
         lo, hi = self._resolve_range(begin, end, include_boundaries)
-        for i in range(lo, hi):
-            self.ignore_mask[i] = False
+        self.ignore_mask[lo:hi] = [False] * (hi - lo)
         return self
 
     def insert_before(self, index: int, data: list[int], ignore_mask: bool = True) -> 'Message':

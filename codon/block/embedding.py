@@ -128,6 +128,11 @@ class TimestepSinusoidalEmbedding(TimestepEmbedding):
         super().__init__()
         self.model_dim = model_dim
         self.max_period = max_period
+        half_dim = model_dim // 2
+        exponent = -math.log(self.max_period) * torch.arange(half_dim, dtype=torch.float32) / half_dim
+        # Frequencies depend only on the constructor args: precompute them once
+        # as a non-persistent buffer (moves with .to(device), absent from checkpoints).
+        self.register_buffer('freqs', torch.exp(exponent), persistent=False)
 
     def get_embedding(self, timesteps: Union[torch.Tensor, int]) -> torch.Tensor:
         '''
@@ -140,18 +145,19 @@ class TimestepSinusoidalEmbedding(TimestepEmbedding):
             torch.Tensor: Sinusoidal embedding for the given timesteps. Shape: [Batch_Size, dim].
         '''
         if isinstance(timesteps, int):
-            timesteps = torch.tensor([timesteps], dtype=torch.float32)
+            timesteps = torch.tensor(
+                [timesteps], dtype=torch.float32, device=self.freqs.device,
+            )
         else:
-            timesteps = timesteps.float()
-        
-        half_dim = self.model_dim // 2
-        exponent = -math.log(self.max_period) * torch.arange(half_dim, dtype=torch.float32) / half_dim
-        freqs = torch.exp(exponent)
-        arg = timesteps[:, None] * freqs[None, :]
+            timesteps = timesteps.to(device=self.freqs.device, dtype=torch.float32)
+        arg = timesteps[:, None] * self.freqs[None, :]
         emb = torch.cat([torch.sin(arg), torch.cos(arg)], dim=-1)
 
         if self.model_dim % 2:
-            emb = torch.cat([emb, torch.zeros(timesteps.size(0), 1)], dim=-1)
+            emb = torch.cat(
+                [emb, torch.zeros(timesteps.size(0), 1, dtype=emb.dtype, device=emb.device)],
+                dim=-1,
+            )
         
         return emb
     

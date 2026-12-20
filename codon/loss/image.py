@@ -234,7 +234,7 @@ class ImageCombinedLoss(BasicLoss):
         return x
 
     def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        total_loss = pred.sum() * 0.0
+        total_loss = (pred.reshape(-1)[0] * 0.0) if pred.numel() else pred.new_zeros(())
 
         # Pixel-level losses (expect same range as input)
         if self.l1_loss is not None:
