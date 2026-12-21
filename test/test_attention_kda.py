@@ -19,8 +19,11 @@ from codon.ops.attn_cuda.kda import (
     recurrent_kimi_delta_rule,
     chunk_kimi_delta_rule,
     _auto_chunk_size,
+    _in_chunk_decay,
+    _in_chunk_decay_torch,
 )
 from codon.ops.attn_cuda.gdn import chunk_gated_delta_rule
+from codon.ops.attn_cuda.kda_triton import HAS_TRITON, in_chunk_decay_triton
 
 
 class TestKimiDeltaRuleOps(unittest.TestCase):
@@ -395,6 +398,128 @@ class TestKimiDeltaAttention(unittest.TestCase):
         with torch.no_grad():
             model(self.x.to(torch.bfloat16), past_key_value=cache)   # with cache -> eager
         self.assertEqual(model._compiled_key, 'train')          # not overwritten by the eval compile
+
+
+@unittest.skipUnless(torch.cuda.is_available() and HAS_TRITON, 'Triton decay tests require CUDA + Triton')
+class TestKimiDeltaDecayTriton(unittest.TestCase):
+    '''Triton in-chunk decay kernel: forward/gradients match the torch reference, including edges.'''
+
+    def setUp(self):
+        torch.manual_seed(0)
+
+    def _decay_grads(self, fn, q, k, g, d_attn, d_coll):
+        q, k, g = (t.detach().clone().requires_grad_(True) for t in (q, k, g))
+        attn, coll = fn(q, k, g)
+        ((attn * d_attn).sum() + (coll * d_coll).sum()).backward()
+        return (attn.detach(), coll.detach()), [q.grad, k.grad, g.grad]
+
+    def test_in_chunk_decay_matches_torch(self):
+        '''Kernel vs torch reference for tail chunk lengths, non-power-of-two Dk, C<BLOCK and C=256.'''
+        shapes = [
+            (1, 2, 2, 16, 16),     # C == BLOCK
+            (1, 2, 2, 8, 48),      # C < BLOCK, Dk non-power-of-two
+            (1, 2, 2, 16, 48),
+            (1, 2, 2, 128, 128),   # C=128 multi-tile diagonal + off-diagonal
+            (1, 1, 1, 256, 256),   # max supported Dk
+            (1, 1, 3, 32, 16),     # N > 1
+        ]
+        for B, H, N, C, Dk in shapes:
+            with self.subTest(C=C, Dk=Dk):
+                q = torch.randn(B, H, N, C, Dk, device='cuda')
+                k = torch.randn(B, H, N, C, Dk, device='cuda')
+                g = (-torch.rand(B, H, N, C, Dk, device='cuda') * 0.5).cumsum(-2)
+                # arbitrary (including upper-triangular) incoming gradients exercise every atomic path
+                d_attn = torch.randn(B, H, N, C, C, device='cuda')
+                d_coll = torch.randn(B, H, N, C, C, device='cuda')
+                (a_t, c_t), grads_t = self._decay_grads(
+                    _in_chunk_decay_torch, q, k, g, d_attn, d_coll)
+                (a_r, c_r), grads_r = self._decay_grads(
+                    in_chunk_decay_triton, q, k, g, d_attn, d_coll)
+                self.assertLess((a_t - a_r).abs().max().item(), 1e-4)
+                self.assertLess((c_t - c_r).abs().max().item(), 1e-4)
+                for name, x, y in zip(('dq', 'dk', 'dg'), grads_t, grads_r):
+                    self.assertTrue(torch.isfinite(y).all(), name)
+                    self.assertLess((x - y).abs().max().item(), 1e-4, name)
+
+    def test_extreme_decay_matches_torch(self):
+        '''Instant-forget channels (g=-50/step) must stay finite and match the torch reference.'''
+        B, H, N, C, Dk = 1, 2, 2, 32, 48
+        q = torch.randn(B, H, N, C, Dk, device='cuda')
+        k = torch.randn(B, H, N, C, Dk, device='cuda')
+        g = torch.zeros(B, H, N, C, Dk, device='cuda')
+        g[..., ::2] = -50.0
+        g = g.cumsum(-2)
+        d_attn = torch.randn(B, H, N, C, C, device='cuda')
+        d_coll = torch.randn(B, H, N, C, C, device='cuda')
+        (a_t, c_t), grads_t = self._decay_grads(
+            _in_chunk_decay_torch, q, k, g, d_attn, d_coll)
+        (a_r, c_r), grads_r = self._decay_grads(
+            in_chunk_decay_triton, q, k, g, d_attn, d_coll)
+        for y in (a_r, c_r, *grads_r):
+            self.assertTrue(torch.isfinite(y).all())
+        self.assertLess((a_t - a_r).abs().max().item(), 1e-4)
+        self.assertLess((c_t - c_r).abs().max().item(), 1e-4)
+        for x, y in zip(grads_t, grads_r):
+            self.assertLess((x - y).abs().max().item(), 1e-4)
+
+    def test_chunk_op_backends_match(self):
+        '''Whole chunk operator: outputs, final state and all input gradients match across backends.'''
+        configs = [
+            (2, 3, 130, 16, 16, 8, 0.3),      # tail padding with C=8
+            (2, 3, 130, 16, 16, 64, 0.3),     # tail padding with C=64
+            (2, 2, 37, 48, 48, 16, 0.3),      # Dk non-power-of-two, odd length
+            (1, 2, 65, 128, 128, 128, 0.3),
+            (1, 2, 200, 128, 128, 128, 0.3),  # partial tail chunk
+        ]
+        for B, H, L, Dk, Dv, cs, gscale in configs:
+            with self.subTest(L=L, Dk=Dk, chunk_size=cs):
+                q = torch.randn(B, H, L, Dk, device='cuda')
+                k = torch.randn(B, H, L, Dk, device='cuda')
+                q = q / q.norm(dim=-1, keepdim=True)
+                k = k / k.norm(dim=-1, keepdim=True)
+                v = torch.randn(B, H, L, Dv, device='cuda')
+                beta = torch.rand(B, H, L, device='cuda')
+                g = -torch.rand(B, H, L, Dk, device='cuda') * gscale
+
+                def run(backend):
+                    tensors = [t.detach().clone().requires_grad_(True) for t in (q, k, v, beta, g)]
+                    o, S = chunk_kimi_delta_rule(*tensors, chunk_size=cs, backend=backend)
+                    (o.float().pow(2).mean() + S.float().pow(2).mean() * 0.01).backward()
+                    return o.detach(), S.detach(), [t.grad for t in tensors]
+
+                o_t, S_t, grads_t = run('torch')
+                o_r, S_r, grads_r = run('triton')
+                self.assertLess((o_t - o_r).abs().max().item(), 1e-5)
+                self.assertLess((S_t - S_r).abs().max().item(), 1e-5)
+                for name, x, y in zip(('q', 'k', 'v', 'beta', 'g'), grads_t, grads_r):
+                    self.assertTrue(torch.isfinite(y).all(), name)
+                    self.assertLess((x - y).abs().max().item(), 1e-5, name)
+
+    def test_backend_contract_and_fallback(self):
+        '''Invalid names raise; CPU / Dk>256 falls back to torch under "auto" and raises under "triton".'''
+        q = torch.randn(1, 1, 32, 32, device='cuda')
+        k = torch.randn(1, 1, 32, 32, device='cuda')
+        v = torch.randn(1, 1, 32, 32, device='cuda')
+        beta = torch.rand(1, 1, 32, device='cuda')
+        g = -torch.rand(1, 1, 32, 32, device='cuda') * 0.1
+
+        with self.assertRaises(ValueError):
+            chunk_kimi_delta_rule(q, k, v, beta, g, chunk_size=16, backend='bogus')
+        with self.assertRaises(RuntimeError):
+            chunk_kimi_delta_rule(
+                q.cpu(), k.cpu(), v.cpu(), beta.cpu(), g.cpu(), chunk_size=16, backend='triton')
+
+        # Dk > 256: the Triton decay kernel is not applicable; "auto" must equal the torch path.
+        Dk = 320
+        q2 = torch.randn(1, 1, 2, 32, Dk, device='cuda')
+        k2 = torch.randn(1, 1, 2, 32, Dk, device='cuda')
+        g2 = (-torch.rand(1, 1, 2, 32, Dk, device='cuda') * 0.5).cumsum(-2)
+        a_auto, c_auto = _in_chunk_decay(q2, k2, g2, 'auto')
+        a_t, c_t = _in_chunk_decay(q2, k2, g2, 'torch')
+        self.assertLess((a_auto - a_t).abs().max().item(), 1e-6)
+        self.assertLess((c_auto - c_t).abs().max().item(), 1e-6)
+        with self.assertRaises(RuntimeError):
+            _in_chunk_decay(q2, k2, g2, 'triton')
 
 
 

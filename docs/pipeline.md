@@ -201,22 +201,140 @@ cfg = PretrainConfig(global_batch_tokens=32768, grad_accum_steps=4)  # 4 个微�
   softmax 中间量，梯度照常回传）；默认 `0` 时 SFT 用
   `F.cross_entropy(logits[:, :-1, :].transpose(1, 2), labels[:, 1:])` 的 3-D 视图，
   避免把 `[B*T, V]` 整块复制。`fused_linear_cross_entropy` 也留给能拿到 projection 前
-  hidden 的模型。
+  hidden 的模型。`PretrainPipeline.evaluate()` 同样按 `self._ce_chunk_size` 分块
+  （`None` 时按 logits 大小自动解析），多卡评估按 rank 切分样本列表，并在设备上累加
+  总损失、末尾只同步一次。
 - **`compile_mode='auto'`**：CUDA 上且模型栈含 HyperStack、不含 GQA 类时选
   `reduce-overhead`（CUDA Graphs 对 dispatch 受限深栈最有用），其余保持 `default`
   （dense GQA 的 attention backward 在 CUDA Graph 下不稳）。
 - **数据预取**：`prefetch_batches`（Pretrain/SFT 的 `train()` 参数或
   config 字段，>0 开启）用后台线程按该深度预取 batch；CUDA 下将 CPU batch 固定内存并
   以 `non_blocking=True` 异步 H2D。默认 0 保持同步内联循环。
-- **异步 checkpoint**：`BasicPipeline.save_checkpoint(path, wait=False)` 先在调用线程做
-  CPU 快照，再由后台线程写文件；`wait_checkpoint()` 等待并抛出后台错误。`AutoCheckpoint`
+- **异步 checkpoint**：`BasicPipeline.save_checkpoint(path, wait=False)` 先做 CPU 快照，
+  再由后台线程写文件；`wait_checkpoint()` 等待并抛出后台错误。`AutoCheckpoint`
   的周期 `last.pt` 保存默认异步，`final` / `interrupted` / `emergency` 仍同步。
+  `stream_shards=True`（`BasicPipeline.save_checkpoint` 参数，或
+  `PretrainConfig` / `SFTConfig` 的 `stream_shards` 字段，经 `AutoCheckpoint` 透传）
+  改为**目录式流式分片 checkpoint**：payload 扁平化为张量引用后按 `shard_bytes`
+  （默认 64 MiB）分组，快照只在调用线程逐组进行，后台线程每次只持有一组 CPU 张量
+  写 `shard-*.pt`，最后原子写出 `meta.pt`；加载时按 meta 恢复嵌套结构并重整为张量。
+  同一路径重复保存会清理旧 generation 的分片；`keep_last` 清理支持目录。默认
+  `stream_shards=False` 仍是原来的单文件格式。
+- **指标同步开销**：`MetricsTracker.log` 接受 0 维/单元素张量并以 detached 设备张量
+  存储，不在每步 `.item()`；`last()/get()/snapshot()` 按需物化，`snapshot()` 把所有
+  指标的窗口均值堆叠后只做一次 `.cpu()`。Pretrain/SFT 的 `train_step` 返回设备张量
+  损失；`ProgressBar` 在 `on_step_end` 只每 10 步同步一次 loss 并缓存显示。
 - **RL 步内优化**：GRPO 一个组的 G 条 completion 合并为一次批量 `model.generate`；
   首个内层迭代的 `new_lp.detach()` 兼作 `old_logprobs`（`num_iterations=1` 时不再额外
   跑一次 no-grad 前向）；GRPO/DPO 的 padding batch 先在 CPU 构造再整块搬运，指标归约合并为
   一次同步。
 - **优化器微优化**：`build_adamw` 的 CUDA 非融合回退优先 `foreach=True`；`Muon` 按
   `(dtype, device)` 复用 0-dim `step_size` 张量，数值变化时才 `fill_`。
+
+### 联合优化器（Muon + AdamW）
+
+`codon/optim/joint.py` 提供 `JointOptimizer` 与 `build_muon_adamw`，把 Muon 与 AdamW
+封装成一个 `torch.optim.Optimizer`：一个 scheduler 即可同时缩放两组学习率，更新仍由
+各自子优化器执行。
+
+- `JointOptimizer({'adamw': adamw_opt, 'muon': muon_opt})`：子优化器名字与参数集合必须
+  互不重叠，名字必须非空且为 `Optimizer` 子类；`step()` 依次调用各子优化器（closure
+  只求值一次），`zero_grad()` / `sync_from_params()` 转发到所有子优化器；
+  `state` 是子优化器状态的合并只读视图；`state_dict()` 形如
+  `{'__joint_optimizer__': 1, 'optimizers': {name: child_state, ...}, 'kinds': {...}}`。
+  `load_state_dict` 校验标记、子优化器名字与类型，并**克隆**状态张量（避免与源 dict
+  共享 momentum buffer），加载后重建扁平的 `param_groups`。
+  `replace_children()` 用于给子优化器换壳（例如套 ZeRO wrapper），要求名字与管理的
+  参数集合（含未分片全量参数）保持不变。
+- `build_muon_adamw(named_params, *, lr=3e-4, betas=(0.9, 0.95), eps=1e-8,
+  weight_decay=0.1, fused=None, muon_lr=None, muon_lr_multiplier=1.0,
+  muon_momentum=0.95, muon_nesterov=True, muon_ns_steps=5, muon_weight_decay=0.0,
+  exclude_muon_fn=None)`：`exclude_muon_fn(name, param)` 为真时排除；默认排除名字含
+  `emb` 或以 `proj_out.weight` 结尾的参数。剩余 2-D/4-D 参数进入 Muon（学习率默认
+  `lr * muon_lr_multiplier`，也可用 `muon_lr` 直接指定）；1-D/0-D 或名字含 `norm` 的
+  参数进入 AdamW `weight_decay=0` 组，其余进入 AdamW decay 组。`param_groups` 按
+  `[adamw decay, adamw no_decay, muon]` 排列（空组不建），scheduler 直接作用在联合
+  optimizer 上即可让 Muon 与 AdamW 的学习率保持固定比例。
+- `PretrainConfig(joint_optimizer=True)`（要求 `use_muon=True`）：backbone 优化器变为
+  `optimizers['backbone'] == JointOptimizer({'adamw': ..., 'muon': ...})`，调度器只有
+  `_schedulers['backbone']`（不再有单独的 `optimizers['muon']` / `_schedulers['muon']`）；
+  EP 专家 `ep_experts` 与 Engram 表 `engram_tables` 布局不变。旧 checkpoint（分开保存
+  `backbone` 的 AdamW 与 `muon` 状态）在 `_apply_payload` 中通过
+  `load_legacy_state_dict` 自动兼容；旧 scheduler 状态只恢复 `last_epoch`，保留新
+  scheduler 的 `base_lrs` 以维持 Muon 的 `muon_lr_multiplier` 比例。
+- 与 ZeRO-1 组合（`distributed_optimizer=True`）：`PretrainPipeline` 给联合优化器的
+  子优化器分别套 `ZeroRedundancyOptimizer`——AdamW 用 `shard_mode='element'`，Muon 用
+  `shard_mode='param'`，梯度裁剪由 wrapper 负责；外层仍是同一个 `JointOptimizer`，
+  `state_dict`/加载/调度器无需改动。ZeRO element 模式会在 `param_groups` 中委托给
+  shadow shard 参数，因此 `ZeroRedundancyOptimizer.managed_params` 暴露原始全量参数
+  供 `replace_children` 校验，`load_state_dict` 后会刷新委托的 `param_groups` 引用。
+- 测试：`test/test_joint_optimizer.py` 覆盖分类、与分开 Muon/AdamW 的数值等价、
+  scheduler 比例保持、state_dict 往返/校验、legacy 优化器 checkpoint 兼容，以及
+  2-rank gloo 下 `joint_optimizer + distributed_optimizer` 与单进程参考的对齐和
+  分片状态重启。SFT/RL 的 `build_lm_optimizers` 仍是单 AdamW 布局，不自动启用联合
+  优化器。
+
+### 多卡并行（EP + ZeRO-1）
+
+`PretrainConfig` / `SFTConfig(distributed_optimizer=True)` 启用 ZeRO-1；`torchrun` 启动
+时会经由 `codon.distributed.init_from_env()` 建立进程组（单进程无环境变量时 no-op）。
+`setup()` 在进程组未初始化时会尝试 `init_from_env()`。
+
+- **ZeRO-1 分布式优化器**（`codon/optim/zero.py::ZeroRedundancyOptimizer`）：backbone
+  AdamW 走 `shard_mode='element'`（参数展平后按 rank 分片优化器状态，`average=True`
+  跨 rank 平均梯度/更新），Muon 走 `shard_mode='param'`（按参数贪心分配、全量归约后
+  只更新本 rank 参数再广播）。`grad_clip_norm` 在 wrapper 内按 shard 计算全局范数；
+  optimizer 加载后调用 `sync_from_params()` 同步分片；`state_dict` 带
+  `__zero_redundancy__` 标记并校验 world size/shard mode。
+- **EP（专家并行）**：`ParallelMoE.from_moe(moe, ep_group=group)`，或
+  `MoEFFN(..., ep_group=group)` / `TransformerMoEDecoder(..., ep_group=group)`。专家按
+  连续区间分片到各 rank，token 经 all-to-all dispatch/combine；EP 专家参数单独进
+  `optimizers['ep_experts']`（不参与 ZeRO），`train_step()` 在
+  `distributed_optimizer=True` 时把其梯度乘 `1/world_size` 以匹配 dense 参数的平均
+  语义。`chunk_size` 与 `ep_group` 互斥，细节见 [`docs/block/moe.md`](block/moe.md)
+  和 [`docs/block/moe_memory.md`](block/moe_memory.md) 的 Step 3。
+- **数据并行按 rank 分片**：`ChunkedTokenStream(data, ..., rank=, world_size=)` 与
+  `Stage.build_stream` / `StatefulPlanRunner` 接受 rank/world，按
+  `global_index % world_size == rank` 只处理本 rank 的记录；Pretrain 的
+  `_ensure_runner` / `iterate_epochs` 从 `codon.distributed.rank_world()` 取值传入。
+  SFT 的 `iterate_epochs`（`_shard_stage_dataset`）与 DPO/GRPO 的
+  `shard_batches` 同样按 rank 取 `items[rank::world]`；RL 先做全局同种子 shuffle，
+  保证各 rank 看到同一排列后再取本地样本。当使用 ZeRO 或 EP（步内有 collective）时，
+  本地样本会循环补齐到 `ceil(len/world)`，保证所有 rank 步数一致（`pad=True`）；
+  纯数据并行且无步内 collective 时不补齐。
+  - **SFT 多卡**：`SFTConfig(distributed_optimizer=True)` 使用 `ZeroRedundancyOptimizer`
+    包裹 dense 优化器，EP 专家另建 `optimizers['ep_experts']`，Engram 表另建
+    `optimizers['engram_tables']`（RowSparseAdam）；`optimizers()` 返回全部优化器。
+    ZeRO 下梯度裁剪由 wrapper 负责 dense 部分，`train_step` 只再裁剪 EP 专家。
+  - **RL 多卡**：`DPOConfig` / `GRPOConfig` 同样接受 `distributed_optimizer` 与
+    `optimizer_fused`；`build_lm_optimizers` 按参数分组并可返回三个优化器
+    （`main` / `ep_experts` / `engram_tables`），ZeRO 状态按 rank 保存/恢复。
+    GRPO 在分布式下会让各 rank 同步执行相同的内层迭代次数（无有效组时跑 dummy 前向），
+    但 EP + GRPO 的 rollout 长度仍要求各 rank 行为一致；未验证组合请先单卡跑通。
+  - **外部 DDP 下的 EP 梯度语义**：`scale_ep_expert_grads` 只在 pipeline 自己构建
+    `ZeroRedundancyOptimizer`（`distributed_optimizer=True` 且 `world>1`）时把 EP 专家
+    梯度乘 `1/world`，以匹配 ZeRO 对 dense 梯度按 world 平均的语义。若使用外部
+    `torch.nn.parallel.DistributedDataParallel` 且 `distributed_optimizer=False`，
+    DDP 只平均被包装的复制参数梯度，EP 专家参数是本 rank 副本/分片，**不会**被 DDP
+    平均；此时需要调用方在 `backward()` 后自行做等价缩放/归约（例如对 EP 专家梯度
+    乘 `1/world` 后再 `optimizer.step()`，或接入 EP 感知的通信 reducer）。Engram
+    分片表沿用 `prepare_sharded_grads_for_ddp()`；其它未走 ZeRO 的复制参数需由外部
+    DDP 或手动 `all_reduce` 处理。
+  - **梯度累积与多卡**：`grad_accum_steps > 1` 时每 rank 只在自己的微批上累积；各
+    rank 的有效 token 数可能不同，损失加权与梯度平均按本地 token 占比进行。
+- **限制**：FSDP/全参数分片、EP+TP/PP、FP8（Hopper）尚未实现；
+  `MotifA2(..., ep_group=group)` / `BasicBlock(..., moe_ep_group=group)` 已透传
+  `ep_group`（`MotifA2` 固定 2 个专家，最多 2 卡 EP）；EP/ZeRO 的验证测试为
+   `test/test_expert_parallel.py`、`test/test_zero_optimizer.py`（gloo 2 rank CPU）。
+
+**Checkpoint 命名与分片解耦**：Pretrain/SFT/RL 在使用 ZeRO-1（`distributed_optimizer`）
+且 `world > 1` 时，即使 Engram 表没有触发分片，optimizer 状态也是 rank 本地的，因此
+每个 rank 写 `<ckpt>.rank{rank}.pt` 并只自动恢复自己的分片文件（不会回退到非分片
+`last.pt`，避免把 rank-local optimizer shard 当成全局状态加载）。Engram 表大小触发的
+自动分片（`auto_shard_threshold_bytes`）与 ZeRO 分片是两条独立条件：任一成立即按 rank
+分文件；用户显式传入带 `.rankN.pt` 后缀的路径时原样使用。SFT/RL 同样通过
+`<ckpt>.rank{rank}.pt` 保存/恢复，恢复要求 world size 与原保存一致。`stream_shards`
+开启时上述 rank 文件路径变成同名目录（内含 `meta.pt` 与 `shard-*.pt`）。
 
 ### 大表 checkpoint 自动分片
 
@@ -249,13 +367,20 @@ fp32 码表约 22.8 GiB——旧默认（整表 gather 到 rank0 内存）会直
 
 ```python
 build_lm_optimizers(model, *, lr, weight_decay, betas=(0.9, 0.999), eps=1e-8,
-                    table_lr=None, table_weight_decay=0.0)
-    -> ({"main": AdamW, "engram_tables": RowSparseAdam | absent}, table_param_ids)
+                    table_lr=None, table_weight_decay=0.0,
+                    distributed_optimizer=False, grad_clip_norm=None,
+                    optimizer_fused=None)
+    -> ({"main": AdamW | ZeroRedundancyOptimizer,
+         "ep_experts": AdamW | absent,
+         "engram_tables": RowSparseAdam | absent}, table_param_ids)
 ```
 
 含 Engram 的模型不再把码表塞进稠密 AdamW：表打开 `sparse_grad=True` 交给
 `RowSparseAdam`（只更新被查找的行），稠密参数走 `build_adamw`（CUDA 自动融合）。
 `optimizers()` 返回全部优化器，checkpoint 按名字保存/恢复，旧版单 `optimizer` 键仍兼容。
+`distributed_optimizer=True`（需先 `torch.distributed` 初始化）把 `main` 包进 ZeRO-1；
+EP 专家参数仍单独放 `ep_experts`，其梯度乘 `1/world` 以匹配 dense 平均语义；Engram
+表仍由 `RowSparseAdam` 管理且不参与 ZeRO。
 `compile_ref=True`（默认，CUDA 生效）把 reference 模型的前向 logprob 编译成一个函数——
 ref 每个 batch 要跑 2~4 次，这部分收益最大。RL 不接 `grad_accum_steps`（rollout 天然
 按 prompt 切微批，`num_iterations` 内复用同一批 logprob）。
@@ -353,9 +478,9 @@ SFT 额外在每阶段 epoch 跑完时导出阶段权重。
 - 文件总是 `<ckpt_dir>/<tag>.pt`；`last.pt`、`interrupted.pt`、`emergency.pt` 是
   "最新一份"的滚动文件，**不参与 `keep_last` 清理**（每步/每次结束覆盖写，不会堆积）；
   周期性 `step_XXXX.pt` 才按 `keep_last` 删旧。
-- `save_checkpoint()` 返回**实际写入的路径**（`sharded_checkpoint=True` 的
-  pretrain 会在末尾追加 `.rank{rank}.pt`）；回调把返回值记进自己的清单，`keep_last`
-  清理不会删错文件。
+- `save_checkpoint()` 返回**实际写入的路径**（分片模式下在末尾追加 `.rank{rank}.pt`；
+  `stream_shards=True` 时该路径是一个目录，含 `meta.pt` 与 `shard-*.pt`）；回调把
+  返回值记进自己的清单，`keep_last` 清理不会删错文件/目录。
 
 恢复顺序（`resume_from=` 或自动读 `last.pt`）：
 
@@ -378,10 +503,16 @@ SFT 额外在每阶段 epoch 跑完时导出阶段权重。
   `_setup_done`），不会重建优化器、也不会重复注册进程退出兜底保存。
 - 全库覆盖现状：Pretrain 覆盖 `compiled` / `compile_step`（含 `compile_mode='auto'`）/
   梯度检查点 / 分块交叉熵 / 融合 AdamW / Muon /
-  Engram 稀疏表优化器 / 梯度累积 / 自动分片检查点；SFT 覆盖 `compile_step` / 融合
-  AdamW / 梯度检查点 / 分块交叉熵 / LoRA + 冻结塔 / 梯度累积；DPO/GRPO 覆盖
-  Engram 感知优化器、ref 编译、GRPO 批量 rollout 与 old-logprob 复用（不接梯度累积）；
-  Pretrain/SFT 均支持 `prefetch_batches` 数据预取与异步 `save_checkpoint(wait=False)`。
+  Engram 稀疏表优化器 / 梯度累积 / 自动分片检查点 / EP + ZeRO-1 分布式优化器 /
+  rank 分片数据流 / 流式分片 checkpoint / 延迟指标同步；
+  SFT 覆盖 `compiled=None` 自动编译（CUDA）/ `compile_step` / 融合
+  AdamW / 梯度检查点 / 分块交叉熵 / LoRA + 冻结塔 / 梯度累积 / EP + ZeRO-1 /
+  rank 分片数据流 / 流式分片 checkpoint；DPO/GRPO 覆盖
+  Engram 感知优化器、ref 编译、GRPO 批量 rollout 与 old-logprob 复用（不接梯度累积）、
+  EP + ZeRO-1 与 rank 分片数据流；
+  Pretrain/SFT 均支持 `prefetch_batches` 数据预取、异步
+  `save_checkpoint(wait=False)` 与 `stream_shards=True` 流式分片；
+  `generate()` 在 CUDA 上可启用 `DecodeGraph`（静态 KV 窗口 + graph replay）加速解码。
 
 ## 注意事项
 

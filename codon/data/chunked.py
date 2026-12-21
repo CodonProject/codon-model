@@ -34,6 +34,8 @@ class ChunkedTokenStream(CodonIterableDataset):
         batch_size: int,
         seq_len: int,
         eos_token_id: int,
+        rank: int = 0,
+        world_size: int = 1,
     ) -> None:
         '''
         Initialize the chunked token stream.
@@ -49,6 +51,8 @@ class ChunkedTokenStream(CodonIterableDataset):
             batch_size (int): Rows per yielded micro-batch.
             seq_len (int): Per-row sequence length after reshape.
             eos_token_id (int): EOS id used to separate records.
+            rank (int): Shard index for data-parallel input sharding (0-based).
+            world_size (int): Number of data-parallel ranks; 1 disables sharding.
 
         Raises:
             ValueError: If ``chunk_len != batch_size * (seq_len + 1)``.
@@ -59,11 +63,19 @@ class ChunkedTokenStream(CodonIterableDataset):
                 f'chunk_len ({chunk_len}) must equal '
                 f'batch_size * (seq_len + 1) = {expected}.'
             )
+        world_size = max(1, int(world_size))
+        rank = int(rank)
+        if not 0 <= rank < world_size:
+            raise ValueError(
+                f'rank must be in [0, world_size={world_size}), got {rank}'
+            )
         self.data = data
         self.chunk_len = chunk_len
         self.batch_size = batch_size
         self.seq_len = seq_len
         self.eos_token_id = eos_token_id
+        self.rank = rank
+        self.world_size = world_size
         self._token_buffer: List[int] = []
         self._upstream_offset: int = 0
 
@@ -176,16 +188,21 @@ class ChunkedTokenStream(CodonIterableDataset):
 
         if isinstance(self.data, CodonDataset):
             wrapper = self.data.compose(seek=self._upstream_offset)
+            start = self._upstream_offset
             for i in range(len(wrapper)):
+                global_index = start + i
+                owned = global_index % self.world_size == self.rank
                 # A map index may yield one record *or* a batch of records
                 # (e.g. TextFileDataset with a tokenizer returns one segment
                 # list per file). Flatten them like the generic branch below;
                 # a single EOS per batch keeps resume offsets aligned.
-                for ids in self._normalize_item(wrapper[i]):
-                    self._token_buffer.extend(ids)
-                    self._token_buffer.append(self.eos_token_id)
-                self._upstream_offset += 1
-                yield from self._drain_buffer()
+                if owned:
+                    for ids in self._normalize_item(wrapper[i]):
+                        self._token_buffer.extend(ids)
+                        self._token_buffer.append(self.eos_token_id)
+                self._upstream_offset = global_index + 1
+                if owned:
+                    yield from self._drain_buffer()
             return
 
         upstream_iter = iter(self.data)
@@ -194,9 +211,14 @@ class ChunkedTokenStream(CodonIterableDataset):
                 next(upstream_iter)
             except StopIteration:
                 return
+        index = self._upstream_offset
         for item in upstream_iter:
-            for ids in self._normalize_item(item):
-                self._token_buffer.extend(ids)
-                self._token_buffer.append(self.eos_token_id)
-            self._upstream_offset += 1
-            yield from self._drain_buffer()
+            owned = index % self.world_size == self.rank
+            if owned:
+                for ids in self._normalize_item(item):
+                    self._token_buffer.extend(ids)
+                    self._token_buffer.append(self.eos_token_id)
+            index += 1
+            self._upstream_offset = index
+            if owned:
+                yield from self._drain_buffer()

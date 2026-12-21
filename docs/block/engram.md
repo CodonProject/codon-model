@@ -341,6 +341,36 @@ Other knobs:
 - `sparse_grad=True` (implied by the pipeline) emits a 3D sparse COO table
   gradient; `RowSparseAdam` consumes it directly.
 
+### Activation offload (training)
+
+For memory-constrained training, the block can offload the activations it saves
+for backward to host memory:
+
+```python
+config = EngramConfig(..., activation_offload=True)
+```
+
+When `activation_offload=True`, `Engram.forward` wraps the lookup,
+`_memory_path` and `_causal_conv` compute (both chunked and full paths) in
+`torch.autograd.graph.saved_tensors_hooks`. A saved tensor is offloaded when it
+lives on CUDA, is not a module parameter or a view into parameter storage, and
+is at least `activation_offload_min_bytes` bytes (default 1 MiB; set `0` to
+offload every eligible tensor). The copy to a pinned host tensor runs
+asynchronously on a private CUDA stream (`record_stream` protects the source
+storage), and the backward unpack copies the tensor back to its original device.
+Parameters stay on the accelerator. The forward output is unchanged; the hooks
+only affect saved-for-backward tensors.
+
+The flag is a no-op on CPU, outside grad mode, and for `forward_step` (the
+streaming inference path). `offload_tables` is independent: host-offloaded
+tables remain frozen, and activation offload only moves the activations produced
+by the block. Offloading trades PCIe bandwidth and host RAM for accelerator
+memory; in a synthetic `B=4, L=512, D=512` Engram step on an RTX 5070, the CUDA
+peak allocated memory fell from 123.4 MiB to 104.5 MiB while step time rose
+from 3.5 ms to 10.7 ms (60 saved tensors above the default threshold). Use
+`activation_offload_min_bytes` to trade fewer, larger copies against more memory.
+The hooks work with `torch.compile` in the tested torch 2.13 environment.
+
 ## Tests
 
 ```bash
@@ -348,7 +378,8 @@ python -m pytest test/test_engram.py -q
 python -m pytest test/test_engram_distributed.py -q   # 2 gloo CPU processes
 python -m pytest test/test_engram_training.py -q
 python -m pytest test/test_engram_streaming.py -q
-# all together: 61 tests (57 single-process + 4 distributed)
+python -m pytest test/test_engram_offload.py -q
+# all together: 74 tests (70 single-process + 4 distributed)
 ```
 
 `test/test_engram.py` covers: tokenizer compression merge groups, hash
@@ -387,6 +418,12 @@ index sharing, table export/import and checkpoint metadata, sparse vs dense
 table gradients, `PretrainPipeline` optimizer groups/clipping/resume,
 `MotifA1` injection, the Muon option, and that a short Engram training run
 reduces the loss.
+
+`test/test_engram_offload.py` covers activation-offload config validation and
+CPU/threshold no-ops, and (on CUDA) forward/backward parity with the resident
+path for dense, chunked multi-branch, host-offloaded-table and sparse-table-grad
+configurations, plus checks that saved tensors are routed through the offload
+stream.
 
 ## Benchmarks
 
@@ -459,7 +496,8 @@ the paper for the 27B comparisons.
   (`row_ids` + `[S, H]` moments) and updates only the hit rows; `state_dtype`
   halves optimizer-state memory at fp16/bf16. For very large hit counts a Triton
   or FBGEMM sparse optimizer is still faster. The host-offload training path
-  remains inference-only (frozen table). The `PretrainPipeline` sharded + DDP
+  remains inference-only (frozen table); activation offload is supported for
+  training and works with either table placement. The `PretrainPipeline` sharded + DDP
   path rescales table gradients by `1/world` after backward (one of the two
   correct conventions documented above).
 - **Not included**: the 27B/40B training recipe, the Engram-27B comparison

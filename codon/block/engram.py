@@ -35,6 +35,7 @@ Inference modes
   whole sequence during decoding.
 '''
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Optional, Sequence
 
@@ -162,6 +163,15 @@ class HostPrefetch:
 
 
 @dataclass
+class _OffloadedActivation:
+    '''Pinned host copy of a saved activation plus its completion event.'''
+
+    host: torch.Tensor
+    device: torch.device
+    event: torch.cuda.Event
+
+
+@dataclass
 class EngramState:
     '''Streaming-decode state for :meth:`Engram.forward_step`.
 
@@ -245,6 +255,16 @@ class EngramConfig:
         auto_prefetch: If True, a stacked model (e.g. ``MotifA1``) may issue
             ``prefetch_embeddings`` for this offloaded Engram before the layer
             stack runs, overlapping CPU->GPU copies with earlier layers.
+        activation_offload: If True, activations saved for backward during
+            ``forward`` (the lookup memory and intermediate hidden states) are
+            copied to pinned host memory on a private CUDA stream and copied
+            back to the device when the backward pass unpacks them. This
+            trades PCIe bandwidth and host RAM for lower accelerator memory.
+            Module parameters are never offloaded. No-op on CPU, outside grad
+            mode, or for tensors below ``activation_offload_min_bytes``.
+        activation_offload_min_bytes: Minimum size (bytes) of a saved tensor
+            to offload when ``activation_offload=True``. Default 1 MiB; set
+            to 0 to offload every eligible tensor.
         head_init_std: Normal std for the lookup table rows.
         norm_eps: RMSNorm epsilon.
 
@@ -278,6 +298,8 @@ class EngramConfig:
         offload_dedup: bool = True,
         offload_dedup_min_reuse: float = 0.05,
         auto_prefetch: bool = False,
+        activation_offload: bool = False,
+        activation_offload_min_bytes: int = 1 << 20,
         head_init_std: float = 0.02,
         norm_eps: float = 1e-6,
     ):
@@ -304,6 +326,8 @@ class EngramConfig:
         self.offload_dedup = bool(offload_dedup)
         self.offload_dedup_min_reuse = float(offload_dedup_min_reuse)
         self.auto_prefetch = bool(auto_prefetch)
+        self.activation_offload = bool(activation_offload)
+        self.activation_offload_min_bytes = int(activation_offload_min_bytes)
         self.head_init_std = float(head_init_std)
         self.norm_eps = float(norm_eps)
         self._validate()
@@ -339,6 +363,11 @@ class EngramConfig:
             raise ValueError(f'conv_dilation must be positive, got {self.conv_dilation}')
         if self.num_branches <= 0:
             raise ValueError(f'num_branches must be positive, got {self.num_branches}')
+        if self.activation_offload_min_bytes < 0:
+            raise ValueError(
+                'activation_offload_min_bytes must be non-negative, got '
+                f'{self.activation_offload_min_bytes}'
+            )
         if self.token_compression is not None:
             mapping = self.token_compression.mapping
             if mapping.numel() != self.vocab_size:
@@ -433,6 +462,8 @@ class Engram(BasicModel):
         self.scale = config.hidden_size ** -0.5
 
         self._offload = bool(offload_tables)
+        self._activation_offload_streams = {}
+        self._activation_offload_count = 0
         self._shard_group = shard_group
         self.world_size = 1
         self.rank = 0
@@ -1032,6 +1063,8 @@ class Engram(BasicModel):
             extras += f', shard={self.rank}/{self.world_size}, local_tables={self.local_num_tables}'
         if self._offload:
             extras += f', host_offload={self.host_parameter_bytes / 2**20:.1f}MiB'
+        if self.config.activation_offload:
+            extras += ', activation_offload=True'
         return (
             f'orders={self.orders}, heads={self.config.num_heads}, '
             f'head_dim={self.head_dim}, d_mem={self.d_mem}, '
@@ -1055,6 +1088,77 @@ class Engram(BasicModel):
             groups=hidden,
         )
         return F.silu(conv_out).transpose(1, 2).view(branches, batch, seq_len, hidden)
+
+    def _activation_offload_context(self):
+        '''Creates the saved-tensors hooks used by ``activation_offload``.
+
+        Returns a no-op context unless offload is enabled, grad mode is
+        active, CUDA is available and the dense parameters live on CUDA.
+        Saved tensors are copied asynchronously to pinned host memory on a
+        private stream; backward unpacks them back onto their original device.
+        Parameters (including views into their storage) stay on the device.
+        '''
+        if (
+            not self.config.activation_offload
+            or not torch.is_grad_enabled()
+            or not torch.cuda.is_available()
+        ):
+            return nullcontext()
+        device = self.w_v.weight.device
+        if device.type != 'cuda':
+            return nullcontext()
+        streams = self._activation_offload_streams
+        min_bytes = self.config.activation_offload_min_bytes
+        param_storages = {
+            p.untyped_storage().data_ptr() for p in self.parameters()
+        }
+
+        def get_stream(dev):
+            index = dev.index if dev.index is not None else torch.cuda.current_device()
+            stream = streams.get(index)
+            if stream is None:
+                stream = torch.cuda.Stream(device=dev)
+                streams[index] = stream
+            return stream
+
+        def pack(tensor):
+            if not isinstance(tensor, torch.Tensor):
+                return tensor
+            if tensor.device.type != 'cuda' or tensor.is_sparse:
+                return tensor
+            if tensor.untyped_storage().data_ptr() in param_storages:
+                return tensor
+            if tensor.numel() * tensor.element_size() < min_bytes:
+                return tensor
+            try:
+                host = torch.empty(
+                    tensor.shape, dtype=tensor.dtype, device='cpu',
+                    pin_memory=True,
+                )
+            except RuntimeError:
+                host = torch.empty(tensor.shape, dtype=tensor.dtype, device='cpu')
+            stream = get_stream(tensor.device)
+            current = torch.cuda.current_stream(tensor.device)
+            stream.wait_stream(current)
+            with torch.cuda.stream(stream):
+                host.copy_(tensor.detach(), non_blocking=True)
+                event = torch.cuda.Event()
+                event.record(stream)
+            # The copy reads this storage on a non-default stream; keep the
+            # caching allocator from reusing it until that copy is queued.
+            tensor.record_stream(stream)
+            self._activation_offload_count += 1
+            return _OffloadedActivation(
+                host=host, device=tensor.device, event=event
+            )
+
+        def unpack(saved):
+            if isinstance(saved, _OffloadedActivation):
+                saved.event.synchronize()
+                return saved.host.to(saved.device)
+            return saved
+
+        return torch.autograd.graph.saved_tensors_hooks(pack, unpack)
 
     def forward(
         self,
@@ -1127,30 +1231,31 @@ class Engram(BasicModel):
 
         h = hidden_states.unsqueeze(0) if not multi_branch else hidden_states
 
-        # Chunked gate/value path: bounds the peak lookup buffer to
-        # [B, chunk, d_mem]. The causal conv runs on the full sequence.
-        chunk = self.config.memory_chunk_size
-        if chunk is not None and seq_len > chunk:
-            v_tilde_parts, gate_parts = [], []
-            for start in range(0, seq_len, chunk):
-                stop = min(start + chunk, seq_len)
-                idx_chunk = indices[:, start:stop]
-                mem_chunk = (
-                    self.lookup(idx_chunk) if memory is None
-                    else memory[:, start:stop]
-                )
-                v_part, g_part = self._memory_path(h[:, :, start:stop], mem_chunk)
-                v_tilde_parts.append(v_part)
-                gate_parts.append(g_part)
-            v_tilde = torch.cat(v_tilde_parts, dim=2)
-            gate = torch.cat(gate_parts, dim=2)
-        else:
-            if memory is None:
-                memory = self.lookup(indices)
-            v_tilde, gate = self._memory_path(h, memory)
+        with self._activation_offload_context():
+            # Chunked gate/value path: bounds the peak lookup buffer to
+            # [B, chunk, d_mem]. The causal conv runs on the full sequence.
+            chunk = self.config.memory_chunk_size
+            if chunk is not None and seq_len > chunk:
+                v_tilde_parts, gate_parts = [], []
+                for start in range(0, seq_len, chunk):
+                    stop = min(start + chunk, seq_len)
+                    idx_chunk = indices[:, start:stop]
+                    mem_chunk = (
+                        self.lookup(idx_chunk) if memory is None
+                        else memory[:, start:stop]
+                    )
+                    v_part, g_part = self._memory_path(h[:, :, start:stop], mem_chunk)
+                    v_tilde_parts.append(v_part)
+                    gate_parts.append(g_part)
+                v_tilde = torch.cat(v_tilde_parts, dim=2)
+                gate = torch.cat(gate_parts, dim=2)
+            else:
+                if memory is None:
+                    memory = self.lookup(indices)
+                v_tilde, gate = self._memory_path(h, memory)
 
-        y = self._causal_conv(v_tilde) + v_tilde
-        out = h + y
+            y = self._causal_conv(v_tilde) + v_tilde
+            out = h + y
         if multi_branch:
             return EngramOutput(hidden_states=out, gate=gate, indices=indices)
         return EngramOutput(hidden_states=out[0], gate=gate[0], indices=indices)

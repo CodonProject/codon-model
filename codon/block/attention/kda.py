@@ -32,9 +32,9 @@ class KimiDeltaAttention(BasicLinearAttention):
                  conv_size=4, chunk_size=None, bias=False, dropout=0.0,
                  gate_rank=None, allow_neg_eigval=False,
                  value_residual='none', value_residual_lambda=2.0,
-                 value_residual_init=0.5, compile_forward=False,
+                 value_residual_init=0.5, compile_forward=None,
                  compile_mode='reduce-overhead', compile_op=False,
-                 compile_op_mode='default', compile_train=False,
+                 compile_op_mode='default', compile_train=None,
                  compile_train_mode='default', **kwargs):
         '''
         Args:
@@ -48,7 +48,10 @@ class KimiDeltaAttention(BasicLinearAttention):
             gate_rank: low-rank intermediate dim of f_proj / g_proj; None means dv (the paper's choice).
             allow_neg_eigval: if True, β = 2·sigmoid(·) ∈ (0, 2), letting the delta-rule
                 matrix (I - β k kᵀ) carry negative eigenvalues (a Kimi Linear option).
-            compile_forward: wrap the whole layer forward with torch.compile at inference (default False).
+            compile_forward: wrap the whole layer forward with torch.compile at inference.
+                ``None`` (default) = auto: left off for standalone layers and enabled by the
+                training pipelines when ``compile_mode='auto'`` without whole-model compilation;
+                pass True/False to force.
                 Layer-level fusion mainly removes the string of conv / silu / normalize / gating
                 kernel launches; measured here at L=2048: 7.25 → 4.12 ms (reduce-overhead).
                 Only applies in eval() with past_key_value None (KV-cache
@@ -116,7 +119,9 @@ class KimiDeltaAttention(BasicLinearAttention):
         dt = torch.exp(torch.rand(dk_all) * (math.log(0.1) - math.log(0.001)) + math.log(0.001))
         self.dt_bias = nn.Parameter(dt + torch.log(-torch.expm1(-dt)))
 
-        self.compile_forward = bool(compile_forward)
+        # None = auto (resolved by the training pipeline when compile_mode='auto');
+        # standalone layers treat None as disabled, preserving the previous default.
+        self.compile_forward = None if compile_forward is None else bool(compile_forward)
         self.compile_mode = compile_mode
         self._compiled_forward = None
         self._compiled_key = None                          # 'eval' / 'train'
@@ -124,7 +129,7 @@ class KimiDeltaAttention(BasicLinearAttention):
         self.compile_op = bool(compile_op)
         self.compile_op_mode = compile_op_mode
         self._compiled_chunk = None
-        self.compile_train = bool(compile_train)
+        self.compile_train = None if compile_train is None else bool(compile_train)
         self.compile_train_mode = compile_train_mode
 
         self.o_norm = GatedRMSNorm(self.dv, activation='sigmoid')

@@ -23,8 +23,7 @@ Usage::
         ref = model(hidden_states=x_t, past_key_values=caches, embedding_start=pos)  # do not do this
         out = graph.step(x_t, start_pos=pos)                                        # use this instead
 '''
-from copy import deepcopy
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 import torch
 
@@ -42,12 +41,24 @@ def _tensor_slots(cache: Any):
     return slots
 
 
+def _iter_caches(caches) -> Iterator[Any]:
+    '''Iterate the per-layer cache objects of a ``ModelCache`` or a nested cache list.'''
+    layer_caches = getattr(caches, 'layer_caches', None)
+    if layer_caches is not None:
+        yield from layer_caches.values()
+        return
+    for block in caches:
+        if isinstance(block, (list, tuple)):
+            yield from block
+        else:
+            yield block
+
+
 def _snapshot(caches) -> List[Tuple[Any, str, Optional[int], torch.Tensor]]:
     snap = []
-    for block in caches:
-        for cache in block:
-            for owner, name, idx, tensor in _tensor_slots(cache):
-                snap.append((owner, name, idx, tensor.detach().clone()))
+    for cache in _iter_caches(caches):
+        for owner, name, idx, tensor in _tensor_slots(cache):
+            snap.append((owner, name, idx, tensor.detach().clone()))
     return snap
 
 
@@ -77,14 +88,22 @@ class DecodeGraph:
 
     def __init__(
         self,
-        model: torch.nn.Module,
-        caches,
+        model: Optional[torch.nn.Module] = None,
+        caches=None,
         warmup: int = 2,
         share_pool: bool = False,
+        forward_fn: Optional[Callable[[torch.Tensor, int], Any]] = None,
+        max_graphs: Optional[int] = None,
     ):
+        if caches is None:
+            raise ValueError('DecodeGraph requires the KV caches to capture')
+        if forward_fn is None and model is None:
+            raise ValueError('DecodeGraph requires either a model or a forward_fn')
         self.model = model
         self.caches = caches
+        self.forward_fn = forward_fn
         self.warmup = max(1, int(warmup))
+        self.max_graphs = None if max_graphs is None else max(1, int(max_graphs))
         self._graphs: Dict[Tuple[int, Tuple[int, ...]], torch.cuda.CUDAGraph] = {}
         self._inputs: Dict[Tuple[int, Tuple[int, ...]], torch.Tensor] = {}
         self._outputs: Dict[Tuple[int, Tuple[int, ...]], Any] = {}
@@ -94,22 +113,22 @@ class DecodeGraph:
 
     def _prepare_static_buffers(self) -> None:
         '''Build lazy buffers such as the static mask before capture (allocations inside the graph go to the graph pool).'''
-        for block in self.caches:
-            for cache in block:
-                if getattr(cache, 'is_static', False):
-                    mask_fn = getattr(cache, 'attention_mask', None)
-                    if mask_fn is not None and int(getattr(cache, 'capacity', 0)) > 0:
-                        mask_fn()
+        for cache in _iter_caches(self.caches):
+            if getattr(cache, 'is_static', False):
+                mask_fn = getattr(cache, 'attention_mask', None)
+                if mask_fn is not None and int(getattr(cache, 'capacity', 0)) > 0:
+                    mask_fn()
 
     # ---- cache position ----
     def _set_position(self, start_pos: int) -> None:
-        for block in self.caches:
-            for cache in block:
-                setter = getattr(cache, 'set_length', None)
-                if setter is not None:
-                    setter(start_pos)
+        for cache in _iter_caches(self.caches):
+            setter = getattr(cache, 'set_length', None)
+            if setter is not None:
+                setter(start_pos)
 
     def _run(self, x: torch.Tensor, start_pos: int):
+        if self.forward_fn is not None:
+            return self.forward_fn(x, start_pos)
         return self.model(
             hidden_states=x,
             past_key_values=self.caches,
@@ -154,6 +173,13 @@ class DecodeGraph:
         '''Run one decode step (captures the graph on first encounter of this position), returning this step's output.'''
         key = (int(start_pos), tuple(hidden_states.shape))
         self._set_position(start_pos)
+        if (
+            self.max_graphs is not None
+            and key not in self._graphs
+            and len(self._graphs) >= self.max_graphs
+        ):
+            # Bounded-graph mode: stop capturing after max_graphs positions and fall back to eager.
+            return self._run(hidden_states, start_pos)
         if key not in self._graphs:
             self._capture(key, hidden_states, start_pos)
         x = self._inputs[key]
@@ -164,3 +190,66 @@ class DecodeGraph:
 
     def __len__(self) -> int:
         return len(self._graphs)
+
+
+def enable_static_kv_windows(caches, capacity: int) -> bool:
+    '''Switch every layer cache to a static KV window of ``capacity`` tokens.
+
+    Returns False (leaving the caches untouched) when a cache does not support
+    fixed-shape windows, e.g. recurrent / growing-state caches. Callers must
+    fall back to eager decoding in that case.
+    '''
+    layers = list(_iter_caches(caches))
+    if not layers:
+        return False
+    for cache in layers:
+        if not hasattr(cache, 'enable_static_window'):
+            return False
+    for cache in layers:
+        cache.enable_static_window(capacity)
+    return True
+
+
+def build_decode_graph_for_model(
+    model: torch.nn.Module,
+    caches,
+    capacity: int,
+    *,
+    warmup: int = 2,
+    share_pool: bool = False,
+    max_graphs: Optional[int] = None,
+    forward_kwargs: Optional[Dict[str, Any]] = None,
+) -> Optional[DecodeGraph]:
+    '''Build a ``DecodeGraph`` for a token-id ``CausalLanguageModel`` if possible.
+
+    Returns None when CUDA is unavailable or the caches do not support static KV
+    windows; the caller should then use the regular eager decode path.
+    '''
+    if not torch.cuda.is_available():
+        return None
+    cache_list = list(_iter_caches(caches))
+    if not cache_list:
+        return None
+    if any(not hasattr(cache, 'enable_static_window') for cache in cache_list):
+        return None
+    for cache in cache_list:
+        cache.enable_static_window(capacity)
+    extra = dict(forward_kwargs or {})
+    cache_ref = caches
+
+    def _forward(input_ids: torch.Tensor, start_pos: int):
+        return model.forward(
+            input_ids=input_ids,
+            start_pos=start_pos,
+            past_key_values=cache_ref,
+            **extra,
+        )
+
+    return DecodeGraph(
+        model=model,
+        caches=caches,
+        warmup=warmup,
+        share_pool=share_pool,
+        forward_fn=_forward,
+        max_graphs=max_graphs,
+    )

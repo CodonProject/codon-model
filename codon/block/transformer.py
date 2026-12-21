@@ -5,7 +5,7 @@ from codon.block.embedding import BasicEmbedding
 from codon.block.attention import MultiHeadAttention, AttentionOutput
 from codon.block.fourier   import MultiHeadFourier
 from codon.block.mlp       import MLP
-from codon.block.moe       import MoE, MoEOutput
+from codon.block.moe       import MoE, MoEOutput, ParallelMoE
 from codon.block.norm      import(
     RMSNorm
 )
@@ -80,7 +80,7 @@ class _TransformerDecoder(BasicModel):
         attn_type: str = 'multihead',
         attn_bias: bool=False,
         idx: Union[int, str] = None,
-        attn_fuse_qkv: bool = False,
+        attn_fuse_qkv: Union[bool, str] = False,
         use_triton: bool = False,
     ):
         '''
@@ -108,7 +108,11 @@ class _TransformerDecoder(BasicModel):
         self.use_attn_gate = use_attn_gate
         self.attn_bias = attn_bias
         self.attn_type = attn_type.lower()
-        self.attn_fuse_qkv = bool(attn_fuse_qkv)
+        # Preserve 'auto' so MultiHeadAttention resolves it from head_dim / QAT;
+        # any other value is treated as a boolean.
+        self.attn_fuse_qkv = (
+            attn_fuse_qkv if isinstance(attn_fuse_qkv, str) else bool(attn_fuse_qkv)
+        )
 
         self.attn_norm = RMSNorm(model_dim)
         
@@ -288,7 +292,7 @@ class TransformerDenseDecoder(_TransformerDecoder):
         attn_bias: bool=False,
         mlp_bias: bool=False,
         idx: Union[int, str] = None,
-        attn_fuse_qkv: bool = False,
+        attn_fuse_qkv: Union[bool, str] = False,
         use_triton: bool = False,
     ):
         '''
@@ -365,8 +369,9 @@ class TransformerMoEDecoder(_TransformerDecoder):
         dropout: float = 0.1,
         attn_bias: bool=False,
         idx: Union[int, str] = None,
-        attn_fuse_qkv: bool = False,
+        attn_fuse_qkv: Union[bool, str] = False,
         use_triton: bool = False,
+        ep_group=None,
     ):
         '''
         Initializes the TransformerMoEDecoder.
@@ -408,6 +413,8 @@ class TransformerMoEDecoder(_TransformerDecoder):
             use_aux_loss=use_aux_loss,
             use_gate=use_expert_gate
         )
+        if ep_group is not None:
+            self.moe = ParallelMoE.from_moe(self.moe, ep_group=ep_group)
     
     def flow(self, x: torch.Tensor) -> FlowOutput:
         '''

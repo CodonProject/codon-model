@@ -110,6 +110,48 @@ bf16 输入同时测了：`L=512` 2.84、`L=1024` 2.93、`L=2048` 5.00、`L=4096
   matmul 形状很小、且每层都要 gather/permute。
 - 笔记本 GPU 计时抖动可达 ±30%，上表取多轮最小值；看数量级即可。
 
+## 块内 decay 的 Triton 核（`kda_triton.py`，自动启用）
+
+分析显示 `L=2048` 的算子调用里 elementwise 三组合计占 GPU 时间的 43%，而块内
+C×C decay（`attn` / `coll`）正是那部分逐元素 exp/mul/scatter 的大头。现在 CUDA
+fp32 路径默认走专用 Triton 核（`_decay_fwd_kernel` / `_decay_bwd_kernel`）：
+
+- 前向：按 16×16 tile 分块，非对角 tile 用一个参考点做两次 `tl.dot` 同时算出
+  `attn`、`coll`；对角 tile 在核内做二分（与 torch 版同一公式），一次 launch
+  产出两个 C×C 矩阵；
+- 反向：自定义 autograd Function 一次 launch 用 `tl.atomic_add` 累加 `dq/dk/dg`。
+  `tl.dot` 用 `input_precision='ieee'` 以匹配 torch 的 fp32 精度；
+- 自动分派 `backend="auto"`：仅「CUDA + fp32 + 未被 `torch.compile`/export 追踪 +
+  Dk ≤ 256 + 已安装 Triton」时启用；`backend="torch"` 强制走原二分实现，
+  `backend="triton"` 强制启用（不满足条件抛 `RuntimeError`）。与 `compile_op` /
+  `compile_train` 不叠加：编译追踪期内走 torch 实现，由 inductor 融合。
+
+同进程对比（RTX 5070 Laptop，整算子 `B=1,H=8,Dk=Dv=128`，`chunk_size=auto`，
+20 次中位数，torch 二分版 vs Triton 版）：
+
+| 形状（fp32） | 前向 torch → Triton | 前向加速 | fwd+bwd torch → Triton | 训练加速 |
+| --- | --- | --- | --- | --- |
+| `L=512` | 2.589 → **1.002 ms** | 2.59× | 10.327 → **3.181 ms** | 3.25× |
+| `L=1024` | 3.032 → **1.659 ms** | 1.83× | 12.199 → **4.754 ms** | 2.57× |
+| `L=2048` | 3.891 → **3.145 ms** | 1.24× | 17.626 → **9.722 ms** | 1.81× |
+| `L=4096` | 10.480 → **9.064 ms** | 1.16× | 51.697 → **25.002 ms** | 2.07× |
+
+整层（`KimiDeltaAttention`，hidden=768, heads=6, head_k_dim=128，bf16 autocast，
+`B=1`，同进程交替计时）：
+
+| 形状 | fwd torch → Triton | 前向加速 | fwd+bwd torch → Triton | 训练加速 |
+| --- | --- | --- | --- | --- |
+| `L=512` | 11.927 → **5.469 ms** | 2.18× | 26.947 → **13.345 ms** | 2.02× |
+| `L=2048` | 13.632 → **7.856 ms** | 1.74× | 31.967 → **20.554 ms** | 1.56× |
+
+- 长序列前向提速小（`L=4096` 1.16×），因为跨块 `solve_unit_lower` / scan / matmul
+  占比上升，Triton 核只覆盖块内 decay；训练态因反向原本要发大量 elementwise
+  kernel，降到 1.8–3.2×。
+- 数值（`test_attention_kda.py::TestKimiDeltaDecayTriton`）：核级 fp32 前向误差
+  ≤ 1.7e-5、梯度 ≤ 8e-6；整算子两端输出/状态 ≤ 1e-5、全部输入梯度 ≤ 1e-5；
+  极端逐通道衰减（-50/步）与 tail padding、`Dk=48`、`C=8` 均一致；原子累加
+  的反向在浮点求和顺序上与 torch 不同，误差量级约 1e-9–1e-7。
+
 ## 可选：`compile_forward`（整层 `torch.compile`）
 
 算子本身已接近「手工融合的上限」，再往下压的瓶颈是 **kernel launch 数**：一次

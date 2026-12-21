@@ -114,7 +114,9 @@ MoE(
 | grouped_gemm | bool | True | 推理时允许 `torch._grouped_mm` 快路径（见下文性能一节） |
 | grouped_max_tokens | int | 1024 | 推理快路径的 token 上限；超过则走逐专家循环 |
 | grouped_train | bool | True | 训练态也走 grouped（`_grouped_mm` 自带 autograd），rows 上限见下一项 |
-| grouped_train_max_tokens | int | 1024 | 训练快路径的 rows 上限；rows≥2048 时重建堆叠权重的开销抵消收益 |
+| grouped_train_max_tokens | int | 1024 | 训练快路径的 rows 上限；rows≥2048 时逐专家循环更划算（堆叠权重开销已由持久共享存储消除） |
+| chunk_size | int | None | 路由专家按 `chunk_size` 个 token 分块计算（路由只算一次），限制专家 FFN 激活峰值；推理/训练都生效 |
+| recompute | bool | False | 训练时对每个 chunk 的专家计算做 activation checkpoint，反向重算前向换激活显存（仅训练且 grad 打开时生效） |
 
 #### Attributes
 
@@ -237,20 +239,24 @@ stay bf16 — see [INT8 Quantization](../qat/int8.md#moe-专家gate--up-投影�
 整块（3 KDA + 1 GQA，4 条残差流）的 prefill 上只有 **1.10–1.14×**（L=128–1024）：
 MoE 约占 block 的 1/4，其余被 KDA 核主导。
 
-**训练路径同样能用（`grouped_train`）。** `torch._grouped_mm` **自带 autograd**
-（fp32 下与逐专家循环的前向、逐参数梯度逐位一致），所以训练态也能走分组 GEMM：
-`_expert_weight_stacks(keep_graph=True)` 在 `torch.enable_grad()` 下现场 `cat`/`stack`
-**不写缓存**（每步权重都会变，缓存会指向上一轮的图），并直接返回转置视图
-（kernel 接受非连续 B，省掉 `contiguous()` 拷贝）。fwd+bwd 实测（`dim=768, E=8,
-hidden=2048`，42.5M，bf16，min-of-10）：
+**训练路径同样能用（`grouped_train`）。** 专家权重以**持久共享存储**实现：构造时把每个门的
+`gate_proj/up_proj/down_proj`（及 bias）塞进同一份 `[E, 2H, D]` / `[E, D, H]` 存储，
+每个专家的 leaf parameter 只是该存储上的视图（不复制、`parameters()` 不重复计数）。
+`_expert_weight_stacks(keep_graph=True)` 每步不再 `cat`/`stack` 重建权重，而是经
+`_StackedExpertViews`（autograd.Function）把存储转置视图交给 `torch._grouped_mm`，
+backward 按 `(output, expert, slice)` 把梯度切回对应的 leaf parameter，普通优化器直接原地
+更新这份共享存储。推理路径（`keep_graph=False`）同样零拷贝返回视图，权重原地更新自动可见。
+`.to()`/`.cuda()` 会在 `MoE._apply` 中自动重建共享存储（copy 一次）；QAT/LoRA 替换掉普通
+`nn.Linear` 后 `_expert_weight_stacks` 返回 `None` 并释放旧存储。fwd+bwd 实测（`dim=768,
+E=8, hidden=2048`，42.5M，bf16，median-of-100，含 autograd Function 开销）：
 
 | rows | 逐专家循环 | grouped | 加速 |
 | --- | --- | --- | --- |
-| 256 | 13.45 ms | **8.46 ms** | 1.59× |
-| 512 | 6.10 ms | **5.02 ms** | 1.21× |
-| 1024 | 11.57 ms | **8.18 ms** | 1.41× |
-| 2048 | 8.57 ms | 8.83 ms | 0.97× |
-| 4096 | 13.67 ms | 14.25 ms | 0.96× |
+| 256 | 12.29 ms | **10.03 ms** | 1.23× |
+| 512 | 13.46 ms | **11.92 ms** | 1.13× |
+| 1024 | 11.92 ms | 12.62 ms | 0.94× |
+| 2048 | 18.59 ms | 20.47 ms | 0.91× |
+| 4096 | 24.67 ms | 29.59 ms | 0.83× |
 
 整块 fwd+bwd（183.1M）：L=128（512 rows）131.2 → **104.6 ms（1.25×）**、L=256
 （1024 rows）104.0 → **90.4（1.15×）**、L=512（2048 rows）88.9 → 90.7（0.98×）。
@@ -267,13 +273,29 @@ L=128 265.5 → 246.1 ms（1.08×）、L=256 194.7 → 193.1（1.01×）、L=512
 - 上游梯度必须是**真实张量**：`out.sum().backward()` 会产生 stride-0 的 expand 梯度，
   kernel 直接报 `Invalid strides/sizes`；用 `(out * w).sum().backward()` 或任何加权和即可
   （`routed_output` 之后还有 `index_add_`，实际模型里不会碰到）。
-- 每步重建堆叠权重约 **1.9–2.1 ms**/层；rows≥2048 时这笔开销吃掉全部收益，所以阈值定在
-  1024，别调大。
-- 与前向一样，T≥2048 时逐专家 `M` 已经足够大，grouped 反而更慢。
+- 堆叠权重每步重建开销已被持久共享存储消除（`_expert_weight_stacks` 每次约 0.0 ms）；
+  阈值仍定在 1024，因为 rows≥2048 时逐专家循环本身的 `M` 已足够大，grouped 反而更慢。
+
+**显存旋钮 `chunk_size` / `recompute`（主 `MoE` 同样支持）。** 训练时把
+`chunk_size` 与 `recompute=True` 配对使用：分块让每个 token 块的专家 FFN 激活只在
+块内，`recompute` 用 `torch.utils.checkpoint` 换掉保存的中间激活（反向按块重算）。
+实测（`d=512, E=4, top_k=2, hidden=2048, bf16, fwd+bwd`，RTX 5070 Laptop 8GB，
+`grouped_gemm=False`）：
+
+| 配置 | 峰值显存 | 步时间 |
+|------|---------|--------|
+| 无分块 / 无重算 | 482 MiB | 20 ms |
+| `chunk_size=2048, recompute=True` | 249 MiB（−48%） | 34 ms |
+| `chunk_size=1024, recompute=True` | 205 MiB（−57%） | 51 ms |
+| `chunk_size=512, recompute=True` | 186 MiB（−61%） | 78 ms |
+
+只开 `chunk_size` 不配 `recompute` 时，autograd 仍保留每块的中间图，训练峰值几乎不降
+（`T=2048,d=512,h=1024`：156→154 MiB）；它真正的收益是配合 `recompute`（训练）或在
+推理/`no_grad` 下限制峰值。
 
 **Fine-grained experts.** When many small experts are used (e.g. `num_experts=64`),
 per-expert GEMMs have tiny `M` and the loop is the bottleneck: use
-`codon/exp/block/moe.py::ParallelMoE` (`ParallelMoE.from_moe(moe)`), which packs tokens
+`codon/block/moe.py::ParallelMoE` (`ParallelMoE.from_moe(moe)`), which packs tokens
 into `[E, capacity, dim]` and runs batched GEMMs — measured **10× faster** at
 `E=64, hidden=256` (13.1 → 3.8 ms at 2048 tokens, 14.5 → 1.2 ms at 512). At `E=8` it is
 *not* faster than the loop above (3.30 vs 3.05 ms at 2048 tokens), so the default stays
@@ -282,6 +304,30 @@ with `MoE`; see [moe_memory.md](moe_memory.md) for its memory knobs.
 `MoEFFN` / `BasicBlock` 按专家数自动选择实现：`num_experts >= moe_parallel_threshold`
 （默认 32）时构造阶段就 `ParallelMoE.from_moe(moe)`，否则保持 `MoE`。`qat != 'none'`
 时强制用 `MoE`——`ParallelMoE` 的堆叠参数（`[E, K, N]`）不支持 `Int8Linear` 替换。
+
+**Expert parallelism (EP).** `ParallelMoE.from_moe(moe, ep_group=group)` 可把 routed
+experts 连续切分到 `ep_group` 的各 rank 上；`MoEFFN(..., ep_group=group)` 与
+`TransformerMoEDecoder(..., ep_group=group)` 也已透传该参数（需要先初始化
+`torch.distributed`，例如 `codon.distributed.init_from_env()`）。前向在所有专家上算路由，
+再把 token 经 `all_to_all_single` 发到专家所在 rank，本地
+`ParallelExpert` 计算后 all-to-all 返回并按原序写回；反向梯度自动随 all-to-all 回到
+owner。`gate` 与 shared experts 在各 rank 上复制，专家参数只存在于 owner rank。
+
+约束与注意点：
+
+- `ep_size` 必须 ≤ `num_experts`；专家按连续区间切分，除不尽的余数分给靠前的 rank，
+  每个 rank 用 `ep_start` / `num_local_experts` 描述自己的区间；
+- `chunk_size` 与 `ep_group` 互斥（同时传入抛 `ValueError`）；`recompute=True` 仍可用于
+  EP 的本地专家分块；
+- `capacity_factor` 按跨 rank 全局的 token-expert 对数（`all_reduce` 求和）计算容量；
+  `aux_loss` 用全局路由分布（`self.num_experts`）计算，与非 EP 一致；
+- `ParallelMoE` 的堆叠参数不支持 `Int8Linear`，所以 QAT 下仍要用 `MoE`（EP 包装同样
+  受此限制）；`moe_parallel_threshold` 的自动选择与显式 `ep_group` 相互独立；
+- 用 `PretrainPipeline` 训练时，`distributed_optimizer=True` 会把 EP 专家梯度乘
+  `1/world_size`，与 ZeRO 对复制参数（dense/gate/shared）的平均语义对齐；自行写训练
+  循环时需要手动做同样的缩放/平均；
+- EP 必须放在 `init_from_env()`（或你自己初始化的 `dist`）之后构建，启动方式见
+  `codon/distributed.py` 与 `docs/block/moe_memory.md` 的 Step 3。
 
 **不推荐的优化（已实测否决）。** 把 shared expert 折进同一次 grouped GEMM：T=256 1.80×、
 T=512 1.64×、T=1024 1.01×，与不折叠持平或更差（多一次 `torch.cat` 与更大的 GEMM）。

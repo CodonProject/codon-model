@@ -16,8 +16,11 @@ import torch
 
 from codon.block.attention import MultiHeadAttention
 from codon.exp.block.hyper_lastest import HyperStack
-from codon.exp.decode_graph import DecodeGraph
+from codon.exp import decode_graph as decode_graph_mod
+from codon.exp.decode_graph import DecodeGraph, enable_static_kv_windows
 from codon.model.cache import build_cache
+from codon.model.sampler import Sampler
+from codon.motif.motif_a1 import MotifA1
 
 CUDA = torch.cuda.is_available()
 
@@ -175,6 +178,66 @@ class TestDecodeGraph(unittest.TestCase):
             self.assertLessEqual(
                 (got.float() - eager.float()).abs().max().item(), 5e-3, f'step {t}'
             )
+
+
+class TestGenerateDecodeGraph(unittest.TestCase):
+    def _model(self):
+        torch.manual_seed(0)
+        return MotifA1(
+            vocab_size=32, model_dim=16, num_layers=1,
+            num_heads=2, num_kv_heads=1, dropout=0.0,
+        ).eval()
+
+    def test_cpu_falls_back_to_eager(self):
+        model = self._model()
+        ids = torch.randint(0, 32, (1, 5))
+        torch.manual_seed(1)
+        eager = model.generate(ids, max_new_tokens=4, sampler=Sampler(temperature=1e-5))
+        torch.manual_seed(1)
+        with self.assertWarns(RuntimeWarning):
+            got = model.generate(
+                ids, max_new_tokens=4, sampler=Sampler(temperature=1e-5),
+                use_decode_graph=True,
+            )
+        self.assertTrue(torch.equal(eager, got))
+
+    @unittest.skipUnless(torch.cuda.is_available(), 'CUDA Graph requires CUDA')
+    def test_generate_uses_decode_graph_on_cuda(self):
+        model = self._model().to('cuda')
+        ids = torch.randint(0, 32, (1, 5), device='cuda')
+        torch.manual_seed(1)
+        eager = model.generate(ids, max_new_tokens=4, sampler=Sampler(temperature=1e-5))
+
+        created = []
+        orig = decode_graph_mod.build_decode_graph_for_model
+        def spy(*args, **kwargs):
+            graph = orig(*args, **kwargs)
+            created.append(graph)
+            return graph
+        decode_graph_mod.build_decode_graph_for_model = spy
+        try:
+            torch.manual_seed(1)
+            got = model.generate(
+                ids, max_new_tokens=4, sampler=Sampler(temperature=1e-5),
+                use_decode_graph=True,
+            )
+        finally:
+            decode_graph_mod.build_decode_graph_for_model = orig
+        self.assertTrue(torch.equal(eager, got))
+        self.assertEqual(len(created), 1)
+        self.assertIsNotNone(created[0])
+        self.assertEqual(len(created[0]), 3, 'one graph per decode position')
+
+    def test_enable_static_kv_windows_rejects_unknown_cache(self):
+        class Plain:
+            pass
+        cache = build_cache(MultiHeadAttention(
+            hidden_size=32, num_heads=2, num_kv_heads=2, bias=False,
+        ).eval())
+        self.assertFalse(enable_static_kv_windows([Plain(), cache], 8))
+        self.assertFalse(cache.is_static, 'rejecting must not mutate caches')
+        self.assertTrue(enable_static_kv_windows([cache], 8))
+        self.assertTrue(cache.is_static)
 
 
 if __name__ == '__main__':

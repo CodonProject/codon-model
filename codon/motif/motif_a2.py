@@ -16,7 +16,8 @@ class MotifA2(CausalLanguageModel):
         num_heads: int = 8,
         num_kv_heads: int = 2,
         dropout: float = 0.1,
-        tie_weights: bool = False
+        tie_weights: bool = False,
+        ep_group=None,
     ):
         super().__init__()
         self.vocab_size = vocab_size
@@ -34,7 +35,8 @@ class MotifA2(CausalLanguageModel):
                 num_shared_experts=1,
                 num_experts=2,
                 use_aux_loss=True,
-                idx=str(idx)
+                idx=str(idx),
+                ep_group=ep_group,
             )
             for idx in range(num_layers)
         ])

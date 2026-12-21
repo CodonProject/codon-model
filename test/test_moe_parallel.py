@@ -7,8 +7,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import torch
 import torch.nn as nn
 
-from codon.block.moe import MoE
-from codon.exp.block.moe import ParallelMoE, ParallelExpert
+from codon.block.moe import MoE, ParallelMoE, ParallelExpert
 
 
 def _disable_dropout(module: nn.Module) -> None:

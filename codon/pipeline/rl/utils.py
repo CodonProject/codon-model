@@ -1,4 +1,5 @@
 import torch
+import torch.nn.functional as F
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 
@@ -11,6 +12,9 @@ def build_lm_optimizers(
     eps: float = 1e-8,
     table_lr: Optional[float] = None,
     table_weight_decay: float = 0.0,
+    distributed_optimizer: bool = False,
+    grad_clip_norm: Optional[float] = None,
+    optimizer_fused: Optional[bool] = None,
 ):
     """Build optimizers for a language model that may carry Engram tables.
 
@@ -19,8 +23,13 @@ def build_lm_optimizers(
 
     Returns:
         ``(optimizers, table_param_ids)``: ``optimizers`` maps name -> optimizer
-        (``main`` / optional ``engram_tables``); ``table_param_ids`` lets
-        gradient clipping exclude tables (sparse gradients cannot enter ``clip_grad_norm_``).
+        (``main`` / optional ``ep_experts`` / optional ``engram_tables``);
+        ``table_param_ids`` lets gradient clipping exclude tables (sparse
+        gradients cannot enter ``clip_grad_norm_``).
+
+    With ``distributed_optimizer=True`` the dense ``main`` optimizer is wrapped
+    in a ``ZeroRedundancyOptimizer`` (ZeRO-1); routed EP experts and Engram
+    tables keep their own optimizers.
     """
     from codon.block.engram import Engram
     from codon.optim import RowSparseAdam, build_adamw
@@ -37,13 +46,27 @@ def build_lm_optimizers(
             table_params.append(tables)
             table_modules.append(module)
 
+    from codon.pipeline.parallel import (
+        ep_expert_param_ids, require_distributed, wrap_zero)
+    ep_ids = ep_expert_param_ids(model)
     dense = [p for p in model.parameters()
-             if p.requires_grad and id(p) not in table_ids]
+             if p.requires_grad and id(p) not in table_ids
+             and id(p) not in ep_ids]
+    ep_params = [p for p in model.parameters()
+                 if p.requires_grad and id(p) in ep_ids]
     optimizers: Dict[str, torch.optim.Optimizer] = {}
     if dense:
         optimizers['main'] = build_adamw(
             [{'params': dense, 'weight_decay': weight_decay}],
             lr=lr, betas=betas, eps=eps, weight_decay=weight_decay,
+            fused=optimizer_fused,
+        )
+    if ep_params:
+        # routed experts are rank-local shards under EP: never ZeRO-shard them
+        optimizers['ep_experts'] = build_adamw(
+            [{'params': ep_params, 'weight_decay': weight_decay}],
+            lr=lr, betas=betas, eps=eps, weight_decay=weight_decay,
+            fused=optimizer_fused,
         )
     if table_params:
         for module in table_modules:
@@ -55,6 +78,11 @@ def build_lm_optimizers(
         )
     if not optimizers:
         raise RuntimeError('No trainable parameters: the model is frozen and has no Engram tables.')
+    if distributed_optimizer:
+        require_distributed()
+        if 'main' in optimizers:
+            optimizers['main'] = wrap_zero(
+                optimizers['main'], grad_clip_norm=grad_clip_norm)
     return optimizers, table_ids
 
 
@@ -93,12 +121,16 @@ def rl_state_payload(pipeline) -> Dict[str, Any]:
     initial policy (or an explicitly provided frozen model), so it is rebuilt
     at ``setup()`` and must never absorb trained weights.
     """
-    return {
+    payload = {
         'model': pipeline.model.state_dict(),
-        # save main (dense) + optional engram_tables, or tables revert to init on resume
+        # save main (dense) + optional ep_experts / engram_tables
         'optimizers': {name: opt.state_dict() for name, opt in pipeline._optimizers.items()},
         'optimizer': pipeline.optimizer.state_dict(),
     }
+    if getattr(pipeline.config, 'distributed_optimizer', False):
+        from codon.pipeline.parallel import distributed_rank_world
+        payload['optimizer_world_size'] = distributed_rank_world()[1]
+    return payload
 
 
 def rl_load_state_payload(pipeline, payload: Dict[str, Any]) -> None:
@@ -114,8 +146,35 @@ def rl_load_state_payload(pipeline, payload: Dict[str, Any]) -> None:
     pipeline.model.load_state_dict(payload['model'])
     optimizers = payload.get('optimizers')
     if optimizers is not None:
+        for opt in pipeline._optimizers.values():
+            if hasattr(opt, 'sync_from_params'):
+                opt.sync_from_params()
         for name, state in optimizers.items():
             if name in pipeline._optimizers:
                 pipeline._optimizers[name].load_state_dict(state)
     elif payload.get('optimizer') is not None:
+        if hasattr(pipeline.optimizer, 'sync_from_params'):
+            pipeline.optimizer.sync_from_params()
         pipeline.optimizer.load_state_dict(payload['optimizer'])
+
+
+def shard_batches(dataset, batch_size: int, shuffle: bool = True,
+                  pad: bool = True):
+    '''Yield rank-local batches of ``dataset`` (all ranks shuffle identically).
+
+    The shuffle uses the global ``random`` state so ranks seeded identically
+    produce the same permutation; each rank then owns every ``world_size``-th
+    sample and forms local batches of ``batch_size``. ``pad=True`` cycles a
+    rank's own samples up to ``ceil(len(dataset) / world_size)`` items so all
+    ranks execute the same number of steps (required when collectives such as
+    ZeRO / EP all-to-all run inside a step).
+    '''
+    import random
+    from codon.distributed import rank_world, shard_by_rank
+    rank, world = rank_world()
+    while True:
+        data = list(dataset)
+        if shuffle:
+            random.shuffle(data)
+        local = shard_by_rank(data, rank, world, pad=pad)
+        yield [local[i:i + batch_size] for i in range(0, len(local), batch_size)]

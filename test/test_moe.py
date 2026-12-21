@@ -256,6 +256,7 @@ class TestGroupedFastPath(unittest.TestCase):
             self.assertTrue(torch.isfinite(moe(x).output).all())
 
     def test_stack_cache_reuse_and_invalidation(self):
+        '''The stacks are zero-copy views of persistent shared storage: mutation is visible in place.'''
         moe = self._moe(model_dim=64, hidden_features=128, num_experts=8)
         first = moe._expert_weight_stacks()
         self.assertIs(first, moe._expert_weight_stacks())
@@ -263,10 +264,12 @@ class TestGroupedFastPath(unittest.TestCase):
         self.assertEqual(tuple(first[1].shape), (8, 128, 64))
         self.assertIsNotNone(first[2])                      # Expert carries a bias by default
         with torch.no_grad():
-            moe.experts[0].gate_proj.weight.add_(1e-3)      # bump _version
+            moe.experts[0].gate_proj.weight.add_(1e-3)      # in-place leaf update
         second = moe._expert_weight_stacks()
-        self.assertIsNot(second[0], first[0])
-        self.assertIs(second[0], moe._expert_weight_stacks()[0])
+        self.assertIs(second, first)                        # same views, no rebuild
+        # ...and the shared storage already reflects the updated leaf weight
+        expected = moe.experts[0].gate_proj.weight.detach()
+        self.assertEqual((first[0][0, :, :128].T - expected).abs().max().item(), 0.0)
 
     def test_grad_path_uses_grouped_by_default(self):
         '''Train mode also uses grouped by default: `torch._grouped_mm` has autograd (bit-exact in fp32).'''
@@ -354,12 +357,123 @@ class TestGroupedFastPath(unittest.TestCase):
         self.assertIsNotNone(x.grad)
 
 
+class TestMoEChunkAndRecompute(unittest.TestCase):
+    '''`chunk_size` / `recompute` bound routed-expert activation memory without changing the math.'''
+
+    def _pair(self, **kw):
+        ref = _build(model_dim=32, top_k=2, num_experts=4, num_shared=1, hidden_features=64, seed=0).train()
+        other = _build(model_dim=32, top_k=2, num_experts=4, num_shared=1, hidden_features=64, seed=0).train()
+        other.load_state_dict(ref.state_dict())
+        ref.grouped_gemm = other.grouped_gemm = False      # CPU fp32: exercise the per-expert loop path
+        for name, value in kw.items():
+            setattr(other, name, value)
+        return ref, other
+
+    def _run(self, moe, x, up):
+        moe.zero_grad(set_to_none=True)
+        out = moe(x).output
+        (out * up).sum().backward()
+        return (out.detach().clone(),
+                {n: p.grad.detach().clone() for n, p in moe.named_parameters() if p.grad is not None})
+
+    def test_chunk_size_matches_unchunked(self):
+        ref, chunked = self._pair(chunk_size=7)
+        torch.manual_seed(1)
+        x = torch.randn(3, 11, 32)                         # 33 tokens -> chunks 7/7/7/7/5
+        up = torch.randn(3, 11, 32)
+        out_ref, grad_ref = self._run(ref, x, up)
+        out_chunk, grad_chunk = self._run(chunked, x, up)
+        self.assertLessEqual((out_chunk - out_ref).abs().max().item(), 1e-5)
+        self.assertEqual(set(grad_ref), set(grad_chunk))
+        for name, grad in grad_ref.items():
+            scale = max(grad.abs().max().item(), 1e-6)
+            self.assertLessEqual((grad_chunk[name] - grad).abs().max().item() / scale, 1e-5, name)
+
+    def test_chunk_size_eval_matches_unchunked(self):
+        ref, chunked = self._pair(chunk_size=7)
+        ref.eval(), chunked.eval()
+        torch.manual_seed(2)
+        x = torch.randn(2, 13, 32)
+        with torch.no_grad():
+            a = ref(x).output
+            b = chunked(x).output
+        self.assertLessEqual((a - b).abs().max().item(), 1e-5)
+
+    def test_recompute_matches_no_recompute_and_recomputes(self):
+        ref, re = self._pair(chunk_size=8, recompute=True)
+        calls = []
+        original = re._routed_weighted_forward
+
+        def counting(*args, **kwargs):
+            calls.append(args[0].shape[0])
+            return original(*args, **kwargs)
+
+        re._routed_weighted_forward = counting
+        torch.manual_seed(3)
+        x = torch.randn(2, 10, 32)                         # 20 tokens -> chunks 8/8/4
+        up = torch.randn(2, 10, 32)
+        out_ref, grad_ref = self._run(ref, x, up)
+        out_re, grad_re = self._run(re, x, up)
+        # forward ran each chunk once; backward recomputes them in reverse chunk order
+        self.assertEqual(calls[:3], [8, 8, 4])
+        self.assertEqual(sorted(calls[3:]), [4, 8, 8])
+        self.assertLessEqual((out_re - out_ref).abs().max().item(), 1e-5)
+        for name, grad in grad_ref.items():
+            scale = max(grad.abs().max().item(), 1e-6)
+            self.assertLessEqual((grad_re[name] - grad).abs().max().item() / scale, 1e-5, name)
+
+    def test_recompute_without_chunk_size(self):
+        ref, re = self._pair(recompute=True)
+        calls = []
+        original = re._routed_weighted_forward
+
+        def counting(*args, **kwargs):
+            calls.append(args[0].shape[0])
+            return original(*args, **kwargs)
+
+        re._routed_weighted_forward = counting
+        torch.manual_seed(4)
+        x = torch.randn(2, 5, 32)
+        up = torch.randn(2, 5, 32)
+        out_ref, _ = self._run(ref, x, up)
+        out_re, _ = self._run(re, x, up)
+        self.assertEqual(calls, [10, 10])                  # one forward + one recompute, no chunk split
+        self.assertLessEqual((out_re - out_ref).abs().max().item(), 1e-5)
+
+    def test_recompute_ignored_in_eval(self):
+        ref, re = self._pair(recompute=True)
+        ref.eval(), re.eval()
+        torch.manual_seed(5)
+        x = torch.randn(2, 9, 32)
+        with torch.no_grad():
+            a = ref(x).output
+            b = re(x).output
+        self.assertLessEqual((a - b).abs().max().item(), 1e-5)
+
+    def test_grouped_path_supports_chunk_and_recompute(self):
+        if not torch.cuda.is_available():
+            self.skipTest('grouped is only enabled on CUDA')
+        moe = _build(model_dim=32, top_k=2, num_experts=4, num_shared=1, hidden_features=64,
+                     use_aux_loss=False, seed=0, dtype=torch.bfloat16).cuda().train()
+        moe.chunk_size = 8
+        moe.recompute = True
+        torch.manual_seed(6)
+        x = torch.randn(2, 10, 32, device='cuda', dtype=torch.bfloat16, requires_grad=True)
+        out = moe(x).output
+        out.float().square().mean().backward()
+        self.assertTrue(torch.isfinite(out.float()).all())
+        self.assertIsNotNone(x.grad)
+        self.assertTrue(torch.isfinite(x.grad.float()).all())
+        self.assertTrue(all(torch.isfinite(p.grad.float()).all()
+                            for p in moe.parameters() if p.grad is not None))
+
+
 class TestAutoParallel(unittest.TestCase):
     '''`MoEFFN` selects `ParallelMoE` automatically from the expert count.'''
 
     def test_threshold_switches_implementation(self):
         from codon.exp.block.hyper_lastest import MoEFFN
-        from codon.exp.block.moe import ParallelMoE
+        from codon.block.moe import ParallelMoE
 
         small = MoEFFN(dim=32, num_experts=8, hidden_features=64)
         big = MoEFFN(dim=32, num_experts=32, hidden_features=64)
@@ -370,7 +484,7 @@ class TestAutoParallel(unittest.TestCase):
 
     def test_parallel_matches_loop_weights(self):
         from codon.exp.block.hyper_lastest import MoEFFN
-        from codon.exp.block.moe import ParallelMoE
+        from codon.block.moe import ParallelMoE
 
         torch.manual_seed(0)
         loop = MoEFFN(dim=32, num_experts=8, hidden_features=64)
@@ -385,7 +499,7 @@ class TestAutoParallel(unittest.TestCase):
     def test_qat_disables_parallel(self):
         '''`BasicBlock(qat=...)` must not swap in `ParallelMoE`: the stacked parameter does not support int8 replacement.'''
         from codon.exp.block.hyper_lastest import BasicBlock
-        from codon.exp.block.moe import ParallelMoE
+        from codon.block.moe import ParallelMoE
 
         torch.manual_seed(0)
         block = BasicBlock(dim=64, num_heads=4, num_kv_heads=2, num_kda=1,

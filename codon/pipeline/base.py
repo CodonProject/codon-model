@@ -162,6 +162,185 @@ def resolve_compile_mode(mode: str, model=None, device=None) -> str:
     return 'default'
 
 
+# ---------------------------------------------------------------------------
+# Auto training defaults (None = let the pipeline decide from model / device)
+# ---------------------------------------------------------------------------
+
+#: Enable chunked cross entropy when the full [tokens, vocab] logits would exceed this.
+_AUTO_CE_TARGET_LOGIT_BYTES = 32 * 1024 ** 2
+#: Target logits bytes per CE chunk.
+_AUTO_CE_CHUNK_TARGET_BYTES = 16 * 1024 ** 2
+#: Rough activation factor (attn + mlp intermediates) per token / hidden dim / layer.
+_AUTO_ACTIVATION_FACTOR = 12
+#: Rough bytes per parameter for weights + grads + optimizer states (bf16 weights + fp32 master/Adam).
+_AUTO_TRAIN_BYTES_PER_PARAM = 16
+#: Activate checkpointing when estimated training memory exceeds this share of free GPU memory.
+_AUTO_CHECKPOINT_MEMORY_FRACTION = 0.85
+
+
+def _first_positive_int(sources, names) -> int:
+    for source in sources:
+        if source is None:
+            continue
+        for name in names:
+            value = getattr(source, name, None)
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+                return int(value)
+    return 0
+
+
+def model_geometry(model) -> Dict[str, int]:
+    '''Best-effort ``{"layers", "hidden", "vocab", "seq_len"}`` guess from a model's config/attributes.
+
+    Used only by the auto training defaults; any missing field is 0 and callers fall
+    back to conservative behaviour (no auto-enable). Never raises on exotic models.
+    '''
+    geometry = {'layers': 0, 'hidden': 0, 'vocab': 0, 'seq_len': 0}
+    if model is None:
+        return geometry
+    sources = [model]
+    for attr in ('config', 'cfg', 'args'):
+        cfg = getattr(model, attr, None)
+        if cfg is not None and cfg is not model:
+            sources.insert(0, cfg)
+
+    layers = _first_positive_int(sources, (
+        'num_layers', 'num_hidden_layers', 'n_layers', 'n_layer', 'num_blocks', 'depth'))
+    if not layers:
+        best = 0
+        for name, module in model.named_modules():
+            leaf = name.rsplit('.', 1)[-1]
+            if isinstance(module, nn.ModuleList) and leaf in (
+                    'layers', 'blocks', 'h', 'decoder', 'decoder_layers',
+                    'decoder_blocks', 'encoder', 'encoder_layers',
+                    'transformer_blocks'):
+                best = max(best, len(module))
+        layers = best
+
+    hidden = _first_positive_int(sources, (
+        'model_dim', 'hidden_size', 'd_model', 'n_embd', 'dim', 'embed_dim'))
+    vocab = _first_positive_int(sources, ('vocab_size', 'vocab', 'n_vocab'))
+    seq_len = _first_positive_int(sources, (
+        'target_context', 'max_position_embeddings', 'n_positions', 'max_seq_len',
+        'context_length', 'seq_len', 'block_size'))
+    geometry.update(layers=layers, hidden=hidden, vocab=vocab, seq_len=seq_len or 2048)
+    return geometry
+
+
+def resolve_gradient_checkpointing(value, model=None, device=None,
+                                   batch_size: int = 1, seq_len: Optional[int] = None) -> bool:
+    '''Resolve ``gradient_checkpointing``: explicit bool wins, ``None`` = auto.
+
+    Auto enables recomputation only on CUDA and only when a rough training-memory
+    estimate (parameters + grads + optimizer states + activation heuristics) exceeds
+    ``_AUTO_CHECKPOINT_MEMORY_FRACTION`` of currently free GPU memory. Tiny models and
+    CPU runs keep checkpointing off (it costs time and saves nothing there).
+    '''
+    if value is not None:
+        return bool(value)
+    if model is None or device is None:
+        return False
+    try:
+        dev = torch.device(device)
+    except Exception:
+        return False
+    if dev.type != 'cuda':
+        return False
+    try:
+        free_bytes, _ = torch.cuda.mem_get_info(dev)
+    except Exception:
+        return False
+    geometry = model_geometry(model)
+    layers, hidden = geometry['layers'], geometry['hidden']
+    if layers <= 0 or hidden <= 0:
+        return False
+    seq = int(seq_len or geometry['seq_len'] or 2048)
+    batch = max(1, int(batch_size or 1))
+    param_bytes = sum(p.numel() for p in model.parameters()) * _AUTO_TRAIN_BYTES_PER_PARAM
+    activation_bytes = batch * seq * hidden * layers * 2 * _AUTO_ACTIVATION_FACTOR
+    return (param_bytes + activation_bytes) > free_bytes * _AUTO_CHECKPOINT_MEMORY_FRACTION
+
+
+def resolve_ce_chunk_size(value, model=None, batch_size: int = 1,
+                          seq_len: Optional[int] = None) -> int:
+    '''Resolve ``ce_chunk_size``: explicit ``0`` disables, ``None`` = auto.
+
+    Auto keeps the unchunked fast path for small vocab/sequence (e.g. tests, small
+    models) and returns a chunk so each chunk's logits stay around
+    ``_AUTO_CE_CHUNK_TARGET_BYTES`` once the full logits would exceed
+    ``_AUTO_CE_TARGET_LOGIT_BYTES`` (large vocab or long context).
+    '''
+    if value is not None:
+        try:
+            return max(0, int(value))
+        except (TypeError, ValueError):
+            return 0
+    if model is None:
+        return 0
+    geometry = model_geometry(model)
+    vocab = geometry['vocab']
+    if vocab <= 0:
+        return 0
+    seq = int(seq_len or geometry['seq_len'] or 2048)
+    batch = max(1, int(batch_size or 1))
+    logits_bytes = batch * seq * vocab * 2
+    if logits_bytes <= _AUTO_CE_TARGET_LOGIT_BYTES:
+        return 0
+    return int(max(1, _AUTO_CE_CHUNK_TARGET_BYTES // max(1, vocab * 2)))
+
+
+def resolve_prefetch_batches(value, device=None) -> int:
+    '''Resolve ``prefetch_batches``: explicit int wins, ``None`` = auto (2 on CUDA, else 0).'''
+    if value is not None:
+        try:
+            return max(0, int(value))
+        except (TypeError, ValueError):
+            return 0
+    if device is not None:
+        try:
+            if torch.device(device).type == 'cuda':
+                return 2
+        except Exception:
+            pass
+    return 0
+
+
+def _torch_supports_compile_train() -> bool:
+    '''Whether whole-layer ``torch.compile`` training is expected to work on this build.'''
+    if not hasattr(torch, 'compile') or not torch.cuda.is_available():
+        return False
+    if getattr(torch.version, 'hip', None):
+        return False
+    try:
+        major, minor = (int(p) for p in torch.__version__.split('+')[0].split('.')[:2])
+        return (major, minor) >= (2, 4)
+    except Exception:
+        return False
+
+
+def enable_auto_kda_compile(model) -> Dict[str, int]:
+    '''Enable KDA layer compilation flags that were left at ``None`` (auto).
+
+    Called by the training pipelines only when ``compile_mode='auto'`` and no
+    whole-model / whole-step ``torch.compile`` is active (to avoid nested compilation).
+    Explicit True/False flags are never modified. ``compile_train`` additionally
+    requires a torch build with CUDA support for compiled training.
+    '''
+    forward_enabled = 0
+    train_enabled = 0
+    train_ok = _torch_supports_compile_train()
+    for module in model.modules():
+        if not hasattr(module, '_layer_compiled') or not hasattr(module, '_forward_eager'):
+            continue
+        if getattr(module, 'compile_forward', None) is None:
+            module.compile_forward = True
+            forward_enabled += 1
+        if getattr(module, 'compile_train', None) is None and train_ok:
+            module.compile_train = True
+            train_enabled += 1
+    return {'compile_forward': forward_enabled, 'compile_train': train_enabled}
+
+
 def split_chunk_slices(size: int, chunks: int) -> List[slice]:
     '''Split ``[0, size)`` as evenly as possible into at most ``chunks`` slices (for gradient accumulation).'''
     chunks = max(1, min(int(chunks), int(size)))
@@ -274,38 +453,111 @@ class MetricsTracker:
         self._history: Dict[str, List[float]] = {}
         self._maxlen = maxlen
 
+    @staticmethod
+    def _is_scalar_tensor(v: Any) -> bool:
+        return isinstance(v, torch.Tensor) and v.numel() == 1 and not v.is_complex()
+
+    @staticmethod
+    def _to_float(v: Any) -> float:
+        if isinstance(v, torch.Tensor):
+            return float(v.detach().reshape(()).item())
+        return float(v)
+
     def log(self, metrics: Dict[str, float]) -> None:
         for k, v in metrics.items():
-            if not isinstance(v, (int, float)) or isinstance(v, bool):
+            if isinstance(v, bool):
                 continue
-            self._history.setdefault(k, []).append(float(v))
+            if isinstance(v, (int, float)):
+                stored: Any = float(v)
+            elif self._is_scalar_tensor(v):
+                # Keep the device scalar (detached). No host sync here: the
+                # value is only materialised by queries (last/get/avg/snapshot)
+                # or by the progress bar on its refresh cadence.
+                stored = v.detach()
+            else:
+                continue
+            self._history.setdefault(k, []).append(stored)
             if len(self._history[k]) > self._maxlen:
                 self._history[k] = self._history[k][-self._maxlen:]
 
     def last(self, key: str, default: float = 0.0) -> float:
         h = self._history.get(key)
-        return h[-1] if h else default
+        return self._to_float(h[-1]) if h else default
 
     def get(self, key: str) -> List[float]:
-        return list(self._history.get(key, []))
+        return [self._to_float(v) for v in self._history.get(key, [])]
 
     def running_avg(self, key: str, window: int = 100) -> float:
         h = self._history.get(key, [])
         w = h[-window:]
-        return sum(w) / len(w) if w else 0.0
+        if not w:
+            return 0.0
+        if all(isinstance(v, (int, float)) for v in w):
+            return sum(w) / len(w)
+        return self._window_mean(w)
+
+    @staticmethod
+    def _window_mean(values: List[Any]) -> float:
+        '''Mean of a window that may hold device scalars, using one host sync.'''
+        device = next((v.device for v in values if isinstance(v, torch.Tensor)), None)
+        if device is None:
+            return sum(values) / len(values)
+        parts = [
+            v.to(device=device, dtype=torch.float64) if isinstance(v, torch.Tensor)
+            else torch.tensor(float(v), device=device, dtype=torch.float64)
+            for v in values
+        ]
+        return float(torch.stack(parts).mean().item())
 
     def keys(self) -> List[str]:
         return sorted(self._history.keys())
 
     def snapshot(self, window: int = 100) -> Dict[str, float]:
-        return {k: self.running_avg(k, window) for k in self.keys()}
+        # Collect every window on its device, then copy the means to the host
+        # once, so snapshotting does not cost one sync per metric.
+        keys = self.keys()
+        if not keys:
+            return {}
+        pending: Dict[str, Any] = {}
+        device = None
+        result: Dict[str, float] = {}
+        for k in keys:
+            w = self._history.get(k, [])[-window:]
+            if not w:
+                result[k] = 0.0
+            elif all(isinstance(v, (int, float)) for v in w):
+                result[k] = sum(w) / len(w)
+            else:
+                pending[k] = w
+                if device is None:
+                    device = next((v.device for v in w if isinstance(v, torch.Tensor)), None)
+        if pending:
+            if device is None:
+                for k, w in pending.items():
+                    result[k] = sum(w) / len(w)
+            else:
+                means = []
+                names = []
+                for k, w in pending.items():
+                    parts = [
+                        v.to(device=device, dtype=torch.float64) if isinstance(v, torch.Tensor)
+                        else torch.tensor(float(v), device=device, dtype=torch.float64)
+                        for v in w
+                    ]
+                    means.append(torch.stack(parts).mean())
+                    names.append(k)
+                values = torch.stack(means).cpu().tolist()
+                for k, v in zip(names, values):
+                    result[k] = float(v)
+        return result
 
     def dump_jsonl(self, path: str) -> None:
         n = max((len(v) for v in self._history.values()), default=0)
         keys = self.keys()
         with open(path, 'w', encoding='utf-8') as f:
             for i in range(n):
-                row = {k: self._history[k][i] for k in keys if i < len(self._history[k])}
+                row = {k: self._to_float(self._history[k][i])
+                       for k in keys if i < len(self._history[k])}
                 f.write(json.dumps(row) + '\n')
 
 
@@ -326,6 +578,63 @@ def build_pipeline(name: str, **kwargs) -> 'BasicPipeline':
     if name not in _PIPELINE_REGISTRY:
         raise KeyError(f"unknown pipeline '{name}'. Available: {sorted(_PIPELINE_REGISTRY)}")
     return _PIPELINE_REGISTRY[name](**kwargs)
+
+
+# Streaming sharded checkpoint helpers.
+#
+# A streaming checkpoint is a directory containing ``meta.pt`` (pipeline metadata
+# plus a template in which every tensor is replaced by a small reference tuple)
+# and one or more ``shard-<generation>-<n>.pt`` files holding the CPU-copied
+# tensors.  Tensors are copied and written in bounded groups, so the peak CPU
+# memory is one shard (x the small queue window) instead of the whole state
+# payload, and the previous generation's shards stay valid until ``meta.pt`` is
+# atomically replaced.
+_STREAM_TENSOR_REF = '__codon_tensor_ref__'
+_STREAM_META_FILE = 'meta.pt'
+_DEFAULT_STREAM_SHARD_BYTES = 64 * 1024 * 1024
+_STREAM_ASYNC_QUEUE_DEPTH = 2
+
+
+def _flatten_stream_payload(value, entries):
+    if isinstance(value, torch.Tensor):
+        ref = str(len(entries))
+        entries.append((ref, value))
+        return (_STREAM_TENSOR_REF, ref)
+    if isinstance(value, dict):
+        return {k: _flatten_stream_payload(v, entries) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_flatten_stream_payload(v, entries) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_flatten_stream_payload(v, entries) for v in value)
+    return value
+
+
+def _unflatten_stream_payload(value, tensors):
+    if (isinstance(value, tuple) and len(value) == 2
+            and value[0] == _STREAM_TENSOR_REF):
+        return tensors[value[1]]
+    if isinstance(value, dict):
+        return {k: _unflatten_stream_payload(v, tensors) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_unflatten_stream_payload(v, tensors) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_unflatten_stream_payload(v, tensors) for v in value)
+    return value
+
+
+def _iter_stream_tensor_groups(entries, shard_bytes):
+    group = []
+    size = 0
+    for ref, tensor in entries:
+        nbytes = max(1, int(tensor.numel())) * int(tensor.element_size())
+        if group and size + nbytes > shard_bytes:
+            yield group
+            group = []
+            size = 0
+        group.append((ref, tensor))
+        size += nbytes
+    if group:
+        yield group
 
 
 class BasicPipeline(SafecodeMixin):
@@ -484,6 +793,31 @@ class BasicPipeline(SafecodeMixin):
             raise
         self._callback('on_checkpoint', path)
 
+    def _checkpoint_rank_sharded(self) -> bool:
+        '''Whether checkpoints must be written per rank (ZeRO-1 rank-local optimizer state).'''
+        cfg = getattr(self, '_config', None)
+        if cfg is None:
+            cfg = getattr(self, 'config', None)
+        if cfg is None or not getattr(cfg, 'distributed_optimizer', False):
+            return False
+        from codon.pipeline.parallel import distributed_rank_world
+        return distributed_rank_world()[1] > 1
+
+    def _rank_checkpoint_path(self, path: str) -> str:
+        if not self._checkpoint_rank_sharded():
+            return path
+        from codon.pipeline.parallel import distributed_rank_world, rank_checkpoint_path
+        rank, _ = distributed_rank_world()
+        return rank_checkpoint_path(path, rank, True)
+
+    def _resolve_checkpoint_path(self, path: str) -> str:
+        if not self._checkpoint_rank_sharded():
+            return path
+        from codon.pipeline.parallel import distributed_rank_world, resolve_checkpoint_path
+        rank, _ = distributed_rank_world()
+        return resolve_checkpoint_path(
+            path, rank, sharded=True, require_rank_file=True)
+
     def wait_checkpoint(self) -> None:
         '''Wait for an in-flight async checkpoint; re-raise any failure from the writer thread.'''
         thread = self._ckpt_thread
@@ -495,7 +829,9 @@ class BasicPipeline(SafecodeMixin):
             self._ckpt_error = None
             raise err
 
-    def save_checkpoint(self, path: str, wait: bool = True) -> str:
+    def save_checkpoint(self, path: str, wait: bool = True, *,
+                        stream_shards: bool = False,
+                        shard_bytes: int = _DEFAULT_STREAM_SHARD_BYTES) -> str:
         '''Save a checkpoint.
 
         ``wait=True`` (default) writes synchronously and preserves the previous API.
@@ -503,8 +839,18 @@ class BasicPipeline(SafecodeMixin):
         thread so the training loop is not stalled by ``torch.save``; call
         :meth:`wait_checkpoint` (or a subsequent synchronous save) to wait and collect
         errors.  Only one background save runs at a time.
+
+        ``stream_shards=True`` writes a directory at ``path`` instead of a single
+        file: tensors are flattened into small CPU groups (``shard_bytes`` budget
+        each) and streamed to ``shard-<generation>-<n>.pt`` files with
+        ``meta.pt`` swapped in last.  With ``wait=False`` the caller thread
+        still performs the per-shard D2H snapshots (so later in-place
+        mutations cannot corrupt the checkpoint) while a background thread
+        writes completed shards through a bounded queue, keeping only ~2 shards
+        of CPU snapshot live on top of the current one.
         '''
         self.wait_checkpoint()
+        path = self._rank_checkpoint_path(path)
         payload = {
             '__pipeline__': self.name,
             '__version__': self.__pipeline_version__,
@@ -513,6 +859,9 @@ class BasicPipeline(SafecodeMixin):
             'callbacks': {i: cb.state_dict() for i, cb in enumerate(self.callbacks)},
             'payload': self.state_payload(),
         }
+        if stream_shards:
+            return self._save_stream_checkpoint(
+                payload, path, wait=wait, shard_bytes=shard_bytes)
         if wait:
             self._write_checkpoint(payload, path)
             return path
@@ -532,9 +881,127 @@ class BasicPipeline(SafecodeMixin):
         self._ckpt_thread.start()
         return path
 
+    @staticmethod
+    def _snapshot_tensor_group(group):
+        return {ref: BasicPipeline._cpu_snapshot(t) for ref, t in group}
+
+    def _finalize_stream_checkpoint(self, path, template, shard_names, generation):
+        meta = {
+            '__stream_shards__': 1,
+            'generation': generation,
+            'shards': list(shard_names),
+            'template': template,
+        }
+        meta_path = os.path.join(path, _STREAM_META_FILE)
+        fd, tmp = tempfile.mkstemp(dir=path, suffix='.tmp')
+        try:
+            with os.fdopen(fd, 'wb') as f:
+                torch.save(meta, f)
+            os.replace(tmp, meta_path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        keep = set(shard_names)
+        for name in os.listdir(path):
+            if (name.startswith('shard-') and name.endswith('.pt')
+                    and name not in keep):
+                try:
+                    os.remove(os.path.join(path, name))
+                except OSError:
+                    pass
+        self._callback('on_checkpoint', path)
+
+    def _save_stream_checkpoint(self, payload, path, *, wait, shard_bytes):
+        import uuid
+        budget = int(shard_bytes) if shard_bytes else _DEFAULT_STREAM_SHARD_BYTES
+        budget = max(1, budget)
+        if os.path.exists(path) and not os.path.isdir(path):
+            raise FileExistsError(
+                f'stream_shards=True needs a directory, but {path!r} is an existing file')
+        os.makedirs(path, exist_ok=True)
+        entries = []
+        template = _flatten_stream_payload(payload, entries)
+        groups = list(_iter_stream_tensor_groups(entries, budget))
+        generation = uuid.uuid4().hex[:12]
+        shard_names = [
+            f'shard-{generation}-{i:06d}.pt' for i in range(len(groups))]
+
+        if wait:
+            for name, group in zip(shard_names, groups):
+                torch.save(
+                    self._snapshot_tensor_group(group), os.path.join(path, name))
+            self._finalize_stream_checkpoint(
+                path, template, shard_names, generation)
+            return path
+
+        self._ckpt_error = None
+        work: 'queue.Queue' = queue.Queue(maxsize=_STREAM_ASYNC_QUEUE_DEPTH)
+
+        def _writer():
+            error = None
+            try:
+                while True:
+                    item = work.get()
+                    if item is None:
+                        break
+                    if error is not None:
+                        # Drain so the producer can never block on a full queue.
+                        continue
+                    idx, cpu_group = item
+                    try:
+                        torch.save(
+                            cpu_group,
+                            os.path.join(path, shard_names[idx]))
+                    except BaseException as exc:
+                        error = exc
+                if error is None:
+                    self._finalize_stream_checkpoint(
+                        path, template, shard_names, generation)
+            except BaseException as exc:
+                error = exc
+            finally:
+                if error is not None:
+                    self._ckpt_error = error
+
+        writer = threading.Thread(
+            target=_writer, daemon=True, name='codon-checkpoint')
+        writer.start()
+        try:
+            for idx, group in enumerate(groups):
+                if self._ckpt_error is not None:
+                    break
+                work.put((idx, self._snapshot_tensor_group(group)))
+        finally:
+            work.put(None)
+        self._ckpt_thread = writer
+        return path
+
+    def _load_stream_checkpoint(self, path):
+        meta_path = os.path.join(path, _STREAM_META_FILE)
+        if not os.path.exists(meta_path):
+            raise FileNotFoundError(
+                f'{path!r} is a directory but has no {_STREAM_META_FILE}')
+        meta = torch.load(meta_path, map_location=self.device, weights_only=False)
+        if not isinstance(meta, dict) or '__stream_shards__' not in meta:
+            raise ValueError(f'{path!r} is not a streaming sharded checkpoint')
+        tensors = {}
+        for name in meta.get('shards', []):
+            part = torch.load(
+                os.path.join(path, name), map_location=self.device,
+                weights_only=False)
+            tensors.update(part)
+        return _unflatten_stream_payload(meta['template'], tensors)
+
     def load_checkpoint(self, path: str, strict: bool = True) -> None:
         self.wait_checkpoint()
-        ckpt = torch.load(path, map_location=self.device, weights_only=False)
+        path = self._resolve_checkpoint_path(path)
+        if os.path.isdir(path):
+            ckpt = self._load_stream_checkpoint(path)
+        else:
+            ckpt = torch.load(path, map_location=self.device, weights_only=False)
         if strict and ckpt.get('__pipeline__') != self.name:
             raise ValueError(
                 f"checkpoint pipeline {ckpt.get('__pipeline__')!r} "
@@ -555,8 +1022,9 @@ class BasicPipeline(SafecodeMixin):
             optimizer = getattr(self, '_optimizer', None)
             if optimizer is not None and config is not None:
                 path = os.path.join(config.ckpt_dir, 'last.pt')
-                self.save_checkpoint(path)
-                print(f'[*] Exit safety checkpoint saved to {path}')
+                written = self.save_checkpoint(
+                    path, stream_shards=bool(getattr(config, 'stream_shards', False)))
+                print(f'[*] Exit safety checkpoint saved to {written or path}')
         except Exception as e:
             print(f'[!] Exit safety save failed: {e}')
 

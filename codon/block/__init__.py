@@ -48,7 +48,7 @@ from codon.qat import (
     int8_pair_enabled,
     qat_summary,
 )
-from .moe import Expert, MoE, MoEInfo, MoEOutput
+from .moe import Expert, MoE, MoEInfo, MoEOutput, ParallelExpert, ParallelMoE
 from .pixelshuffle import PixelShuffleUpSample, UnPixelShuffleDownSample
 from .transformer import (
     TransformerDecoderOutput,
@@ -144,6 +144,8 @@ __all__ = [
     'MoE',
     'MoEInfo',
     'MoEOutput',
+    'ParallelExpert',
+    'ParallelMoE',
     # pixelshuffle
     'PixelShuffleUpSample',
     'UnPixelShuffleDownSample',

@@ -1,5 +1,6 @@
 from codon import *
 from functools import lru_cache
+import weakref
 import torch.utils._pytree as _pytree
 
 
@@ -86,6 +87,44 @@ def _expand_gqa_heads(key_states, value_states, num_q_heads: int):
     )
 
 
+# Floating-point mask classification cache: the 0/1-vs-additive probe reads
+# mask.max()/min() on the host (a D2H sync). The same mask tensor object is
+# typically reused by every attention layer of a forward pass (and by every
+# decode step when the caller reuses the mask), so remember the answer per
+# (tensor identity, in-place version, shape, dtype, device). A weak reference
+# keeps ids from being recycled while cached and `_version` invalidates the
+# entry on any in-place update.
+_MASK_BINARY_CACHE: Dict[int, tuple] = {}
+_MASK_BINARY_CACHE_MAX = 64
+
+
+def _float_mask_is_binary(attention_mask: torch.Tensor) -> bool:
+    '''Return True for a 0/1 float mask, False for an additive (e.g. -inf) mask.'''
+    if _is_tracing_or_compiling():
+        return bool(attention_mask.max() <= 1.0 and attention_mask.min() >= 0)
+    try:
+        key = id(attention_mask)
+        version = attention_mask._version
+        entry = _MASK_BINARY_CACHE.get(key)
+        if entry is not None:
+            ref, cached_version, cached_shape, cached_dtype, cached_device, binary = entry
+            if (ref() is attention_mask and cached_version == version
+                    and cached_shape == attention_mask.shape
+                    and cached_dtype == attention_mask.dtype
+                    and cached_device == attention_mask.device):
+                return binary
+        binary = bool(attention_mask.max() <= 1.0 and attention_mask.min() >= 0)
+        if len(_MASK_BINARY_CACHE) >= _MASK_BINARY_CACHE_MAX:
+            _MASK_BINARY_CACHE.clear()
+        _MASK_BINARY_CACHE[key] = (
+            weakref.ref(attention_mask), version, attention_mask.shape,
+            attention_mask.dtype, attention_mask.device, binary,
+        )
+        return binary
+    except Exception:
+        return bool(attention_mask.max() <= 1.0 and attention_mask.min() >= 0)
+
+
 def apply_attention(
     query_states: torch.Tensor, 
     key_states: torch.Tensor, 
@@ -151,24 +190,24 @@ def apply_attention(
         )
 
     if attention_mask is not None:
+        # 0/1 mask detection: bool/integer masks are 0/1 by convention, so they
+        # need no host sync. Only float masks not declared additive need the
+        # max/min probe that distinguishes 0/1 masks from additive ones. Classify
+        # before the view() below so the cache key tracks the caller's tensor
+        # (the same object is reused by every layer of a forward pass).
+        mask_is_binary = (
+            not attention_mask.dtype.is_floating_point
+            and not attention_mask.dtype.is_complex
+        )
+        if not additive_mask and not mask_is_binary and attention_mask.dtype.is_floating_point:
+            mask_is_binary = _float_mask_is_binary(attention_mask)
+
         # [B, L] (Session / HF style padding mask: 0 = padding) -> [B, 1, 1, L],
         # so it can broadcast against the causal mask [1, 1, L, L]. With B == 1 the result matches the old implicit broadcast;
         # with B > 1 the old code raised a shape error at `attention_mask + causal_mask`.
         if attention_mask.dim() == 2:
             attention_mask = attention_mask.view(
                 attention_mask.size(0), 1, 1, attention_mask.size(-1)
-            )
-
-        # 0/1 mask detection: bool/integer masks are 0/1 by convention, so they
-        # need no host sync. Only float masks not declared additive need the
-        # max/min probe that distinguishes 0/1 masks from additive ones.
-        mask_is_binary = (
-            not attention_mask.dtype.is_floating_point
-            and not attention_mask.dtype.is_complex
-        )
-        if not additive_mask and not mask_is_binary and attention_mask.dtype.is_floating_point:
-            mask_is_binary = bool(
-                attention_mask.max() <= 1.0 and attention_mask.min() >= 0
             )
 
         if mask_is_binary:

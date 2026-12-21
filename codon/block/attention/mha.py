@@ -57,7 +57,7 @@ class MultiHeadAttention(BasicAttention):
         native_gqa: bool = False,
         qat: str = 'none',
         qat_bits: int = 8,
-        fuse_qkv: bool = False,
+        fuse_qkv=False,
     ):
         '''
         Initialize a standard MHA / GQA attention layer.
@@ -115,12 +115,15 @@ class MultiHeadAttention(BasicAttention):
                                   or `4` (`Int4Linear`, W4A8: 4-bit weights,
                                  activations still 8-bit). 4-bit requires `in_features`
                                  to be even for packing. Defaults to 8.
-            fuse_qkv (bool, optional): Replace the three q/k/v GEMMs with a single
+            fuse_qkv (bool | 'auto', optional): Replace the three q/k/v GEMMs with a single
                                  fused `[hidden, hidden + 2 * kv_dim]` projection
                                  (`qkv_proj`). One larger GEMM plus one split instead
                                  of three narrow GEMMs (better tensor-core occupancy,
                                  fewer kernel launches). Only valid for self-attention
                                  (`kv_states=None`) and incompatible with `qat=`.
+                                 `'auto'` enables it only where it is a measured win
+                                 (head_dim 128 or 256) and qat is off; it is still
+                                 opt-in because it changes state-dict parameter names.
                                  Changes the state-dict parameter names
                                  (`q_proj/k_proj/v_proj` -> `qkv_proj`), so enable it
                                  for from-scratch runs, not for loading old
@@ -146,6 +149,10 @@ class MultiHeadAttention(BasicAttention):
             )
 
         # 1. Query / Key / Value projections
+        if isinstance(fuse_qkv, str) and fuse_qkv.lower() == 'auto':
+            # Measured wins: single GEMM is 3-6% faster at head_dim 128/256; never
+            # fuse under QAT (quantised projections are incompatible with qkv_proj).
+            fuse_qkv = self.head_dim in (128, 256) and qat == 'none'
         self.fuse_qkv = bool(fuse_qkv)
         if self.fuse_qkv:
             # One fused GEMM instead of three narrow ones (operator fusion).

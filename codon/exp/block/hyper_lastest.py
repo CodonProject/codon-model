@@ -37,6 +37,7 @@ def _build_ffn(
     hidden_features: Optional[int] = None,
     dropout: float = 0.0,
     parallel_threshold: Optional[int] = 32,
+    ep_group=None,
 ) -> BasicModel:
     '''`kind` is 'moe' or 'dense'.'''
     if kind == 'dense':
@@ -53,6 +54,7 @@ def _build_ffn(
         hidden_features=hidden_features,
         dropout=dropout,
         parallel_threshold=parallel_threshold,
+        ep_group=ep_group,
     )
 
 
@@ -148,6 +150,7 @@ class BasicBlock(BasicModel):
         moe_use_gate: bool = True,
         moe_hidden_features: Optional[int] = None,
         moe_parallel_threshold: Optional[int] = 32,
+        moe_ep_group=None,
         gqa_ffn: str = 'moe',
         value_residual: str = 'learnable',
         value_residual_lambda: float = 2.0,
@@ -188,6 +191,8 @@ class BasicBlock(BasicModel):
             moe_parallel_threshold: once the expert count reaches it, the FFN switches to `ParallelMoE` (padded bmm);
                 `None` always uses the per-expert-loop `MoE`. For fine-grained experts (E>=32) keep the default 32;
                 with `qat != 'none'` `MoE` is forced (`ParallelMoE`'s stacked parameters cannot be replaced by int8).
+            moe_ep_group: optional ``torch.distributed`` group for expert parallelism; forwarded to
+                :class:`MoEFFN` / :class:`ParallelMoE`. Requires an initialized process group.
             gqa_ffn: which FFN the GQA sub-layer uses - 'moe' or 'dense' (Coda uses the latter).
             value_residual: value-residual mode of the GQA sub-layer ('none' / 'identity' / 'constant' / 'learnable').
             value_residual_lambda / value_residual_init: initial values for the constant / learnable modes.
@@ -224,6 +229,7 @@ class BasicBlock(BasicModel):
             hidden_features=moe_hidden_features,
             dropout=dropout,
             parallel_threshold=(None if qat != 'none' else moe_parallel_threshold),
+            ep_group=moe_ep_group,
         )
 
         cells = []

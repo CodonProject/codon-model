@@ -2,13 +2,17 @@ from codon import *
 from codon.config import field, configclass
 from codon.pipeline.base import (
     BasicPipeline, move_to_device, resolve_compile_mode,
-    slice_batch_value, split_chunk_slices,
+    slice_batch_value, split_chunk_slices, enable_auto_kda_compile,
+    resolve_ce_chunk_size, resolve_gradient_checkpointing,
+    resolve_prefetch_batches,
 )
 from codon.pipeline.callback import Callback
 from codon.pipeline.callbacks import AutoCheckpoint, ProgressBar
 from codon.model.types.language import CausalLanguageModel, CausalLanguageModelOutput
 from codon.block.engram import Engram
-from codon.optim import build_adamw, Muon, RowSparseAdam
+from codon.optim import (
+    build_adamw, JointOptimizer, Muon, RowSparseAdam, ZeroRedundancyOptimizer,
+)
 from codon.loss.cross_entropy import chunked_cross_entropy
 from codon.utils.plan import ContextTrainingPlanner, StatefulPlanRunner, Stage, TrainingPlan
 
@@ -40,13 +44,18 @@ class PretrainConfig:
     # so the default stays 'default'; callers opt in explicitly.
     compile_mode: str = field(default='default')
     # Recompute each decoder layer in backward (activation memory vs ~20-30% step time).
-    gradient_checkpointing: bool = field(default=False)
+    # None = auto: enabled only on CUDA when the estimated training memory exceeds
+    # the free budget; True/False force it.
+    gradient_checkpointing: Optional[bool] = field(default=None)
     # Token-chunked cross entropy (0 = plain F.cross_entropy). Reduces the peak
     # [tokens, vocab] softmax/log-softmax allocation on large-vocabulary models.
-    ce_chunk_size: int = field(default=0)
+    # None = auto: chunk when the full logits are large (>32 MiB); 0 = force off;
+    # >0 = fixed token chunk.
+    ce_chunk_size: Optional[int] = field(default=None)
     # Background batch prefetch depth for the training loop (0 = disabled). CPU
     # tensors are pinned and copied with non_blocking=True when available.
-    prefetch_batches: int = field(default=0)
+    # None = auto: 2 on CUDA, 0 on CPU.
+    prefetch_batches: Optional[int] = field(default=None)
 
     # ---- batch unpacking (for multimodal) ----
     # None = default text unpacking: batch -> ({'input_ids': inputs}, labels)
@@ -71,6 +80,11 @@ class PretrainConfig:
     beta2: float = field(default=0.95)
     eps: float = field(default=1e-8)
     grad_clip_norm: float = field(default=1.0)
+    # ZeRO-1: shard dense optimizer state across the initialized torch.distributed
+    # process group (AdamW -> element shards, Muon -> whole-parameter shards).
+    # Requires the launcher to initialize torch.distributed (torchrun / env://);
+    # gradients are averaged over the default group and clipped inside the wrapper.
+    distributed_optimizer: bool = field(default=False)
     min_lr_ratio: float = field(default=0.1)
     warmup_steps: Optional[int] = field(default=None)
     # AdamW uses the fused CUDA implementation (multi-tensor, 2.8x per step; slightly more memory).
@@ -107,12 +121,18 @@ class PretrainConfig:
     # this only warns: the gather is unavoidable, so split by rank or shrink the tables.
     auto_shard_checkpoint: bool = field(default=True)
     auto_shard_threshold_bytes: int = field(default=2 * 1024 ** 3)
+    # Streaming sharded checkpoints (directory per checkpoint, bounded CPU-memory
+    # shards written by the background saver when save_every_steps uses wait=False).
+    stream_shards: bool = field(default=False)
 
     # ---- Muon (2D/4D backbone weights; embeddings/1D/norm stay on AdamW) ----
     use_muon: bool = field(default=False)
     muon_momentum: float = field(default=0.95)
     muon_lr_multiplier: float = field(default=1.0)
     muon_ns_steps: int = field(default=5)
+    # Drive the backbone AdamW and Muon children through one JointOptimizer
+    # (one optimizer object, one LR scheduler; requires use_muon=True).
+    joint_optimizer: bool = field(default=False)
 
     # ---- checkpoints (internalised) ----
     ckpt_dir: str = field(default='./ckpt')
@@ -223,13 +243,16 @@ class PretrainPipeline(BasicPipeline):
         self.callbacks = list(self.callbacks)     # copy so the caller's list is not mutated
 
         self._model = model
+        self._config = config
+        raw_compile_mode = getattr(config, 'compile_mode', 'default')
+        self._compile_mode = resolve_compile_mode(
+            raw_compile_mode, model=self._model, device=self.device)
         self._model_compiled: Optional[CausalLanguageModel] = (
             torch.compile(self._model, dynamic=True,
-                          mode=getattr(config, 'compile_mode', 'default'))
+                          mode=self._compile_mode)
             if config.compiled else None
         )
         self._tokenizer = tokenizer
-        self._config = config
         self._eos_id = tokenizer.fast_tokenizer.eos_token_id
 
         # ---- built lazily (filled by setup / iterate_epochs) ----
@@ -240,10 +263,28 @@ class PretrainPipeline(BasicPipeline):
         self._optimizer = None    # alias of 'backbone' for legacy calls
         self._scheduler = None    # alias of 'backbone' for legacy calls
         self._engram_table_ids: set = set()
+        self._ep_expert_ids: set = set()
         self._dataset = None
         self._runner = None
         self._step_fn = None
         self._accepts_doc_ids: Optional[bool] = None
+
+        # Resolve auto training defaults once (explicit values win; None = auto).
+        target_context = getattr(config, 'target_context', None) or None
+        self._gradient_checkpointing = resolve_gradient_checkpointing(
+            getattr(config, 'gradient_checkpointing', None),
+            model=self._model, device=self.device, seq_len=target_context)
+        self._ce_chunk_size = resolve_ce_chunk_size(
+            getattr(config, 'ce_chunk_size', None),
+            model=self._model, seq_len=target_context)
+        self._prefetch_batches = resolve_prefetch_batches(
+            getattr(config, 'prefetch_batches', None), device=self.device)
+        self._kda_auto_compile = {'compile_forward': 0, 'compile_train': 0}
+        if (raw_compile_mode == 'auto' and not config.compiled
+                and not getattr(config, 'compile_step', False)):
+            # compile_mode='auto' without whole-model/step compilation: let KDA
+            # layers opt into their own compiled forward/training path.
+            self._kda_auto_compile = enable_auto_kda_compile(self._model)
 
         # ---- resume: base load_checkpoint runs before setup(), so buffer the payload ----
         self._pending_payload: Optional[Dict[str, Any]] = None
@@ -260,6 +301,7 @@ class PretrainPipeline(BasicPipeline):
             self._ckpt_cb = _AutoCheckpoint(
                 pipeline=self, directory=config.ckpt_dir,
                 every_steps=config.save_every_steps, keep_last=config.keep_last,
+                stream_shards=getattr(config, 'stream_shards', False),
             )
             self.callbacks.append(self._ckpt_cb)
         if config.sanity_every_steps:
@@ -328,10 +370,80 @@ class PretrainPipeline(BasicPipeline):
             return False
         return self._engram_table_bytes() >= threshold
 
+    def _distributed_rank_world(self):
+        '''(rank, world_size) from the live process group, or launch env before setup().'''
+        try:
+            from codon.distributed import is_initialized
+            if is_initialized():
+                import torch.distributed as dist
+                return dist.get_rank(), dist.get_world_size()
+        except Exception:
+            pass
+        try:
+            rank = int(os.environ.get('RANK', '0'))
+            world = int(os.environ.get('WORLD_SIZE', '1'))
+        except (TypeError, ValueError):
+            return 0, 1
+        return rank, max(world, 1)
+
+    def _zero_checkpoint_sharded(self) -> bool:
+        '''ZeRO-1 keeps only a rank-local optimizer shard, so every rank must
+        write its own checkpoint file even when Engram tables are unsharded.'''
+        if not getattr(self._config, 'distributed_optimizer', False):
+            return False
+        _, world = self._distributed_rank_world()
+        return world > 1
+
+    def _checkpoint_rank_sharded(self) -> bool:
+        return self._sharded_checkpoint_enabled() or self._zero_checkpoint_sharded()
+
+    def _rank_checkpoint_path(self, path: str) -> str:
+        '''Append ``.rank{rank}.pt`` once when the checkpoint must be per-rank.'''
+        if not self._checkpoint_rank_sharded():
+            return path
+        if self._has_rank_suffix(path):
+            return path
+        rank, _ = self._distributed_rank_world()
+        return f'{path}.rank{rank}.pt'
+
+    @staticmethod
+    def _has_rank_suffix(path: str) -> bool:
+        base = os.path.basename(path)
+        if base.endswith('.pt') and '.rank' in base:
+            suffix = base.rsplit('.rank', 1)[1][:-3]
+            return suffix.isdigit()
+        return False
+
+    def _resolve_checkpoint_path(
+        self, path: str, *, require_rank_file: Optional[bool] = None,
+    ) -> str:
+        '''Map a user-supplied checkpoint path to this rank's file.
+
+        The per-rank naming decision (``_checkpoint_rank_sharded``) is independent of whether
+        Engram tables are sharded: ZeRO-1 optimizer shards and Engram table shards each force
+        one file per rank.  A path that already carries ``.rankN.pt`` is left untouched.
+        '''
+        if require_rank_file is None:
+            require_rank_file = self._zero_checkpoint_sharded()
+        if not self._checkpoint_rank_sharded() or self._has_rank_suffix(path):
+            return path
+        rank, _ = self._distributed_rank_world()
+        candidate = f'{path}.rank{rank}.pt'
+        if os.path.exists(candidate):
+            return candidate
+        if require_rank_file:
+            raise FileNotFoundError(
+                f'per-rank checkpoint for rank {rank} not found at {candidate}'
+            )
+        return path
+
     # ------------------------------------------------------------ setup
     def setup(self):
+        from codon.distributed import is_initialized, init_from_env
+        if not is_initialized():
+            init_from_env()
         self._model = self._model.to(self.device)
-        if getattr(self._config, 'gradient_checkpointing', False):
+        if self._gradient_checkpointing:
             self._model.set_checkpoint(True)
 
         self._plan = self._build_plan()
@@ -405,18 +517,35 @@ class PretrainPipeline(BasicPipeline):
     def _build_optimizer_and_scheduler(self):
         cfg = self._config
         warmup = cfg.warmup_steps if cfg.warmup_steps is not None else cal_warmup(self._total_steps)
+        use_joint = bool(getattr(cfg, 'joint_optimizer', False))
+        if use_joint and not cfg.use_muon:
+            raise ValueError(
+                'joint_optimizer=True requires use_muon=True (the joint optimizer '
+                'combines the Muon and AdamW children)')
 
         engrams = self._engram_modules()
         table_ids = {id(mod.tables) for _, mod in engrams}
         self._engram_table_ids = table_ids
+        # Expert-parallel routed experts hold a different slice of experts on
+        # every rank.  They must stay outside the replicated-parameter ZeRO
+        # sharding; their gradients already come from all ranks via the EP
+        # all-to-all and are averaged (divided by world size) in train_step.
+        ep_expert_ids = set()
+        for module in self._model.modules():
+            if getattr(module, 'ep_size', 1) > 1 and hasattr(module, 'parallel_experts'):
+                ep_expert_ids.update(id(p) for p in module.parallel_experts.parameters())
+        self._ep_expert_ids = ep_expert_ids
 
         dense_named: List[tuple] = []
         table_params: List[torch.Tensor] = []
+        ep_expert_params: List[torch.Tensor] = []
         for name, param in self._model.named_parameters():
             if not param.requires_grad:
                 continue
             if id(param) in table_ids:
                 table_params.append(param)
+            elif id(param) in ep_expert_ids:
+                ep_expert_params.append(param)
             else:
                 dense_named.append((name, param))
 
@@ -435,7 +564,7 @@ class PretrainPipeline(BasicPipeline):
                 decay.append(param)
 
         optimizers: Dict[str, torch.optim.Optimizer] = {}
-        optimizers['backbone'] = build_adamw(
+        adamw_backbone = build_adamw(
             [
                 {'params': decay, 'weight_decay': cfg.weight_decay},
                 {'params': no_decay, 'weight_decay': 0.0},
@@ -443,12 +572,28 @@ class PretrainPipeline(BasicPipeline):
             lr=cfg.learning_rate, betas=(cfg.beta1, cfg.beta2), eps=cfg.eps,
             fused=getattr(cfg, 'optimizer_fused', None),
         )
+        muon_opt = None
         if muon_params:
-            optimizers['muon'] = Muon(
+            muon_opt = Muon(
                 muon_params,
                 lr=cfg.learning_rate * cfg.muon_lr_multiplier,
                 momentum=cfg.muon_momentum,
                 ns_steps=cfg.muon_ns_steps,
+            )
+        if use_joint and muon_opt is not None:
+            optimizers['backbone'] = JointOptimizer({
+                'adamw': adamw_backbone,
+                'muon': muon_opt,
+            })
+        else:
+            optimizers['backbone'] = adamw_backbone
+            if muon_opt is not None:
+                optimizers['muon'] = muon_opt
+        if ep_expert_params:
+            optimizers['ep_experts'] = build_adamw(
+                [{'params': ep_expert_params, 'weight_decay': cfg.weight_decay}],
+                lr=cfg.learning_rate, betas=(cfg.beta1, cfg.beta2), eps=cfg.eps,
+                fused=getattr(cfg, 'optimizer_fused', None),
             )
         if table_params and cfg.enable_engram_optimizer:
             # RowSparseAdam needs sparse COO gradients; mutate the module config so callers need not
@@ -462,6 +607,46 @@ class PretrainPipeline(BasicPipeline):
                 betas=(cfg.beta1, cfg.beta2), eps=cfg.eps,
                 weight_decay=cfg.engram_weight_decay,
             )
+
+        self._zero_manages_clipping = False
+        if getattr(cfg, 'distributed_optimizer', False):
+            from codon.distributed import is_initialized
+            if not is_initialized():
+                raise RuntimeError(
+                    'distributed_optimizer=True requires torch.distributed to be '
+                    'initialized (e.g. torchrun or codon.distributed.init_from_env())'
+                )
+            clip = cfg.grad_clip_norm if cfg.grad_clip_norm and cfg.grad_clip_norm > 0 else None
+            joint_backbone = optimizers['backbone']
+            if isinstance(joint_backbone, JointOptimizer):
+                # Each update rule needs its own sharding granularity: AdamW
+                # shards per element, Muon per whole parameter.  Wrap the
+                # children individually, then keep them under the joint facade.
+                shared = joint_backbone.child_optimizers
+                joint_backbone.replace_children({
+                    name: ZeroRedundancyOptimizer(
+                        child,
+                        shard_mode='param' if name == 'muon' else 'element',
+                        average=True,
+                        grad_clip_norm=clip,
+                    )
+                    for name, child in shared.items()
+                })
+            else:
+                optimizers['backbone'] = ZeroRedundancyOptimizer(
+                    joint_backbone,
+                    shard_mode='element',
+                    average=True,
+                    grad_clip_norm=clip,
+                )
+                if 'muon' in optimizers:
+                    optimizers['muon'] = ZeroRedundancyOptimizer(
+                        optimizers['muon'],
+                        shard_mode='param',
+                        average=True,
+                        grad_clip_norm=clip,
+                    )
+            self._zero_manages_clipping = True
 
         self._optimizers = optimizers
         schedule = getattr(cfg, 'engram_lr_schedule', 'cosine')
@@ -491,7 +676,10 @@ class PretrainPipeline(BasicPipeline):
         if self._runner is not None and self._dataset is dataset:
             return
         self._dataset = dataset
-        self._runner = StatefulPlanRunner(self._plan, dataset, self._eos_id)
+        from codon.distributed import rank_world
+        rank, world = rank_world()
+        self._runner = StatefulPlanRunner(
+            self._plan, dataset, self._eos_id, rank=rank, world_size=world)
         if self._pending_runner_state is not None:
             self._runner.load_state_dict(self._pending_runner_state)
             self._pending_runner_state = None
@@ -499,9 +687,12 @@ class PretrainPipeline(BasicPipeline):
     def iterate_epochs(self, dataset):
         '''One "epoch" == one full pass over the plan (single Fixed stage by default; Foundation -> Expansion_* -> Stabilization with progressive_context=True).'''
         self._ensure_runner(dataset)
+        from codon.distributed import rank_world
         while True:
             yield self._runner
-            self._runner = StatefulPlanRunner(self._plan, self._dataset, self._eos_id)
+            rank, world = rank_world()
+            self._runner = StatefulPlanRunner(
+                self._plan, self._dataset, self._eos_id, rank=rank, world_size=world)
 
     # ------------------------------------------------------------ one training step
     @staticmethod
@@ -543,7 +734,7 @@ class PretrainPipeline(BasicPipeline):
         '''
         with torch.autocast(device_type=self.device.type, dtype=self._amp_dtype()):
             output: CausalLanguageModelOutput = self.model(**model_kwargs)
-            ce_chunk = int(getattr(self._config, 'ce_chunk_size', 0) or 0)
+            ce_chunk = int(getattr(self, '_ce_chunk_size', 0) or 0)
             if ce_chunk > 0:
                 loss = chunked_cross_entropy(
                     output.logits, labels, ignore_index=-100, chunk_size=ce_chunk)
@@ -559,9 +750,7 @@ class PretrainPipeline(BasicPipeline):
         '''Lazily built (compiled on the first ``train_step`` so setup does not wait).'''
         if getattr(self, '_step_fn', None) is None:
             if getattr(self._config, 'compile_step', False):
-                mode = resolve_compile_mode(
-                    getattr(self._config, 'compile_mode', 'default'),
-                    model=self._model, device=self.device)
+                mode = self._compile_mode
                 self._step_fn = torch.compile(
                     self._fwd_loss_bwd, dynamic=False, mode=mode)
             else:
@@ -642,12 +831,21 @@ class PretrainPipeline(BasicPipeline):
             total_tokens += n_tok
 
         self._scale_sharded_table_grads()
+        self._scale_ep_expert_grads()
 
-        if self._config.grad_clip_norm and self._config.grad_clip_norm > 0:
+        if (self._config.grad_clip_norm and self._config.grad_clip_norm > 0
+                and not getattr(self, '_zero_manages_clipping', False)):
             dense = [p for p in self._model.parameters()
                      if p.requires_grad and id(p) not in self._engram_table_ids]
             if dense:
                 torch.nn.utils.clip_grad_norm_(dense, self._config.grad_clip_norm)
+        if (self._config.grad_clip_norm and self._config.grad_clip_norm > 0
+                and getattr(self, '_zero_manages_clipping', False)
+                and getattr(self, '_ep_expert_ids', None)):
+            ep_params = [p for p in self._model.parameters()
+                         if p.requires_grad and id(p) in self._ep_expert_ids]
+            if ep_params:
+                torch.nn.utils.clip_grad_norm_(ep_params, self._config.grad_clip_norm)
         if (self._config.engram_clip_norm
                 and self._config.engram_clip_norm > 0):
             self._clip_table_grads(self._config.engram_clip_norm)
@@ -658,7 +856,9 @@ class PretrainPipeline(BasicPipeline):
             scheduler.step()
 
         return {
-            'loss/train': float(total_loss / total_tokens.clamp(min=1)),
+            # Deferred host sync: keep the scalar on-device; MetricsTracker,
+            # the progress bar and checkpoints materialise it lazily.
+            'loss/train': total_loss / total_tokens.clamp(min=1),
             'lr': self.current_lr,
             # take seq_len from the plan when batch[0] is a stage; custom batch_builders may omit it
             'seq_len': float(getattr(batch[0], 'seq_len', labels.shape[-1])),
@@ -697,6 +897,31 @@ class PretrainPipeline(BasicPipeline):
                     values.mul_(max_norm / (norm + 1e-12))
             else:
                 torch.nn.utils.clip_grad_norm_([module.tables], max_norm)
+
+    def _scale_ep_expert_grads(self):
+        '''Divide expert-parallel expert gradients by world size.
+
+        The EP all-to-all backward accumulates token gradients from every rank
+        onto the owning rank.  With distributed-optimizer averaging of the
+        replicated (dense/gate/shared) parameters, the effective objective is
+        the mean of per-rank losses, so the accumulated expert gradients need
+        the same 1/world_size factor.
+        '''
+        if not getattr(self._config, 'distributed_optimizer', False):
+            return
+        ids = getattr(self, '_ep_expert_ids', None)
+        if not ids:
+            return
+        import torch.distributed as dist
+        if not (dist.is_available() and dist.is_initialized()):
+            return
+        world = dist.get_world_size()
+        if world <= 1:
+            return
+        inv = 1.0 / world
+        for p in self._model.parameters():
+            if id(p) in ids and p.grad is not None:
+                p.grad.mul_(inv)
 
     # ------------------------------------------------------------ checkpoint
     def state_payload(self):
@@ -764,14 +989,33 @@ class PretrainPipeline(BasicPipeline):
                     if not key.startswith(prefixes)
                 }
             self._model.load_state_dict(state, strict=False)
+        for optimizer in self._optimizers.values():
+            if hasattr(optimizer, 'sync_from_params'):
+                optimizer.sync_from_params()
         # Restore tables independently of model state: old/trimmed checkpoints may lack model state
         # while still carrying engram tables, so do not skip them.
         if engram_metas or engram_shards:
             self._restore_engram_tables(engram_metas, engram_shards)
 
         optimizers = payload.get('optimizers')
+        legacy_joint = False
         if optimizers is not None:
+            backbone_opt = self._optimizers.get('backbone')
+            backbone_state = optimizers.get('backbone')
+            legacy_joint = (
+                isinstance(backbone_opt, JointOptimizer)
+                and isinstance(backbone_state, dict)
+                and '__joint_optimizer__' not in backbone_state
+                and 'muon' in optimizers
+            )
+            if legacy_joint:
+                # Checkpoint written with separate backbone (AdamW) + muon
+                # optimizers; restore each into the matching joint child.
+                backbone_opt.load_legacy_state_dict(
+                    backbone_state, optimizers['muon'])
             for name, state in optimizers.items():
+                if legacy_joint and name in ('backbone', 'muon'):
+                    continue
                 if name in self._optimizers:
                     self._optimizers[name].load_state_dict(state)
         elif payload.get('optimizer') is not None and self._optimizer is not None:
@@ -781,8 +1025,25 @@ class PretrainPipeline(BasicPipeline):
         schedulers = payload.get('schedulers')
         if schedulers is not None:
             for name, state in schedulers.items():
-                if name in self._schedulers:
-                    self._schedulers[name].load_state_dict(state)
+                if name not in self._schedulers:
+                    continue
+                if legacy_joint and name == 'backbone':
+                    # Keep the joint scheduler's base_lrs (they encode the
+                    # Muon LR multiplier / group layout); restore progression.
+                    sched = self._schedulers[name]
+                    if isinstance(state, dict) and 'last_epoch' in state:
+                        sched.last_epoch = int(state['last_epoch'])
+                    continue
+                sched = self._schedulers[name]
+                legacy_base_lrs = state.get('base_lrs') if isinstance(state, dict) else None
+                if (legacy_base_lrs is not None
+                        and len(legacy_base_lrs) != len(sched.base_lrs)):
+                    raise ValueError(
+                        f'Cannot restore scheduler {name!r}: checkpoint has '
+                        f'{len(legacy_base_lrs)} parameter groups, current scheduler '
+                        f'has {len(sched.base_lrs)} (e.g. checkpoint was written '
+                        f'without/with a different joint optimizer layout)')
+                sched.load_state_dict(state)
         elif payload.get('scheduler') is not None and self._scheduler is not None:
             self._scheduler.load_state_dict(payload['scheduler'])
 
@@ -818,17 +1079,28 @@ class PretrainPipeline(BasicPipeline):
                 module.load_checkpoint_shard(shard)
                 continue
             meta = engram_metas.get(name)
-            if distributed and module.is_sharded:
+            if distributed and meta is not None:
+                # Rank0's metadata is the only rank whose ``tables`` field is populated.
+                # Broadcast for unsharded (replicated) tables too: with per-rank ZeRO
+                # checkpoints rank>0 loads its own file whose Engram metadata has no table,
+                # so without the broadcast non-zero ranks would silently keep stale/init tables.
+                if module.is_sharded:
+                    shape = (
+                        module.global_num_tables,
+                        module.config.table_size,
+                        module.config.head_dim,
+                    )
+                else:
+                    shape = tuple(module.tables.shape)
                 if dist.get_rank() == 0:
-                    if meta is None or meta.get('tables') is None:
+                    if meta.get('tables') is None:
                         raise RuntimeError(
                             f'engram {name!r}: rank0 checkpoint has no table metadata'
                         )
                     full = meta['tables'].to(module.tables.device)
                 else:
                     full = torch.empty(
-                        (module.global_num_tables, module.config.table_size,
-                         module.config.head_dim),
+                        shape,
                         dtype=module.tables.dtype, device=module.tables.device,
                     )
                 dist.broadcast(full, src=0)
@@ -870,37 +1142,35 @@ class PretrainPipeline(BasicPipeline):
             dist.broadcast(full, src=0)
             module.import_tables(full)
 
-    def save_checkpoint(self, path: str, wait: bool = True) -> str:
+    def save_checkpoint(self, path: str, wait: bool = True, **kwargs) -> str:
         '''Save a checkpoint; with sharding the filename gains ``.rank{rank}`` so ranks do not collide.
 
         The ``sharded_checkpoint`` path does no gather: each rank serialises its own
         table shard; the default path still gathers the full table on rank0 via ``checkpoint_meta()``.
+        ZeRO-1 optimizer shards always require per-rank files, independent of Engram table
+        sharding, so ``distributed_optimizer=True`` also gets the suffix.
         Returns the actual written path (differs from the input when sharded) for callback bookkeeping.
         '''
-        if self._sharded_checkpoint_enabled():
-            try:
-                import torch.distributed as dist
-                if dist.is_available() and dist.is_initialized():
-                    path = f'{path}.rank{dist.get_rank()}.pt'
-            except ImportError:
-                pass
-        return super().save_checkpoint(path, wait=wait)
+        return super().save_checkpoint(self._rank_checkpoint_path(path), wait=wait, **kwargs)
 
     def load_checkpoint(self, path: str, strict: bool = True) -> None:
+        # ZeRO optimizer state is rank-local: a non-sharded file is never a valid substitute.
+        # For table-only sharding, a base file may still exist (older full-table checkpoint),
+        # so fall back to it when the rank file is absent.
+        path = self._resolve_checkpoint_path(
+            path, require_rank_file=self._zero_checkpoint_sharded())
         super().load_checkpoint(path, strict=strict)
 
     # ------------------------------------------------------------ train (auto-resume)
     def _auto_resume_path(self) -> Optional[str]:
         '''Locate a resumable last.pt (each rank has its own file in sharded mode).'''
         base = os.path.join(self._config.ckpt_dir, 'last.pt')
-        if self._sharded_checkpoint_enabled():
-            rank = 0
-            try:
-                import torch.distributed as dist
-                if dist.is_available() and dist.is_initialized():
-                    rank = dist.get_rank()
-            except ImportError:
-                pass
+        rank, _ = self._distributed_rank_world()
+        if self._zero_checkpoint_sharded():
+            # A non-sharded last.pt is invalid for a rank-local ZeRO optimizer state.
+            candidate = f'{base}.rank{rank}.pt'
+            return candidate if os.path.exists(candidate) else None
+        if self._checkpoint_rank_sharded():
             candidate = f'{base}.rank{rank}.pt'
             if os.path.exists(candidate):
                 return candidate
@@ -930,7 +1200,7 @@ class PretrainPipeline(BasicPipeline):
         if self._progress_cb is not None:
             self._progress_cb.num_epochs = num_epochs
         if prefetch_batches is None:
-            prefetch_batches = int(getattr(self._config, 'prefetch_batches', 0) or 0)
+            prefetch_batches = int(getattr(self, '_prefetch_batches', 0) or 0)
 
         return super().train(
             dataset,
@@ -949,9 +1219,15 @@ class PretrainPipeline(BasicPipeline):
     def evaluate(self, dataset=None):
         if dataset is None:
             return {}
+        from codon.distributed import rank_world, shard_by_rank
+        rank, world = rank_world()
+        if world > 1 and isinstance(dataset, (list, tuple)):
+            dataset = shard_by_rank(dataset, rank, world)
         was_training = self._model.training
         self._model.eval()
-        total, n = 0.0, 0
+        ce_chunk = int(getattr(self, '_ce_chunk_size', 0) or 0)
+        total = torch.zeros((), dtype=torch.float64, device=self.device)
+        n = 0
         try:
             with torch.no_grad(), torch.autocast(device_type=self.device.type,
                                                  dtype=self._amp_dtype()):
@@ -961,14 +1237,20 @@ class PretrainPipeline(BasicPipeline):
                     model_kwargs = {k: self._to_device(v, self.device) for k, v in model_kwargs.items()}
                     labels = labels.to(self.device)
                     output: CausalLanguageModelOutput = self.model(**model_kwargs)
-                    loss = F.cross_entropy(
-                        output.logits.view(-1, output.logits.size(-1)), labels.view(-1))
-                    total += float(loss) * labels.numel()
+                    if ce_chunk > 0:
+                        loss = chunked_cross_entropy(
+                            output.logits, labels,
+                            ignore_index=-100, chunk_size=ce_chunk)
+                    else:
+                        loss = F.cross_entropy(
+                            output.logits.view(-1, output.logits.size(-1)), labels.view(-1))
+                    # accumulate on-device; one host sync at the end
+                    total = total + loss.detach().to(torch.float64) * labels.numel()
                     n += labels.numel()
         finally:
             if was_training:
                 self._model.train()
-        return {'loss/eval': total / max(n, 1)}
+        return {'loss/eval': float(total / max(n, 1))}
 
     def teardown(self):
         if torch.cuda.is_available():

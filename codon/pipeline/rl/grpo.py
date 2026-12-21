@@ -100,6 +100,9 @@ class GRPOConfig:
     learning_rate: float = field(default=1e-6, validator=lambda x: x > 0)
     weight_decay: float = field(default=0.0, validator=lambda x: x >= 0)
     max_grad_norm: float = field(default=1.0, validator=lambda x: x > 0)
+    # ZeRO-1 over the dense parameters (requires torch.distributed initialized)
+    distributed_optimizer: bool = False
+    optimizer_fused: Optional[bool] = None
     # compile the ref branch (less dispatch on CUDA; stays eager on CPU).
     compile_ref: bool = field(default=True)
     use_gradient_checkpointing: bool = True
@@ -187,6 +190,11 @@ class GRPOPipeline(BasicPipeline):
 
     def setup(self) -> None:
         cfg = self.config
+        from codon.distributed import init_from_env
+        from codon.pipeline.parallel import ep_expert_param_ids
+        import torch.distributed as dist
+        if not dist.is_initialized():
+            init_from_env()
 
         # --- Policy ---
         self.model = self.raw_model.to_device(str(self.device))
@@ -232,8 +240,15 @@ class GRPOPipeline(BasicPipeline):
             lr=cfg.learning_rate,
             weight_decay=cfg.weight_decay,
             table_weight_decay=0.0,
+            distributed_optimizer=cfg.distributed_optimizer,
+            grad_clip_norm=cfg.max_grad_norm,
+            optimizer_fused=cfg.optimizer_fused,
         )
-        self.optimizer = self._optimizers['main']
+        self._ep_expert_ids = ep_expert_param_ids(self.model)
+        self._zero_manages_clipping = bool(
+            cfg.distributed_optimizer and 'main' in self._optimizers
+            and hasattr(self._optimizers['main'], 'sync_from_params'))
+        self.optimizer = self._optimizers.get('main') or next(iter(self._optimizers.values()))
 
         # --- Special tokens (resolved by logical name, supporting both A1 [im_end] and A2 <|im_end|> vocabularies) ---
         self.pad_id = resolve_token_id(self.tokenizer, cfg.pad_token_str)
@@ -253,11 +268,11 @@ class GRPOPipeline(BasicPipeline):
 
     def iterate_epochs(self, dataset: List[Union[str, List[Message]]]):
         """Yield batches of prompts."""
-        bs = self.config.batch_size
-        while True:
-            data = list(dataset)
-            random.shuffle(data)
-            yield [data[i:i + bs] for i in range(0, len(data), bs)]
+        from codon.pipeline.rl.utils import shard_batches
+        from codon.pipeline.parallel import distributed_rank_world
+        pad = distributed_rank_world()[1] > 1
+        yield from shard_batches(
+            dataset, self.config.batch_size, shuffle=True, pad=pad)
 
     # ------------------------------------------------------------------ #
     # Rollout
@@ -447,34 +462,59 @@ class GRPOPipeline(BasicPipeline):
             keep_mask = torch.ones(num_groups, dtype=torch.bool)
         kept_groups = int(keep_mask.sum())
 
-        if kept_groups == 0:
-            # every group has zero variance: no gradient signal, skip the update (DAPO dynamic sampling)
-            return {
-                **reward_stats,
-                'groups/kept': 0.0,
-                'groups/total': float(num_groups),
-                'skipped': 1.0,
-            }
-
         kept_rollouts: List[Rollout] = []
         for gi in range(num_groups):
             if keep_mask[gi]:
                 kept_rollouts.extend(rollouts[gi * G:(gi + 1) * G])
-        for r, a in zip(kept_rollouts,
-                        GRPOLoss.group_advantages(
-                            group_rewards[keep_mask],
-                            eps=cfg.reward_std_eps,
-                            scale=cfg.scale_rewards,
-                        ).reshape(-1).tolist()):
-            r.advantage = a
-        adv_flat = torch.tensor(
-            [r.advantage for r in kept_rollouts], dtype=torch.float32,
-        )
+        # Under any data-parallel group, ranks that skip while others step would
+        # deadlock collective ops (DDP allreduce, ZeRO/EP all-to-all). Ranks with
+        # no kept group still run the same number of optimizer iterations as a
+        # zero-loss participant (token_mask all zeros); if no rank has a kept
+        # group, every rank skips the update instead.
+        import torch.distributed as dist
+        lockstep = (dist.is_available() and dist.is_initialized()
+                    and dist.get_world_size() > 1)
+        dummy_step = False
+        if lockstep:
+            has_work = torch.tensor(1 if kept_groups > 0 else 0, device=self.device)
+            dist.all_reduce(has_work, op=dist.ReduceOp.MAX)
+            any_work = int(has_work.item()) > 0
+        else:
+            any_work = kept_groups > 0
+        if kept_groups == 0:
+            if not any_work:
+                # every group (on every rank) has zero variance: skip the update (DAPO dynamic sampling)
+                return {
+                    **reward_stats,
+                    'groups/kept': 0.0,
+                    'groups/total': float(num_groups),
+                    'skipped': 1.0,
+                }
+            dummy_step = True
+
+        if dummy_step:
+            kept_rollouts = list(rollouts[:G])
+            for r in kept_rollouts:
+                r.advantage = 0.0
+            adv_flat = torch.zeros(len(kept_rollouts), dtype=torch.float32)
+        else:
+            for r, a in zip(kept_rollouts,
+                            GRPOLoss.group_advantages(
+                                group_rewards[keep_mask],
+                                eps=cfg.reward_std_eps,
+                                scale=cfg.scale_rewards,
+                            ).reshape(-1).tolist()):
+                r.advantage = a
+            adv_flat = torch.tensor(
+                [r.advantage for r in kept_rollouts], dtype=torch.float32,
+            )
 
         # --- Phase 4: collate + ref logprobs ---
         # old_logprobs equal the first policy forward of this step (detached), so
         # num_iterations=1 ratio is exactly 1 without a separate no-grad forward.
         bt = self._collate(kept_rollouts, adv_flat)
+        if dummy_step:
+            bt['token_mask'] = torch.zeros_like(bt['token_mask'])
         with torch.no_grad():
             ref_lp = (
                 self.ref_logprobs(self.ref_model, bt)
@@ -499,10 +539,21 @@ class GRPOPipeline(BasicPipeline):
             )
 
             loss_out.loss.backward()
-            dense = [p for p in self.model.parameters()
-                     if p.requires_grad and id(p) not in self._engram_table_ids]
-            if dense:
-                torch.nn.utils.clip_grad_norm_(dense, cfg.max_grad_norm)
+            from codon.pipeline.parallel import (
+                scale_ep_expert_grads, scale_sharded_table_grads)
+            scale_sharded_table_grads(self.model)
+            if cfg.distributed_optimizer:
+                scale_ep_expert_grads(self.model, self._ep_expert_ids)
+            if getattr(self, '_zero_manages_clipping', False):
+                ep_params = [p for p in self.model.parameters()
+                             if p.requires_grad and id(p) in self._ep_expert_ids]
+                if ep_params:
+                    torch.nn.utils.clip_grad_norm_(ep_params, cfg.max_grad_norm)
+            else:
+                dense = [p for p in self.model.parameters()
+                         if p.requires_grad and id(p) not in self._engram_table_ids]
+                if dense:
+                    torch.nn.utils.clip_grad_norm_(dense, cfg.max_grad_norm)
             for opt in self._optimizers.values():
                 opt.step()
                 opt.zero_grad()
@@ -510,17 +561,34 @@ class GRPOPipeline(BasicPipeline):
             it_metrics.append(loss_out.metrics)
 
             # KL early stop: consumes the loss module's approx_kl, the pipeline computes no KL itself
-            if (cfg.target_kl > 0
-                    and loss_out.metrics['approx_kl'] > 1.5 * cfg.target_kl):
-                break
+            if cfg.target_kl > 0:
+                locally_stopped = (
+                    loss_out.metrics['approx_kl'] > 1.5 * cfg.target_kl)
+                if lockstep:
+                    stop_flag = torch.tensor(
+                        [1.0 if locally_stopped else 0.0], device=self.device)
+                    dist.all_reduce(stop_flag, op=dist.ReduceOp.MAX)
+                    locally_stopped = bool(stop_flag.item())
+                if locally_stopped:
+                    break
 
         # --- Aggregate inner-iteration metrics ---
-        agg: Dict[str, float] = {}
+        # Accumulate on device and materialise all means with one host sync
+        # instead of calling float(v) per metric per inner iteration.
+        agg: Dict[str, torch.Tensor] = {}
         for m in it_metrics:
             for k, v in m.items():
-                agg[k] = agg.get(k, 0.0) + float(v)
+                t = (v.detach() if isinstance(v, torch.Tensor)
+                     else torch.tensor(float(v)))
+                t = t.to(device=self.device, dtype=torch.float32)
+                agg[k] = agg[k] + t if k in agg else t
         n_it = max(len(it_metrics), 1)
-        agg = {k: v / n_it for k, v in agg.items()}
+        if agg:
+            names = list(agg.keys())
+            values = torch.stack([agg[k] / n_it for k in names]).cpu().tolist()
+            agg_float = {k: float(v) for k, v in zip(names, values)}
+        else:
+            agg_float = {}
 
         metrics = {
             **reward_stats,
@@ -528,7 +596,7 @@ class GRPOPipeline(BasicPipeline):
             'groups/total': float(num_groups),
             'iterations_run': float(iterations_run),
             'lr': self.optimizer.param_groups[0]['lr'],
-            **agg,
+            **agg_float,
         }
 
         if (cfg.print_sample_completions

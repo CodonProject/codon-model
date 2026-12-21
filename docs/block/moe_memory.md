@@ -1,6 +1,6 @@
 # 细粒度 MoE 训练显存研究（以 64 专家为例）
 
-> 面向 `codon/block/moe.py` 与 `codon/exp/block/moe.py` 的训练侧分析：64 专家到底省不省显存、省在哪、以及在本仓怎么落地。
+> 面向 `codon/block/moe.py`（`MoE` 与 `ParallelMoE`）的训练侧分析：64 专家到底省不省显存、省在哪、以及在本仓怎么落地。
 > 口径：bf16 前向/反向 + fp32 优化器（AdamW），不含推理 KV cache。
 
 ## 1. 结论先行
@@ -83,18 +83,20 @@
 ## 4. 64 专家的三个具体陷阱
 
 1. **参数爆炸**：`E: 8 → 64` 而 `h` 不变 ⇒ 每层专家参数 `4.7M → 302M`。要么 `h/4`（DeepSeekMoE 做法），要么接受 8× 参数并靠 EP/PP 分摊。
-2. **激活碎片化**：逐专家 Python 循环（本仓 `MoE.forward`）会生成 64 套生命周期不同的中间张量，且 `E` 次 kernel 启动 + `E` 次 `torch.where` 全表扫描，agent 小时被启动开销拖死。`codon/exp/block/moe.py::ParallelMoE` 已改成 dropless grouped（`argsort` 打包 → 单次 `torch.bmm` → `index_add_` 回散），实测小 batch 快 3–10×，但代价是持有整块 `[E, cap, 2h]` 瞬态激活，峰值显存比循环高 0.2–0.6 GB（§6）。
+2. **激活碎片化**：逐专家 Python 循环（本仓 `MoE.forward`）会生成 64 套生命周期不同的中间张量，且 `E` 次 kernel 启动 + `E` 次 `torch.where` 全表扫描，agent 小时被启动开销拖死。`codon/block/moe.py::ParallelMoE` 已改成 dropless grouped（`argsort` 打包 → 单次 `torch.bmm` → `index_add_` 回散），实测小 batch 快 3–10×，但代价是持有整块 `[E, cap, 2h]` 瞬态激活，峰值显存比循环高 0.2–0.6 GB（§6）。
 3. **切分粒度是「层」不是「专家」**：`ParallelExpert` 把 `weight1` / `weight2` 存成单个大 `Parameter`，`ZeRO-3`/EP 只能按这个参数整体切，做不到「每卡一个专家」。要走 EP，参数必须按专家拆成 `nn.ParameterList`（或 `[E]` 维再 view）。
 
 ## 5. 本仓落地路线
 
 ### Step 1（已完成）：dropless grouped 专家路径
 
-`codon/exp/block/moe.py::ParallelMoE` 已重写为 dropless 实现：路由只算一次 → `argsort(indices, stable=True)` 把 `(token, choice)` 对按专家排序 → `bincount`/`cumsum` 求每个专家的起点 → 打包进 `[E, cap, d]`（`cap` = 本 batch 单专家最大 token 对数，不乘容量因子）→ 一次 `torch.bmm` 批处理所有专家 → `index_add_` 回散。不丢 token、无 1.25 倍 padding。
+`codon/block/moe.py::ParallelMoE` 已重写为 dropless 实现：路由只算一次 → `argsort(indices, stable=True)` 把 `(token, choice)` 对按专家排序 → `bincount`/`cumsum` 求每个专家的起点 → 打包进 `[E, cap, d]`（`cap` = 本 batch 单专家最大 token 对数，不乘容量因子）→ 一次 `torch.bmm` 批处理所有专家 → `index_add_` 回散。不丢 token、无 1.25 倍 padding。
 
 - 接口：`ParallelMoE.from_moe(moe)` 从已有 `MoE` 逐位等价迁移权重（普通专家拷 `fc1`/`fc2`，门控专家把 `gate_proj`/`up_proj` 拼成一块），`test/test_moe_parallel.py` 13 项覆盖：前向等价（<1e-6）、`aux_loss` 等价、`chunk_size` 等价、`capacity_factor` 丢弃、极端路由、bf16、参数计数与 `hidden_features` 覆盖。
 - 旋钮：`hidden_features`（细粒度小专家）、`capacity_factor=None`（dropless）/`1.0~1.25`（定长+丢弃）、`chunk_size`（分块专家计算，路由仍只算一次）、`recompute`（`torch.utils.checkpoint` 包住专家计算）、`bias`、`dropout`。
 - `codon/block/moe.py::MoE` 新增 `hidden_features`（默认 `model_dim*4`，向后兼容），用于构造 DeepSeekMoE 式的「专家数 ×m、每专家中间维 /m、top_k ×m」对照。
+- `codon/block/moe.py::MoE` 同样支持 `chunk_size` / `recompute`（与 `ParallelMoE` 同接口），
+  训练时 `chunk_size` 分块 + `recompute=True` 用 checkpoint 换激活显存（见 §6）。
 
 ### Step 2（单卡显存）
 
@@ -102,9 +104,42 @@
 
 ### Step 3（多卡）
 
-- EP：专家按 rank 分片 + all-to-all dispatch/combine（`dispatch → 本地专家 → combine`），可与 DP/PP 组合；现有 `ParallelExpert` 把权重存成 `[E, ...]` 单参数，做 EP 需要按专家视图切分（或用分片加载）；
-- 分布式优化器（ZeRO-1 等价物）先把优化器状态从单卡拿走；
-- 有 Hopper 时可上 FP8（weights/activations）。
+已实现 EP 与 ZeRO-1 两个组件（`codon/distributed.py`、`codon/optim/zero.py`、
+`codon/block/moe.py::ParallelMoE::from_moe(moe, ep_group=...)`）：
+
+- **EP（专家并行）**：`ParallelMoE.from_moe(moe, ep_group=group)`，或
+  `MoEFFN(..., ep_group=group)` / `TransformerMoEDecoder(..., ep_group=group)`。
+  每个 rank 持有连续区间的专家（`ep_start` / `num_local_experts`，余数分给靠前 rank）；
+  token 经 `all_to_all_single` 发往 owner、本地 `ParallelExpert` 计算后 all-to-all
+  返回并按原序写回，反向自动把梯度送回 owner。`capacity_factor` 按跨 rank 全局
+  token 对数计算，`aux_loss` 仍用全局路由；`chunk_size` 与 `ep_group` 互斥，但
+  `recompute=True` 可用。
+- **ZeRO-1**：`PretrainConfig(distributed_optimizer=True)` 时 `PretrainPipeline`
+  把 backbone AdamW 用 `ZeroRedundancyOptimizer(shard_mode='element', average=True)`
+  分片（展平参数、按 rank 分片优化器状态、all_reduce(SUM)/reduce_scatter 后平均），
+  Muon 用 `shard_mode='param'` 贪心分配参数；`grad_clip_norm` 由 wrapper 在 shard 内
+  做全局范数裁剪。`sync_from_params()` 在优化器加载后刷新分片视图；`state_dict`
+  带 `__zero_redundancy__` 元数据并校验 world size/shard mode。
+- **启动**：通常用 `torchrun --nproc_per_node=N your_train.py`（脚本里设
+  `distributed_optimizer=True`），`PretrainPipeline.setup()` 在检测到分布式环境变量时
+  自动调用 `codon.distributed.init_from_env()`，单进程无 env 时为 no-op。EP 模型需要
+  在进程组初始化之后构建；`torchrun` 不会自动 init 进程组，因此要么依赖 pipeline 的
+  自动初始化，要么你在构建带 `ep_group` 的模块前自行调用 `init_from_env()`。
+- **梯度语义**：EP 专家参数单独放进 `optimizers['ep_experts']`（不进入 ZeRO）；
+  它的参数只存在于 owner rank，而 all-to-all 反向已经累加了所有 rank 的 token 梯度，
+  所以 `train_step()` 在 `distributed_optimizer=True` 时把 EP 专家梯度乘
+  `1/world_size`，与 ZeRO 对复制参数（dense/gate/shared）的平均语义对齐。
+  Engram 分片表另有 `ddp_table_grad_scaling` + `prepare_sharded_grads_for_ddp()`；
+  复制参数（非 ZeRO 路径）需要外部 DDP 或手动 all_reduce。
+- **限制**：每个 rank 要喂不同的 micro-batch 才有数据并行收益——当前
+  `StatefulPlanRunner` / `ChunkedTokenStream` 不按 rank 分片，同 seed 下各 rank 拿到
+  相同数据流；FSDP/参数全分片、EP+TP/PP、FP8（Hopper）尚未实现；
+  `MotifA2(..., ep_group=group)` 与 `BasicBlock(..., moe_ep_group=group)` 已透传
+  `ep_group`（`MotifA2` 固定 2 个专家，因此 EP 最多 2 卡）；也可直接用
+  `MoEFFN` / `TransformerMoEDecoder` / `ParallelMoE` 入口。
+- **验证**：`test/test_zero_optimizer.py` 与 `test/test_expert_parallel.py`（gloo 2 rank
+  CPU）覆盖 ZeRO 分片/裁剪/state_dict、EP 前向/反向/容量/重算/aux loss/wrapper/EP+ZeRO
+  两步训练，本机（1×RTX 5070 Laptop 8GB）运行 4 passed。
 
 ## 6. 单卡 8 GB 实测（RTX 5070 Laptop，bf16）
 
@@ -118,7 +153,7 @@
 
 - **小 batch 上 loop 是被 kernel 启动数拖死的**：64 个专家各自一次小 GEMM + 一次 `torch.where` 全表扫描，`T=1024` 时 grouped 快近 10×；`T` 变大后两者都进入 compute-bound，差距收敛到 1.5–3×。
 - **grouped 的代价是峰值显存**：它要持有整块 `[E, cap, 2h]` 的中间激活。`h=2048, T=8192` 时比 loop 多 0.57 GB（1.38 vs 0.81）。
-- **`chunk_size + recompute` 是显存旋钮**：同配置 1.38 → 0.95 GB（−31%），代价 45 → 107 ms；`h=512, T=16384` 时 0.94 → 0.64 GB（回到 loop 水平）。
+- **`chunk_size + recompute` 是显存旋钮**：同配置 1.38 → 0.95 GB（−31%），代价 45 → 107 ms；`h=512, T=16384` 时 0.94 → 0.64 GB（回到 loop 水平）。主 `MoE` 实测（`d=512, E=4, top_k=2, h=2048, T=8192, bf16, grouped_gemm=False`）：无分块 482 MiB / 20 ms → `chunk=2048+recompute` 249 MiB（−48%）/ 34 ms → `chunk=1024` 205 MiB（−57%）/ 51 ms → `chunk=512` 186 MiB（−61%）/ 78 ms；只分块不重算训练峰值几乎不降（autograd 仍保留每块中间图）。
 - **优化器状态实测**（20M 参数）：`AdamW(foreach=True)` 13.4 B/param、`AdamW(foreach=False)` 15.4、`SGD(momentum=0.9)` 9.4。8 GB 卡扣掉 CUDA context + cuBLAS workspace（约 0.6–1.2 GB）后，AdamW 下参数上限约 450M，但要留激活，实际舒适区 **150–250M**。
 - ⚠️ 这台笔记本卡同一变体两次跑能差 ±30%（46 / 65 ms），显存读数受 cuBLAS workspace 选择影响也有 ±0.5 GB 抖动；上表结论只看量级与排序，不要当精度基准。
 

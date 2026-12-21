@@ -74,6 +74,9 @@ class DPOConfig:
     learning_rate: float = field(default=5e-7, validator=lambda x: x > 0)
     weight_decay: float = field(default=0.0, validator=lambda x: x >= 0)
     max_grad_norm: float = field(default=1.0, validator=lambda x: x > 0)
+    # ZeRO-1 over the dense parameters (requires torch.distributed initialized)
+    distributed_optimizer: bool = False
+    optimizer_fused: Optional[bool] = None
     # compile the ref branch (less dispatch on CUDA; stays eager on CPU).
     compile_ref: bool = field(default=True)
     use_gradient_checkpointing: bool = True
@@ -158,6 +161,11 @@ class DPOPipeline(BasicPipeline):
 
     def setup(self) -> None:
         cfg = self.config
+        from codon.distributed import init_from_env
+        from codon.pipeline.parallel import ep_expert_param_ids
+        import torch.distributed as dist
+        if not dist.is_initialized():
+            init_from_env()
 
         # --- Policy ---
         self.model = self.raw_model.to_device(str(self.device))
@@ -200,9 +208,16 @@ class DPOPipeline(BasicPipeline):
             lr=cfg.learning_rate,
             weight_decay=cfg.weight_decay,
             table_weight_decay=0.0,
+            distributed_optimizer=cfg.distributed_optimizer,
+            grad_clip_norm=cfg.max_grad_norm,
+            optimizer_fused=cfg.optimizer_fused,
         )
+        self._ep_expert_ids = ep_expert_param_ids(self.model)
+        self._zero_manages_clipping = bool(
+            cfg.distributed_optimizer and 'main' in self._optimizers
+            and hasattr(self._optimizers['main'], 'sync_from_params'))
         # legacy compatibility: the loss module / logging read param_groups[0]['lr']
-        self.optimizer = self._optimizers['main']
+        self.optimizer = self._optimizers.get('main') or next(iter(self._optimizers.values()))
 
         # --- Special tokens (resolved by logical name, supporting both A1 [im_end] and A2 <|im_end|> vocabularies) ---
         self.pad_id = resolve_token_id(self.tokenizer, cfg.pad_token_str)
@@ -222,11 +237,11 @@ class DPOPipeline(BasicPipeline):
 
     def iterate_epochs(self, dataset: List[PreferencePair]):
         """Yield batches of PreferencePair (base train() treats items as batches)."""
-        bs = self.config.batch_size
-        while True:
-            data = list(dataset)
-            random.shuffle(data)
-            yield [data[i:i + bs] for i in range(0, len(data), bs)]
+        from codon.pipeline.rl.utils import shard_batches
+        from codon.pipeline.parallel import distributed_rank_world
+        pad = distributed_rank_world()[1] > 1
+        yield from shard_batches(
+            dataset, self.config.batch_size, shuffle=True, pad=pad)
 
     # ------------------------------------------------------------------ #
     # Sequence construction (Session-based)
@@ -359,10 +374,21 @@ class DPOPipeline(BasicPipeline):
 
         # --- Backward + optimize (clip only touches dense params; tables are sparse) ---
         loss_out.loss.backward()
-        dense = [p for p in self.model.parameters()
-                 if p.requires_grad and id(p) not in self._engram_table_ids]
-        if dense:
-            torch.nn.utils.clip_grad_norm_(dense, cfg.max_grad_norm)
+        from codon.pipeline.parallel import (
+            scale_ep_expert_grads, scale_sharded_table_grads)
+        scale_sharded_table_grads(self.model)
+        if cfg.distributed_optimizer:
+            scale_ep_expert_grads(self.model, self._ep_expert_ids)
+        if getattr(self, '_zero_manages_clipping', False):
+            ep_params = [p for p in self.model.parameters()
+                         if p.requires_grad and id(p) in self._ep_expert_ids]
+            if ep_params:
+                torch.nn.utils.clip_grad_norm_(ep_params, cfg.max_grad_norm)
+        else:
+            dense = [p for p in self.model.parameters()
+                     if p.requires_grad and id(p) not in self._engram_table_ids]
+            if dense:
+                torch.nn.utils.clip_grad_norm_(dense, cfg.max_grad_norm)
         for opt in self._optimizers.values():
             opt.step()
             opt.zero_grad()

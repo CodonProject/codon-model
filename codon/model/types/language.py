@@ -322,7 +322,8 @@ class CausalLanguageModel(BasicModel):
         temperature: float = 0.7,
         eos_token_id: Optional[int] = None,
         past_key_values: Optional[ModelCache] = None,
-        constraint: Optional['JSONConstraint'] = None
+        constraint: Optional['JSONConstraint'] = None,
+        use_decode_graph: bool = False,
     ) -> torch.Tensor:
         '''
         Generate text tokens autoregressively using a prefill-decode pipeline.
@@ -341,6 +342,10 @@ class CausalLanguageModel(BasicModel):
                     from codon.model.grammar import build_json_constraint
                     c = build_json_constraint(tokenizer, mode='object', eos_token_id=eos_id)
                     model.generate(ids, constraint=c, eos_token_id=eos_id)
+
+            use_decode_graph (bool): when True, capture the single-token decode forward with
+                `codon.exp.decode_graph.DecodeGraph` (CUDA only, requires KV caches that support
+                `enable_static_window`). Falls back to eager decode when unavailable.
 
         Returns:
             torch.Tensor: Generated token IDs with shape [batch, seq_len + num_generated].
@@ -372,6 +377,24 @@ class CausalLanguageModel(BasicModel):
                 start_pos=0,
                 past_key_values=past_key_values,
             )
+
+            decode_graph = None
+            if use_decode_graph and max_new_tokens > 1:
+                if self.device.type == 'cuda' and torch.cuda.is_available():
+                    from codon.exp.decode_graph import build_decode_graph_for_model
+                    decode_graph = build_decode_graph_for_model(
+                        self, past_key_values, capacity,
+                        max_graphs=max_new_tokens - 1,
+                    )
+                if decode_graph is None:
+                    import warnings
+                    warnings.warn(
+                        'use_decode_graph=True requested but DecodeGraph is unavailable '
+                        '(CUDA is required and every layer cache must support static KV windows); '
+                        'falling back to eager decode.',
+                        RuntimeWarning, stacklevel=2,
+                    )
+            next_decode_pos = past_key_values.seq_length
             
             logits = outputs.logits[:, -1, :]
             next_token = sampler(logits)
@@ -383,13 +406,16 @@ class CausalLanguageModel(BasicModel):
                 if eos_token_id is not None and (next_token == eos_token_id).all():
                     break
 
-                current_pos = past_key_values.seq_length
-
-                outputs = self.forward(
-                    input_ids=next_token,
-                    start_pos=current_pos,
-                    past_key_values=past_key_values,
-                )
+                if decode_graph is not None:
+                    outputs = decode_graph.step(next_token, next_decode_pos)
+                    next_decode_pos += 1
+                else:
+                    current_pos = past_key_values.seq_length
+                    outputs = self.forward(
+                        input_ids=next_token,
+                        start_pos=current_pos,
+                        past_key_values=past_key_values,
+                    )
 
                 logits = outputs.logits[:, -1, :]
                 next_token = sampler(logits, input_ids=buffer[:, :filled])

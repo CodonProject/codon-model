@@ -48,6 +48,7 @@ def _chat_stream(
     patch_size: Optional[int] = None,
     audio_pool_stride: Optional[int] = None,
     num_mel_bins: Optional[int] = None,
+    use_decode_graph: bool = False,
 ) -> Generator[ChatChunk, None, None]:
     '''
     Generates chat responses in a streaming fashion.
@@ -85,6 +86,10 @@ def _chat_stream(
         audio_pool_stride (int, optional): pooling stride used to expand audio placeholders; defaults to the model's
             `audio_pool_stride` (8 for MotifChord / Whisper Tiny + pool 8).
         num_mel_bins (int, optional): mel dimension when converting waveforms; defaults to the model's `audio_num_mel_bins` (80).
+        use_decode_graph (bool): when True, capture the single-token decode step with
+            `codon.exp.decode_graph.DecodeGraph` (CUDA only, static KV-window caches). Falls back
+            to eager decode when unavailable. Chat's per-token sampling and text decoding stay
+            outside the graph.
 
     Notes:
         Special tokens are always resolved by logical name through `Session`, so both the A1 vocab (`[cot_end]` / `[im_end]`) and
@@ -201,6 +206,25 @@ def _chat_stream(
         if outputs.past_key_values is not None:
             kv_cache = outputs.past_key_values
 
+        decode_graph = None
+        if use_decode_graph and max_new_tokens > 1:
+            if device.type == 'cuda' and torch.cuda.is_available():
+                from codon.exp.decode_graph import build_decode_graph_for_model
+                kv_capacity = kv_cache.seq_length + max(1, int(max_new_tokens))
+                decode_graph = build_decode_graph_for_model(
+                    model, kv_cache, kv_capacity,
+                    max_graphs=max_new_tokens - 1,
+                )
+            if decode_graph is None:
+                import warnings
+                warnings.warn(
+                    'use_decode_graph=True requested but DecodeGraph is unavailable '
+                    '(CUDA is required and every layer cache must support static KV windows); '
+                    'falling back to eager decode.',
+                    RuntimeWarning, stacklevel=2,
+                )
+        next_decode_pos = kv_cache.seq_length
+
         # Decode
         stopped = False
         first_cache = (
@@ -231,15 +255,18 @@ def _chat_stream(
                 
             if cot_ended: cot_ended = False
 
-            if first_cache is None and len(kv_cache.layer_caches) > 0:
-                first_cache = next(iter(kv_cache.layer_caches.values()))
-            current_pos = first_cache.seq_length if first_cache is not None else 0
-
-            outputs = model.forward(
-                input_ids=next_token,
-                start_pos=current_pos,
-                past_key_values=kv_cache,
-            )
+            if decode_graph is not None:
+                outputs = decode_graph.step(next_token, next_decode_pos)
+                next_decode_pos += 1
+            else:
+                if first_cache is None and len(kv_cache.layer_caches) > 0:
+                    first_cache = next(iter(kv_cache.layer_caches.values()))
+                current_pos = first_cache.seq_length if first_cache is not None else 0
+                outputs = model.forward(
+                    input_ids=next_token,
+                    start_pos=current_pos,
+                    past_key_values=kv_cache,
+                )
             if outputs.past_key_values is not None:
                 kv_cache = outputs.past_key_values
                 first_cache = (
@@ -272,6 +299,7 @@ def chat(
     patch_size: Optional[int] = None,
     audio_pool_stride: Optional[int] = None,
     num_mel_bins: Optional[int] = None,
+    use_decode_graph: bool = False,
 ) -> Generator[ChatChunk, None, None]:
     '''Streaming chat generation; restores the model's training mode when done.'''
     was_training = model.training
@@ -288,6 +316,7 @@ def chat(
             patch_size=patch_size,
             audio_pool_stride=audio_pool_stride,
             num_mel_bins=num_mel_bins,
+            use_decode_graph=use_decode_graph,
         )
     finally:
         if was_training:

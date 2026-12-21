@@ -2,15 +2,18 @@ from codon import *
 from codon.config import field, configclass
 from codon.pipeline.base import (
     BasicPipeline, move_to_device, resolve_compile_mode, select_model_kwargs,
-    slice_batch_value, split_chunk_slices,
+    slice_batch_value, split_chunk_slices, enable_auto_kda_compile,
+    resolve_ce_chunk_size, resolve_gradient_checkpointing,
+    resolve_prefetch_batches,
 )
 from codon.pipeline.callback import Callback
 from codon.pipeline.callbacks import AutoCheckpoint, ProgressBar
 from codon.model.types.language import CausalLanguageModel, CausalLanguageModelOutput
-from codon.optim import build_adamw
+from codon.optim import RowSparseAdam, build_adamw
 from codon.loss.cross_entropy import chunked_cross_entropy
 from codon.utils.tokens import PackedTokenizer
 from codon.utils.media import modal_config
+from codon.block.engram import Engram
 
 from typing import Any, Dict, List, Optional, Union
 from tqdm import tqdm
@@ -40,17 +43,23 @@ class LoRAConfig:
 
 @configclass
 class SFTConfig:
-    compiled: bool = field(default=False)           # the SFT reference script does not compile, so off by default
+    # None = auto: compile the model on CUDA, stay eager on CPU. Explicit True/False wins.
+    compiled: Optional[bool] = field(default=None)
     # Compile only "forward + shifted CE/aux loss + backward", the SFT twin of PretrainConfig.compile_step:
     # A1 8L, B=2, L=1024, bf16: 93.2 ms -> 54.6 ms/step (~1.7x), first compile ~3 s.
     compile_step: bool = field(default=False)
     compile_mode: str = field(default='default')     # 'default' | 'reduce-overhead' | 'max-autotune' | 'auto'
     # Recompute decoder layers in backward (activation memory vs ~20-30% step time).
-    gradient_checkpointing: bool = field(default=False)
+    # None = auto: enabled only on CUDA when the estimated training memory exceeds
+    # the free budget; True/False force it.
+    gradient_checkpointing: Optional[bool] = field(default=None)
     # Token-chunked shifted cross entropy (0 = single non-copy 3-D cross_entropy call).
-    ce_chunk_size: int = field(default=0)
+    # None = auto: chunk when the full [tokens, vocab] logits are large (>32 MiB);
+    # 0 = force off; >0 = fixed token chunk.
+    ce_chunk_size: Optional[int] = field(default=None)
     # Background batch prefetch depth for the training loop (0 = disabled).
-    prefetch_batches: int = field(default=0)
+    # None = auto: 2 on CUDA, 0 on CPU.
+    prefetch_batches: Optional[int] = field(default=None)
 
     # ---- optimizer ----
     learning_rate: float = field(default=5e-5)
@@ -62,11 +71,17 @@ class SFTConfig:
     warmup_steps: int = field(default=100)
     lr_min_ratio: float = field(default=0.1)        # cosine floor = lr_min_ratio * peak
     grad_clip_norm: float = field(default=1.0)
+    # ZeRO-1: shard optimizer state across ranks (requires torch.distributed initialized).
+    # Dense parameters are sharded; routed EP experts and Engram tables stay in their own optimizers.
+    distributed_optimizer: bool = field(default=False)
 
     # ---- checkpoints (internalised) ----
     ckpt_dir: str = field(default='./sft_ckpt')
     save_every_steps: int = field(default=2000)
     keep_last: int = field(default=3)
+    # Streaming sharded checkpoints (directory per checkpoint, bounded CPU-memory
+    # shards written by the background saver when save_every_steps uses wait=False).
+    stream_shards: bool = field(default=False)
 
     # ---- progress bar ----
     use_progress: bool = field(default=True)
@@ -92,6 +107,17 @@ class SFTConfig:
     batch_size: int = field(default=8)
     dataset_cls: Optional[type] = field(default=None)                # None = CodonSFT (default); pass MotifSFT explicitly for the old behaviour
     dataset_kwargs: Dict[str, Any] = field(default_factory=dict)     # forwarded to the dataset class: two_turn_prob/three_turn_prob/system_prompts/pattern/recursive/seed
+
+
+def _resolve_sft_compile(config: SFTConfig, device: Any) -> bool:
+    '''Resolve ``SFTConfig.compiled`` (None = auto: CUDA only).'''
+    if config.compiled is not None:
+        return bool(config.compiled)
+    try:
+        dev_type = torch.device(device).type
+    except (TypeError, RuntimeError):
+        dev_type = ''
+    return bool(torch.cuda.is_available() and dev_type == 'cuda')
 
 
 def _coerce_lora_config(lora: Any) -> Optional[LoRAConfig]:
@@ -180,8 +206,10 @@ class _ProgressBar(ProgressBar):
 class _AutoCheckpoint(AutoCheckpoint):
     '''Periodic last.pt + save_pretrained at stage end + final on success + emergency save on interrupt/crash.'''
 
-    def __init__(self, pipeline, directory, every_steps, keep_last=3):
-        super().__init__(pipeline, directory, every_steps, keep_last=keep_last)
+    def __init__(self, pipeline, directory, every_steps, keep_last=3,
+                 stream_shards=False):
+        super().__init__(pipeline, directory, every_steps, keep_last=keep_last,
+                         stream_shards=stream_shards)
         self._stage_epoch_count = 0
 
     def _save_stage_ckpt(self, pipeline):
@@ -264,8 +292,9 @@ class SFTPipeline(BasicPipeline):
         self.callbacks = list(self.callbacks)
 
         self._model = model
+        self._compiled_enabled = _resolve_sft_compile(config, device)
         self._model_compiled: Optional[CausalLanguageModel] = (
-            torch.compile(self._model, dynamic=True) if config.compiled else None
+            torch.compile(self._model, dynamic=True) if self._compiled_enabled else None
         )
         self._tokenizer = tokenizer
         self._config = config
@@ -282,8 +311,36 @@ class SFTPipeline(BasicPipeline):
         self._total_steps: int = 0
         self._optimizer = None
         self._scheduler = None
+        self._optimizers: Dict[str, Any] = {}
+        self._schedulers: Dict[str, Any] = {}
+        self._engram_table_ids = set()
+        self._ep_expert_ids = set()
+        self._zero_manages_clipping = False
         self._step_fn = None                            # lazy compile_step wrapper
         self._trainable_params: List[Any] = []          # clip_grad_norm_ touches trainable params only
+
+        # Resolve auto training defaults once (explicit values win; None = auto).
+        self._gradient_checkpointing = resolve_gradient_checkpointing(
+            getattr(config, 'gradient_checkpointing', None),
+            model=self._model, device=self.device,
+            batch_size=getattr(config, 'batch_size', 1) or 1,
+            seq_len=getattr(config, 'pad_length', None) or None,
+        )
+        self._ce_chunk_size = resolve_ce_chunk_size(
+            getattr(config, 'ce_chunk_size', None),
+            model=self._model,
+            batch_size=getattr(config, 'batch_size', 1) or 1,
+            seq_len=getattr(config, 'pad_length', None) or None,
+        )
+        self._prefetch_batches = resolve_prefetch_batches(
+            getattr(config, 'prefetch_batches', None), device=self.device)
+        self._kda_auto_compile = {'compile_forward': 0, 'compile_train': 0}
+        if (getattr(config, 'compile_mode', 'default') == 'auto'
+                and not getattr(config, 'compile_step', False)
+                and not self._compiled_enabled):
+            # compile_mode='auto' without whole-model/step compilation: let KDA
+            # layers opt into their own compiled forward/training path.
+            self._kda_auto_compile = enable_auto_kda_compile(self._model)
 
         # resume: base load_checkpoint runs before setup(), so buffer the payload
         self._pending_payload: Optional[Dict[str, Any]] = None
@@ -299,6 +356,7 @@ class SFTPipeline(BasicPipeline):
             self._ckpt_cb = _AutoCheckpoint(
                 pipeline=self, directory=config.ckpt_dir,
                 every_steps=config.save_every_steps, keep_last=config.keep_last,
+                stream_shards=getattr(config, 'stream_shards', False),
             )
             self.callbacks.append(self._ckpt_cb)
         if config.probe_every_steps:
@@ -346,7 +404,7 @@ class SFTPipeline(BasicPipeline):
         return self._scheduler.get_last_lr()[0] if self._scheduler is not None else 0.0
 
     def optimizers(self):
-        return {'main': self._optimizer} if self._optimizer is not None else {}
+        return dict(self._optimizers)
 
     def _assemble_lora(self) -> None:
         '''Inject LoRA per LoRAConfig and freeze the backbone. Idempotent: if already injected, only freeze + consistency note.'''
@@ -375,15 +433,28 @@ class SFTPipeline(BasicPipeline):
               f'(lora {stats["lora_params"]:,}), rank={stats["ranks"]}')
 
     def setup(self):
+        from codon.distributed import init_from_env, is_initialized, rank_world
+        if not is_initialized():
+            init_from_env()
         if self._lora_active:
             self._assemble_lora()
         self._model = self._model.to(self.device)
-        if getattr(self._config, 'gradient_checkpointing', False):
+        if self._gradient_checkpointing:
             self._model.set_checkpoint(True)
-        # total steps = sum over stages of len(dataset) * epochs (needed to build the scheduler)
-        self._total_steps = sum(len(s.dataset) * s.epochs for s in self._stages)
+        # total steps = sum over stages of len(local rank shard) * epochs
+        rank, world = rank_world()
+        from codon.pipeline.parallel import ep_expert_param_ids
+        pad = bool(getattr(self._config, 'distributed_optimizer', False)) or bool(
+            ep_expert_param_ids(self._model))
+        self._total_steps = 0
+        for stage in self._stages:
+            data = self._shard_stage_dataset(
+                stage.dataset, rank, world, pad=pad)
+            self._total_steps += len(data) * stage.epochs
         self._build_optimizer_and_scheduler()
-        self._trainable_params = [p for p in self._model.parameters() if p.requires_grad]
+        self._trainable_params = [
+            p for p in self._model.parameters()
+            if p.requires_grad and id(p) not in self._engram_table_ids]
 
         if self._pending_payload is not None:
             self._apply_payload(self._pending_payload)
@@ -400,10 +471,12 @@ class SFTPipeline(BasicPipeline):
         self._setup_done = True
 
     def _build_optimizer_and_scheduler(self):
+        from codon.pipeline.parallel import (
+            ep_expert_param_ids, require_distributed, wrap_zero)
         cfg = self._config
         total = self._total_steps
         warmup = max(1, min(cfg.warmup_steps, total - 1)) if total > 1 else 1
-        eta_min = cfg.lr_min_ratio * cfg.learning_rate
+        base_lr = float(cfg.learning_rate)
 
         # 1-D params such as bias / LayerNorm get no weight decay; LoRA params use their own lr_multiplier / weight_decay
         lora_mult = self._lora_cfg.lr_multiplier if self._lora_active else 1.0
@@ -411,9 +484,25 @@ class SFTPipeline(BasicPipeline):
         if self._lora_active and self._lora_cfg.weight_decay is not None:
             lora_wd = self._lora_cfg.weight_decay
 
+        engram_modules = sorted(
+            ((n, m) for n, m in self._model.named_modules() if isinstance(m, Engram)),
+            key=lambda item: item[0])
+        table_ids = {id(mod.tables) for _, mod in engram_modules}
+        self._engram_table_ids = table_ids
+        ep_ids = ep_expert_param_ids(self._model)
+        self._ep_expert_ids = ep_ids
+
         decay_main, decay_lora, no_decay_main, no_decay_lora = [], [], [], []
+        ep_params: List[torch.Tensor] = []
+        table_params: List[torch.Tensor] = []
         for name, param in self._model.named_parameters():
             if not param.requires_grad:
+                continue
+            if id(param) in table_ids:
+                table_params.append(param)
+                continue
+            if id(param) in ep_ids:
+                ep_params.append(param)
                 continue
             is_lora = ('lora_' in name or 'dora_' in name)
             one_d = (param.ndim <= 1 or 'norm' in name.lower())
@@ -429,34 +518,98 @@ class SFTPipeline(BasicPipeline):
             param_groups.append({'params': no_decay_main, 'weight_decay': 0.0, 'lr': cfg.learning_rate})
         if no_decay_lora:
             param_groups.append({'params': no_decay_lora, 'weight_decay': 0.0, 'lr': cfg.learning_rate * lora_mult})
-        if not param_groups:
+
+        optimizers: Dict[str, Any] = {}
+        if param_groups:
+            optimizers['main'] = build_adamw(
+                param_groups,
+                lr=cfg.learning_rate,
+                betas=(0.9, 0.999),
+                eps=1e-8,
+                weight_decay=cfg.weight_decay,
+                fused=getattr(cfg, 'optimizer_fused', None),
+            )
+        if ep_params:
+            # Routed experts are rank-local slices under EP: keep them outside ZeRO.
+            optimizers['ep_experts'] = build_adamw(
+                [{'params': ep_params, 'weight_decay': cfg.weight_decay, 'lr': cfg.learning_rate}],
+                lr=cfg.learning_rate,
+                betas=(0.9, 0.999),
+                eps=1e-8,
+                weight_decay=cfg.weight_decay,
+                fused=getattr(cfg, 'optimizer_fused', None),
+            )
+        if table_params:
+            for _, module in engram_modules:
+                module.config.sparse_grad = True
+            optimizers['engram_tables'] = RowSparseAdam(
+                table_params,
+                lr=cfg.learning_rate * 5.0,
+                betas=(0.9, 0.999),
+                eps=1e-8,
+                weight_decay=0.0,
+            )
+        if not optimizers:
             raise RuntimeError('No trainable parameters: the backbone is frozen and no LoRA was injected. Check LoRAConfig / freeze state.')
 
-        self._optimizer = build_adamw(
-            param_groups,
-            lr=cfg.learning_rate,
-            betas=(0.9, 0.999),
-            eps=1e-8,
-            weight_decay=cfg.weight_decay,
-            fused=getattr(cfg, 'optimizer_fused', None),
-        )
+        self._zero_manages_clipping = False
+        if getattr(cfg, 'distributed_optimizer', False):
+            require_distributed()
+            if 'main' in optimizers:
+                optimizers['main'] = wrap_zero(
+                    optimizers['main'], grad_clip_norm=cfg.grad_clip_norm)
+                self._zero_manages_clipping = True
 
-        warmup_sched = torch.optim.lr_scheduler.LinearLR(
-            self._optimizer,
-            start_factor=1e-8 / cfg.learning_rate,
-            end_factor=1.0,
-            total_iters=warmup,
-        )
-        cosine_sched = torch.optim.lr_scheduler.CosineAnnealingLR(
-            self._optimizer,
-            T_max=max(1, total - warmup),
-            eta_min=eta_min,
-        )
-        self._scheduler = torch.optim.lr_scheduler.SequentialLR(
-            self._optimizer,
-            schedulers=[warmup_sched, cosine_sched],
-            milestones=[warmup],
-        )
+        self._optimizers = optimizers
+        denom = base_lr if base_lr > 0 else 1.0
+        start_factor = max(1e-8, min(1.0, 1e-8 / denom))
+        self._schedulers = {}
+        for name, opt in optimizers.items():
+            peak = max((float(g.get('lr', base_lr)) for g in opt.param_groups),
+                       default=base_lr)
+            warmup_sched = torch.optim.lr_scheduler.LinearLR(
+                opt,
+                start_factor=start_factor,
+                end_factor=1.0,
+                total_iters=warmup,
+            )
+            cosine_sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+                opt,
+                T_max=max(1, total - warmup),
+                eta_min=cfg.lr_min_ratio * peak,
+            )
+            self._schedulers[name] = torch.optim.lr_scheduler.SequentialLR(
+                opt,
+                schedulers=[warmup_sched, cosine_sched],
+                milestones=[warmup],
+            )
+        # Legacy compatibility: _optimizer/_scheduler point at the main (dense) optimizer.
+        self._optimizer = optimizers.get('main') or next(iter(optimizers.values()))
+        self._scheduler = self._schedulers.get('main') or next(iter(self._schedulers.values()))
+
+    @staticmethod
+    def _shard_stage_dataset(dataset, rank: int, world: int, pad: bool = False):
+        '''Rank ``rank`` owns every ``world``-th batch of the stage dataset.
+
+        ``pad=True`` (used with ZeRO) cycles a rank's own batches up to
+        ``ceil(len(dataset) / world)`` so all ranks run the same step count and
+        collective ops inside the step stay in lockstep.
+        '''
+        if world <= 1:
+            return dataset
+        from codon.distributed import shard_by_rank
+        if isinstance(dataset, (list, tuple)):
+            return shard_by_rank(dataset, rank, world, pad=pad)
+        try:
+            n = len(dataset)
+        except TypeError:
+            return dataset
+        local = [dataset[i] for i in range(rank, n, world)]
+        if pad and local:
+            target = (n + world - 1) // world
+            if len(local) < target:
+                local = local + [local[i % len(local)] for i in range(target - len(local))]
+        return local
 
     @staticmethod
     def _epoch_to_stage_pos(epoch: int, stages: List[SFTStage]):
@@ -471,19 +624,26 @@ class SFTPipeline(BasicPipeline):
 
     def iterate_epochs(self, dataset):
         '''Yield each stage's dataset one stage and one epoch at a time (each item is a batch).'''
+        from codon.distributed import rank_world
+        from codon.pipeline.parallel import ep_expert_param_ids
+        rank, world = rank_world()
+        # Pad rank-local shards to equal length whenever a step contains a
+        # collective beyond DDP: ZeRO-1 (optimizer sync) or EP (expert all-to-all).
+        pad = bool(getattr(self._config, 'distributed_optimizer', False)) or bool(
+            ep_expert_param_ids(self._model))
         start_si, start_ei = self._epoch_to_stage_pos(self.state.epoch, self._stages)
         for si in range(start_si, len(self._stages)):
             stage = self._stages[si]
             start = start_ei if si == start_si else 0
             for _ in range(start, stage.epochs):
                 self._current_stage = stage
-                yield stage.dataset
+                yield self._shard_stage_dataset(stage.dataset, rank, world, pad=pad)
         # if num_epochs exceeds the total stage epochs, start over (infinite loop)
         while True:
             for stage in self._stages:
                 for _ in range(stage.epochs):
                     self._current_stage = stage
-                    yield stage.dataset
+                    yield self._shard_stage_dataset(stage.dataset, rank, world, pad=pad)
 
     def _fwd_loss_bwd(self, model_kwargs, labels, loss_scale: float = 1.0):
         '''Forward + shifted CE/aux loss + backward; the whole function is compiled when ``compile_step`` is on.
@@ -493,7 +653,7 @@ class SFTPipeline(BasicPipeline):
         '''
         with torch.autocast(device_type=self.device.type, dtype=self._amp_dtype()):
             output: CausalLanguageModelOutput = self.model(**model_kwargs)
-            ce_chunk = int(getattr(self._config, 'ce_chunk_size', 0) or 0)
+            ce_chunk = int(getattr(self, '_ce_chunk_size', 0) or 0)
             if ce_chunk > 0:
                 loss = chunked_cross_entropy(
                     output.logits, labels, ignore_index=-100,
@@ -533,7 +693,8 @@ class SFTPipeline(BasicPipeline):
             for key, value in select_model_kwargs(self.model, batch).items()
         }
 
-        self._optimizer.zero_grad(set_to_none=True)
+        for optimizer in self._optimizers.values():
+            optimizer.zero_grad(set_to_none=True)
 
         # ---- gradient accumulation: micro-batches along dim 0, one step after n backwards ----
         # scale each micro-batch loss by valid tokens of the micro-batch / of the batch before backward (after the shift,
@@ -558,16 +719,34 @@ class SFTPipeline(BasicPipeline):
             total_loss = total_loss + loss.detach().float() * n_tok
             total_tokens += n_tok
 
+        from codon.pipeline.parallel import scale_ep_expert_grads, scale_sharded_table_grads
+        scale_sharded_table_grads(self._model)
+        if getattr(self._config, 'distributed_optimizer', False):
+            # ZeRO's dense optimizer already averages replicated grads; routed
+            # experts are rank-local so match DDP's 1/world averaging explicitly.
+            scale_ep_expert_grads(self._model, self._ep_expert_ids)
+
         if self._config.grad_clip_norm and self._config.grad_clip_norm > 0:
-            trainable = self._trainable_params or [
-                p for p in self._model.parameters() if p.requires_grad]
-            if trainable:
-                torch.nn.utils.clip_grad_norm_(trainable, self._config.grad_clip_norm)
-        self._optimizer.step()
-        self._scheduler.step()
+            if self._zero_manages_clipping:
+                ep_params = [p for p in self._model.parameters()
+                             if p.requires_grad and id(p) in self._ep_expert_ids]
+                if ep_params:
+                    torch.nn.utils.clip_grad_norm_(ep_params, self._config.grad_clip_norm)
+            else:
+                trainable = self._trainable_params or [
+                    p for p in self._model.parameters()
+                    if p.requires_grad and id(p) not in self._engram_table_ids]
+                if trainable:
+                    torch.nn.utils.clip_grad_norm_(trainable, self._config.grad_clip_norm)
+        for optimizer in self._optimizers.values():
+            optimizer.step()
+        for scheduler in self._schedulers.values():
+            scheduler.step()
 
         return {
-            'loss/train': float(total_loss / total_tokens.clamp(min=1)),
+            # Deferred host sync: a device scalar, materialised lazily by
+            # MetricsTracker / the progress bar / checkpoints.
+            'loss/train': total_loss / total_tokens.clamp(min=1),
             'lr': self.current_lr,
         }
 
@@ -589,19 +768,28 @@ class SFTPipeline(BasicPipeline):
         }
 
     def state_payload(self):
+        base: Dict[str, Any] = {}
         if self._lora_active:
             from codon.utils.lora import get_lora_state_dict
-            return {
+            base.update({
                 'adapter': get_lora_state_dict(self._model),
                 'lora_spec': self._lora_spec(),
-                'optimizer': self._optimizer.state_dict() if self._optimizer is not None else None,
-                'scheduler': self._scheduler.state_dict() if self._scheduler is not None else None,
-            }
-        return {
-            'model': self._model.state_dict(),
-            'optimizer': self._optimizer.state_dict() if self._optimizer is not None else None,
-            'scheduler': self._scheduler.state_dict() if self._scheduler is not None else None,
-        }
+            })
+        else:
+            base['model'] = self._model.state_dict()
+        base['optimizers'] = {
+            name: opt.state_dict() for name, opt in self._optimizers.items()}
+        base['schedulers'] = {
+            name: sched.state_dict() for name, sched in self._schedulers.items()}
+        # Legacy single-optimizer keys (kept for older readers).
+        base['optimizer'] = (
+            self._optimizer.state_dict() if self._optimizer is not None else None)
+        base['scheduler'] = (
+            self._scheduler.state_dict() if self._scheduler is not None else None)
+        if getattr(self._config, 'distributed_optimizer', False):
+            from codon.pipeline.parallel import distributed_rank_world
+            base['optimizer_world_size'] = distributed_rank_world()[1]
+        return base
 
     def load_state_payload(self, payload):
         '''base.load_checkpoint() runs before setup(), so buffer here and restore after setup.'''
@@ -626,10 +814,68 @@ class SFTPipeline(BasicPipeline):
             self._model.load_state_dict(adapter, strict=False)
         elif payload.get('model') is not None:
             self._model.load_state_dict(payload['model'])
-        if self._optimizer is not None and payload.get('optimizer') is not None:
+        optimizers = payload.get('optimizers')
+        if optimizers is not None:
+            for opt in self._optimizers.values():
+                if hasattr(opt, 'sync_from_params'):
+                    # refresh element shards from the just-loaded model weights
+                    opt.sync_from_params()
+            for name, state in optimizers.items():
+                if name in self._optimizers and state is not None:
+                    self._optimizers[name].load_state_dict(state)
+        elif payload.get('optimizer') is not None and self._optimizer is not None:
+            if hasattr(self._optimizer, 'sync_from_params'):
+                self._optimizer.sync_from_params()
             self._optimizer.load_state_dict(payload['optimizer'])
-        if self._scheduler is not None and payload.get('scheduler') is not None:
+        schedulers = payload.get('schedulers')
+        if schedulers is not None:
+            for name, state in schedulers.items():
+                if name in self._schedulers and state is not None:
+                    self._schedulers[name].load_state_dict(state)
+        elif payload.get('scheduler') is not None and self._scheduler is not None:
             self._scheduler.load_state_dict(payload['scheduler'])
+
+    def _checkpoint_rank_sharded(self) -> bool:
+        '''With ZeRO-1 the optimizer state is rank-local, so each rank writes its own file.'''
+        if not getattr(self._config, 'distributed_optimizer', False):
+            return False
+        from codon.pipeline.parallel import distributed_rank_world
+        return distributed_rank_world()[1] > 1
+
+    def _rank_checkpoint_path(self, path: str) -> str:
+        from codon.pipeline.parallel import distributed_rank_world, rank_checkpoint_path
+        rank, _ = distributed_rank_world()
+        return rank_checkpoint_path(path, rank, self._checkpoint_rank_sharded())
+
+    def _resolve_checkpoint_path(self, path: str) -> str:
+        from codon.pipeline.parallel import distributed_rank_world, resolve_checkpoint_path
+        rank, _ = distributed_rank_world()
+        return resolve_checkpoint_path(
+            path, rank, sharded=self._checkpoint_rank_sharded(),
+            require_rank_file=self._checkpoint_rank_sharded())
+
+    def _auto_resume_path(self) -> Optional[str]:
+        from codon.pipeline.parallel import distributed_rank_world
+        base = os.path.join(self._config.ckpt_dir, 'last.pt')
+        if self._checkpoint_rank_sharded():
+            # A non-sharded last.pt cannot restore a rank-local ZeRO optimizer state.
+            rank, _ = distributed_rank_world()
+            candidate = f'{base}.rank{rank}.pt'
+            return candidate if os.path.exists(candidate) else None
+        return base if os.path.exists(base) else None
+
+    def save_checkpoint(self, path: str, wait: bool = True, **kwargs) -> str:
+        '''Save a checkpoint, asynchronously when ``wait=False``.
+
+        With ZeRO-1 each rank writes only its own optimizer shard to
+        ``{path}.rank{rank}.pt`` in a background thread (callbacks already call the
+        periodic path with ``wait=False``), so ranks never collide and training is
+        not stalled by serialisation.
+        '''
+        return super().save_checkpoint(self._rank_checkpoint_path(path), wait=wait, **kwargs)
+
+    def load_checkpoint(self, path: str, strict: bool = True) -> None:
+        super().load_checkpoint(self._resolve_checkpoint_path(path), strict=strict)
 
     def train(
         self,
@@ -647,16 +893,16 @@ class SFTPipeline(BasicPipeline):
         if num_epochs is None:
             num_epochs = sum(s.epochs for s in self._stages)
         if prefetch_batches is None:
-            prefetch_batches = int(getattr(self._config, 'prefetch_batches', 0) or 0)
+            prefetch_batches = int(getattr(self, '_prefetch_batches', 0) or 0)
 
         # internalised checkpointing: auto-load last.pt when resume_from is absent
         if resume_from is None:
-            auto = os.path.join(self._config.ckpt_dir, 'last.pt')
-            if os.path.exists(auto):
+            auto = self._auto_resume_path()
+            if auto is not None:
                 resume_from = auto
                 print(f'[*] Auto-resuming from {auto}')
             else:
-                print(f'[*] No checkpoint at {auto}, starting from scratch.')
+                print(f'[*] No checkpoint at {self._config.ckpt_dir}/last.pt, starting from scratch.')
 
         return super().train(
             dataset if dataset is not None else self._stages,

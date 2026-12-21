@@ -10,8 +10,9 @@ alpha_t ∈ R^{Dk} (per channel), g_t = log alpha_t <= 0; GDN is the special cas
 
 Two implementations, numerically equivalent (error < 1e-5 in fp32, provided q/k are L2-normalised:
 the well-conditioning of the WY forward substitution relies on |k_c·k_j| <= 1, which callers guarantee with F.normalize):
-  - recurrent_kimi_delta_rule: token-by-token recurrence (decode / L == 1)
-  - chunk_kimi_delta_rule: chunk-wise parallel (training / prefill, pure torch)
+- recurrent_kimi_delta_rule: token-by-token recurrence (decode / L == 1)
+  - chunk_kimi_delta_rule: chunk-wise parallel (training / prefill; Triton in-chunk decay kernel on CUDA,
+    pure torch elsewhere and under torch.compile / export)
 
 The chunked version mirrors gdn.py's structure (WY representation + triangular solve + cross-chunk online scan); only the
 in-chunk C×C decay kernel differs:
@@ -36,6 +37,11 @@ Performance notes (measured here: one kernel launch ≈ 320 us on Windows/WDDM):
      (computing in fp32 and casting the result back to the input dtype).
   3. With `chunk_size=None` the size is derived from the sequence length (64 up to 768, 256 from 3072, else 128);
      short sequences are launch-bound and long ones block-count-bound, and the auto setting lands near the measured optimum.
+  4. On CUDA fp32 inputs the in-chunk C x C decay kernel (attn/coll) is a fused Triton kernel (`kda_triton.py`,
+     tile-wise off-diagonal + in-kernel binary split on the diagonal; one launch per forward/backward), selected
+     automatically by `backend="auto"`. It cuts the whole operator at L=512/2048 by 2.6x/1.24x forward and
+     3.25x/1.81x fwd+bwd vs the pure-torch binary split; `torch.compile` tracing falls back to the torch path.
+     Fallback also applies to non-CUDA, non-fp32 inputs, meta/export tracing and Dk > 256.
 '''
 import functools
 
@@ -43,7 +49,9 @@ import torch
 import torch.nn.functional as F
 
 from ..scan import linear_recurrence_scan
+from ..meta import is_exporting, is_meta
 from .linalg import solve_unit_lower
+from .kda_triton import HAS_TRITON, in_chunk_decay_triton, _launch_params
 
 
 def _disable_autocast(fn):
@@ -115,8 +123,86 @@ def recurrent_kimi_delta_rule(q, k, v, beta, g, S=None):
 # ============================================================
 # Chunk-wise parallel (training / prefill path)
 # ============================================================
+def _in_chunk_decay_torch(q, k, g):
+    '''Pure-torch in-chunk C x C decay kernel (binary splitting, pure matmul).
+
+    A[c, j] = sum_d q_c * exp(gamma_c - gamma_j) * k_j (c >= j, including the diagonal),
+    coll has the same shape but with the row factor replaced by k_c and only the strict lower triangle.
+    For any c > j, let s = 2^k be the first binary bit where c and j differ; c then lies in the lower half of
+    some 2s-aligned block and j in the upper half of the same block, so take the reference point
+    r = gamma[last row of the column block]:
+        exp(gamma_c - gamma_j) = exp(gamma_c - r) * exp(r - gamma_j)
+    gamma is monotonically non-increasing along tokens, so both factors are <= 1: no clamp, no overflow, and
+    the product is exact. s = 1, 2, 4, ..., C/2 covers every element of the lower triangle exactly once.
+    '''
+    B, H, N, C, Dk = q.shape
+    dev = q.device
+    attn = q.new_zeros(B, H, N, C, C)
+    coll = q.new_zeros(B, H, N, C, C)
+    s = 1
+    while s < C:
+        m = C // (2 * s)
+        q_blocks = q.view(B, H, N, C // s, s, Dk)
+        k_blocks = k.view(B, H, N, C // s, s, Dk)
+        g_blocks = g.view(B, H, N, C // s, s, Dk)
+        q_row = q_blocks[:, :, :, 1::2]                        # lower half [B,H,N,m,s,Dk]
+        k_row = k_blocks[:, :, :, 1::2]
+        g_row = g_blocks[:, :, :, 1::2]
+        k_col = k_blocks[:, :, :, 0::2]                        # upper half
+        g_col = g_blocks[:, :, :, 0::2]
+        r = g_col[..., -1:, :]                                 # last-row gamma of the column block
+        dr = (g_row - r).exp()                                 # <= 1
+        dc = (r - g_col).exp()                                 # <= 1
+        k_col_t = (k_col * dc).transpose(-1, -2)               # [B,H,N,m,Dk,s]
+        # row block = odd index (lower half), column block = the even index of the same pair (upper half)
+        ids = torch.arange(m, device=dev)
+        row_ids = 2 * ids + 1
+        col_ids = 2 * ids
+        av = attn.view(B, H, N, C // s, s, C // s, s)
+        cv = coll.view(B, H, N, C // s, s, C // s, s)
+        av[:, :, :, row_ids, :, col_ids, :] = ((q_row * dr) @ k_col_t).permute(3, 0, 1, 2, 4, 5)
+        cv[:, :, :, row_ids, :, col_ids, :] = ((k_row * dr) @ k_col_t).permute(3, 0, 1, 2, 4, 5)
+        del q_row, k_row, g_row, k_col, g_col, r, dr, dc, k_col_t, av, cv
+        del q_blocks, k_blocks, g_blocks
+        s *= 2
+    # diagonal A[c, c] = q_c . k_c (coll keeps a zero diagonal)
+    diag_qk = (q * k).sum(-1)                                  # [B,H,N,C]
+    return attn + torch.diag_embed(diag_qk), coll
+
+
+def _in_chunk_decay(q, k, g, backend="auto"):
+    '''Dispatch the in-chunk decay kernel between the Triton kernel and the pure-torch reference.
+
+    backend: "auto" (Triton when eligible), "triton" (force, raise if ineligible), "torch" (reference).
+    The Triton kernel is used only for fp32 CUDA inputs outside export and torch.compile tracing; the
+    custom autograd Function would otherwise break tracing / inductor fusion.
+    '''
+    if backend not in ("auto", "triton", "torch"):
+        raise ValueError(f"backend must be 'auto', 'triton' or 'torch', got {backend!r}")
+    exporting = is_exporting() or is_meta(q) or is_meta(k) or is_meta(g)
+    compiling = torch.compiler.is_compiling() if hasattr(torch, "compiler") else False
+    B, H, N, C, Dk = q.shape
+    eligible = (
+        backend != "torch"
+        and not exporting
+        and not compiling
+        and HAS_TRITON
+        and q.is_cuda and k.is_cuda and g.is_cuda
+        and q.dtype == torch.float32 and k.dtype == torch.float32 and g.dtype == torch.float32
+        and _launch_params(C, Dk) is not None
+    )
+    if backend == "triton" and not eligible:
+        raise RuntimeError(
+            "triton KDA in-chunk decay requires CUDA fp32 inputs, a Triton installation, "
+            "no export/compile tracing, and Dk <= 256"
+        )
+    if eligible:
+        return in_chunk_decay_triton(q, k, g)
+    return _in_chunk_decay_torch(q, k, g)
+
+
 @_disable_autocast
-def chunk_kimi_delta_rule(q, k, v, beta, g, S=None, chunk_size=None, tile_size=None):
+def chunk_kimi_delta_rule(q, k, v, beta, g, S=None, chunk_size=None, tile_size=None, backend="auto"):
     '''
     Chunk-wise parallel (training / prefill path), numerically equivalent to the recurrent version.
 
@@ -138,6 +224,8 @@ def chunk_kimi_delta_rule(q, k, v, beta, g, S=None, chunk_size=None, tile_size=N
     Args:
         chunk_size: None means derive it from L (64 / 128 / 256, see `_auto_chunk_size`).
         tile_size: width of the old two-level tiling, no longer used (kept for call compatibility).
+        backend: in-chunk decay kernel backend: "auto" (Triton on CUDA fp32 when eligible, pure torch
+            otherwise), "triton" or "torch".
     '''
     orig_dtype = q.dtype
     compute_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32
@@ -170,47 +258,8 @@ def chunk_kimi_delta_rule(q, k, v, beta, g, S=None, chunk_size=None, tile_size=N
     k_act = k * g.exp()                                       # ǩ = exp(γ)⊙k
     k_fwd = k * (g_last - g).exp()                            # K→ = exp(γ_L-γ)⊙k
 
-    # ---- in-chunk C×C decay kernel: binary splitting, pure matmul ---- #
-    # A[c, j] = Σ_d q_c·exp(γ_c - γ_j)·k_j (c >= j, including the diagonal),
-    # coll has the same shape but with the row factor replaced by k_c and only the strict lower triangle.
-    # For any c > j, let s = 2^k be the first binary bit where c and j differ; c then lies in the lower half of
-    # some 2s-aligned block and j in the upper half of the same block, so take the reference point r = γ[last row of the column block]:
-    #     exp(γ_c - γ_j) = exp(γ_c - r)·exp(r - γ_j)
-    # γ is monotonically non-increasing along tokens ⇒ γ_c <= r when c is after the column block and γ_j >= r when j is inside it,
-    # so both factors are <= 1: no clamp, no overflow, and the product is exact.
-    # s = 1, 2, 4, ..., C/2 covers every element of the lower triangle exactly once, with no per-element big kernel.
-    attn = q.new_zeros(B, H, N, C, C)
-    coll = q.new_zeros(B, H, N, C, C)
-    s = 1
-    while s < C:
-        m = C // (2 * s)
-        q_blocks = q.view(B, H, N, C // s, s, Dk)
-        k_blocks = k.view(B, H, N, C // s, s, Dk)
-        g_blocks = g.view(B, H, N, C // s, s, Dk)
-        q_row = q_blocks[:, :, :, 1::2]                        # lower half [B,H,N,m,s,Dk]
-        k_row = k_blocks[:, :, :, 1::2]
-        g_row = g_blocks[:, :, :, 1::2]
-        k_col = k_blocks[:, :, :, 0::2]                        # upper half
-        g_col = g_blocks[:, :, :, 0::2]
-        r = g_col[..., -1:, :]                                 # last-row γ of the column block
-        dr = (g_row - r).exp()                                 # ≤ 1
-        dc = (r - g_col).exp()                                 # ≤ 1
-        k_col_t = (k_col * dc).transpose(-1, -2)               # [B,H,N,m,Dk,s]
-        # row block = odd index (lower half), column block = the even index of the same pair (upper half); write them in pairs
-        ids = torch.arange(m, device=dev)
-        row_ids = 2 * ids + 1
-        col_ids = 2 * ids
-        av = attn.view(B, H, N, C // s, s, C // s, s)
-        cv = coll.view(B, H, N, C // s, s, C // s, s)
-        av[:, :, :, row_ids, :, col_ids, :] = ((q_row * dr) @ k_col_t).permute(3, 0, 1, 2, 4, 5)
-        cv[:, :, :, row_ids, :, col_ids, :] = ((k_row * dr) @ k_col_t).permute(3, 0, 1, 2, 4, 5)
-        del q_row, k_row, g_row, k_col, g_col, r, dr, dc, k_col_t, av, cv
-        del q_blocks, k_blocks, g_blocks
-        s *= 2
-
-    # diagonal A[c, c] = q_c·k_c (coll keeps a zero diagonal)
-    diag_qk = (q * k).sum(-1)                                  # [B,H,N,C]
-    attn = attn + torch.diag_embed(diag_qk)
+    # ---- in-chunk C×C decay kernel (Triton kernel on CUDA fp32, binary-split torch fallback) ---- #
+    attn, coll = _in_chunk_decay(q, k, g, backend)
 
     M = coll * beta.unsqueeze(-1)                             # multiply rows by β_c
     Lm = M + eye_c

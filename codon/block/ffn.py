@@ -1,7 +1,6 @@
 from codon import *
 from codon.block.mlp import MLP
-from codon.block.moe import MoEOutput, MoE
-from codon.exp.block.moe import ParallelMoE
+from codon.block.moe import MoEOutput, MoE, ParallelMoE
 
 
 class DenseFFN(BasicModel):
@@ -31,6 +30,7 @@ class MoEFFN(BasicModel):
         hidden_features: Optional[int] = None,
         dropout: float = 0.0,
         parallel_threshold: Optional[int] = 32,
+        ep_group=None,
     ):
         super().__init__()
         moe = MoE(
@@ -42,8 +42,8 @@ class MoEFFN(BasicModel):
             use_gate=use_gate,
             hidden_features=hidden_features,
         )
-        if parallel_threshold is not None and num_experts >= parallel_threshold:
-            self.moe = ParallelMoE.from_moe(moe)
+        if ep_group is not None or (parallel_threshold is not None and num_experts >= parallel_threshold):
+            self.moe = ParallelMoE.from_moe(moe, ep_group=ep_group)
         else:
             self.moe = moe
         self.dropout = nn.Dropout(dropout)
@@ -53,5 +53,3 @@ class MoEFFN(BasicModel):
         output: MoEOutput = self.moe(x)
         self.last_aux_loss = output.aux_loss
         return self.dropout(output.output)
-
-

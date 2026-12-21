@@ -127,14 +127,18 @@ class Stage:
     def build_stream(
         self, 
         data: Union[Iterable[Any], CodonDataset], 
-        eos_token_id: int
+        eos_token_id: int,
+        rank: int = 0,
+        world_size: int = 1,
     ) -> ChunkedTokenStream:
         return ChunkedTokenStream(
             data=data,
             chunk_len=self.chunk_len,
             batch_size=self.batch_size,
             seq_len=self.seq_len,
-            eos_token_id=eos_token_id
+            eos_token_id=eos_token_id,
+            rank=rank,
+            world_size=world_size,
         )
 
 @dataclass
@@ -257,10 +261,13 @@ class ContextTrainingPlanner:
 
 
 class StatefulPlanRunner(Stateful):
-    def __init__(self, plan: TrainingPlan, data: Any, eos_token_id: int):
+    def __init__(self, plan: TrainingPlan, data: Any, eos_token_id: int,
+                 rank: int = 0, world_size: int = 1):
         self.plan = plan
         self.data = data
         self.eos_token_id = eos_token_id
+        self.rank = int(rank)
+        self.world_size = max(1, int(world_size))
         
         self.current_stage_idx: int = 0
         self.step_within_stage: int = 0
@@ -270,7 +277,8 @@ class StatefulPlanRunner(Stateful):
 
     def _init_stage_stream(self, stage_idx: int):
         stage = self.plan.stages[stage_idx]
-        self._active_stream = stage.build_stream(self.data, self.eos_token_id)
+        self._active_stream = stage.build_stream(
+            self.data, self.eos_token_id, rank=self.rank, world_size=self.world_size)
         dataset_wrapper = self._active_stream.compose(seek=0)
         self._active_iterator = iter(dataset_wrapper)
 

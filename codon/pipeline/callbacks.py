@@ -14,7 +14,9 @@ copy). Both behaviours now live here:
 '''
 
 import os
+import shutil
 
+import torch
 from tqdm import tqdm
 
 from codon.pipeline.base import PipelinePhase
@@ -28,10 +30,16 @@ class ProgressBar(Callback):
     loss and learning rate. Subclasses add their own fields / totals.
     '''
 
-    def __init__(self, pipeline, desc: str = 'Training') -> None:
+    def __init__(self, pipeline, desc: str = 'Training', metric_refresh_steps: int = 10) -> None:
         self.pipeline = pipeline
         self.desc = desc
         self.pbar = None
+        # A device-side loss tensor is only materialised every
+        # `metric_refresh_steps` steps; in between the bar reuses the cached
+        # string so training is not serialised by a host sync every step.
+        self.metric_refresh_steps = max(1, int(metric_refresh_steps))
+        self._loss_str = ''
+        self._loss_synced_step = None
 
     # --------------------------------------------------------- subclass hooks
     def _total(self, pipeline) -> int:
@@ -42,6 +50,8 @@ class ProgressBar(Callback):
 
     # ------------------------------------------------------------------ hooks
     def on_train_start(self, pipeline):
+        self._loss_str = ''
+        self._loss_synced_step = None
         self.pbar = tqdm(
             total=self._total(pipeline),
             initial=pipeline.state.global_step,  # continue after resume
@@ -52,8 +62,20 @@ class ProgressBar(Callback):
     def on_step_end(self, pipeline, metrics):
         if self.pbar is None:
             return
+        loss = metrics.get('loss/train', 0.0)
+        step = pipeline.state.global_step
+        if isinstance(loss, torch.Tensor):
+            due = (self._loss_synced_step is None or
+                   step - self._loss_synced_step >= self.metric_refresh_steps)
+            if due:
+                self._loss_str = f"{float(loss.detach().reshape(()).item()):.4f}"
+                self._loss_synced_step = step
+            loss_str = self._loss_str
+        else:
+            loss_str = f"{loss:.4f}"
+            self._loss_str = loss_str
         postfix = {
-            'Loss': f"{metrics.get('loss/train', 0.0):.4f}",
+            'Loss': loss_str,
             'LR': f"{metrics.get('lr', 0.0):.2e}",
         }
         postfix.update(self._postfix(pipeline, metrics))
@@ -82,17 +104,20 @@ class AutoCheckpoint(Callback):
     rolling tags are always overwritten in place.
     '''
 
-    def __init__(self, pipeline, directory: str, every_steps: int, keep_last: int = 3) -> None:
+    def __init__(self, pipeline, directory: str, every_steps: int, keep_last: int = 3,
+                 stream_shards: bool = False) -> None:
         self.pipeline = pipeline
         self.dir = directory
         self.every = every_steps
         self.keep = keep_last
+        self.stream_shards = stream_shards
         self._ckpts = []
         os.makedirs(directory, exist_ok=True)
 
     def _save(self, tag: str, wait: bool = True) -> None:
         path = self.pipeline.save_checkpoint(
-            os.path.join(self.dir, f'{tag}.pt'), wait=wait)
+            os.path.join(self.dir, f'{tag}.pt'), wait=wait,
+            stream_shards=self.stream_shards)
         tqdm.write(f'[*] Checkpoint saved to {path}')
         if tag in ('last', 'interrupted', 'emergency'):
             return
@@ -100,7 +125,10 @@ class AutoCheckpoint(Callback):
         while len(self._ckpts) > self.keep:
             victim = self._ckpts.pop(0)
             try:
-                os.remove(victim)
+                if os.path.isdir(victim):
+                    shutil.rmtree(victim)
+                else:
+                    os.remove(victim)
             except OSError:
                 pass
 
