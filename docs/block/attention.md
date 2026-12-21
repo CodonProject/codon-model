@@ -211,6 +211,12 @@ attention = MultiHeadAttention(
 )
 ```
 
+Under `torch.autocast` the per-head RMSNorm runs in fp32 and promotes Q/K back
+to fp32. `MultiHeadAttention` restores the autocast compute dtype (fp16/bf16)
+on Q/K/V after the norm, before attention and before writing the KV cache, so
+half-precision training stays on the fused half-precision SDPA kernels (and
+cuDNN's fused backend, see `docs/ops/attention.md`).
+
 ### Gating Mechanism
 
 Gating can improve model performance by dynamically scaling attention outputs:

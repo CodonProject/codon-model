@@ -580,23 +580,66 @@ def test_grpo_rollout_uses_one_batched_generate_call():
     assert all(r.response_ids == [9] for r in rollouts)
 
 
-def test_muon_step_size_cache_reuses_tensor(monkeypatch):
+def test_muon_lr_and_scale_caches_reuse_tensors(monkeypatch):
     from codon.optim.muon import Muon
     import codon.optim.muon as muon_mod
+    calls = []
     monkeypatch.setattr(muon_mod, 'muon_kernel_step',
-                        lambda **kwargs: None)
+                        lambda **kwargs: calls.append(kwargs))
     p1 = nn.Parameter(torch.randn(2, 4))
-    p2 = nn.Parameter(torch.randn(4, 4))
+    p2 = nn.Parameter(torch.randn(6, 4))
     opt = Muon([p1, p2], lr=1e-3, ns_steps=1)
     for p in (p1, p2):
         p.grad = torch.ones_like(p)
     opt.step()
+    # One reusable lr tensor per (dtype, device); the dimension scale is
+    # cached per matrix shape so shapes never refill each other.
+    assert list(opt._lr_cache) == [(torch.float32, torch.device('cpu'))]
+    assert len(opt._scale_cache) == 2
+    lr_tensor = calls[0]['lr']
+    scale_tensors = [c['scale'] for c in calls]
+    assert calls[1]['lr'] is lr_tensor
+    assert scale_tensors[0] is not scale_tensors[1]
+
+    calls.clear()
+    for p in (p1, p2):
+        p.grad = torch.ones_like(p)
+    opt.step()
+    assert calls[0]['lr'] is lr_tensor
+    assert calls[0]['scale'] is scale_tensors[0]
+    assert calls[1]['scale'] is scale_tensors[1]
+
+    # A scheduler-style lr change refills the single cached lr tensor.
+    calls.clear()
+    opt.param_groups[0]['lr'] = 5e-4
     p1.grad = torch.ones_like(p1)
     opt.step()
-    # cache holds one reusable tensor per (dtype, device)
-    assert list(opt._step_size_cache) == [(torch.float32, torch.device('cpu'))]
-    steps = len(opt._step_size_cache)
-    assert steps == 1
+    assert calls[0]['lr'] is lr_tensor
+    assert lr_tensor.item() == pytest.approx(5e-4)
+    assert calls[0]['scale'] is scale_tensors[0]
+
+
+def test_muon_kernel_weight_decay_is_fused(monkeypatch):
+    from codon.optim.muon import Muon
+    import codon.optim.muon as muon_mod
+    captured = {}
+
+    def fake_kernel(**kwargs):
+        captured.update(kwargs)
+        p_data, grad = kwargs['p_data'], kwargs['grad']
+        if kwargs['weight_decay'] != 0.0:
+            p_data.mul_(1.0 - kwargs['lr'] * kwargs['weight_decay'])
+        p_data.add_(grad * (kwargs['lr'] * kwargs['scale']), alpha=-1.0)
+
+    monkeypatch.setattr(muon_mod, 'muon_kernel_step', fake_kernel)
+    p = nn.Parameter(torch.ones(2, 2))
+    p.grad = torch.ones(2, 2)
+    opt = Muon([p], lr=0.1, momentum=0.0, nesterov=False, ns_steps=1,
+               weight_decay=0.5)
+    opt.step()
+    expected = 1.0 * (1.0 - 0.1 * 0.5) - 0.1 * 2.0 ** 0.5
+    assert p.detach().flatten()[0].item() == pytest.approx(expected)
+    assert captured['weight_decay'] == 0.5
 
 
 def test_gradient_checkpointing_recomputes_only_in_train():

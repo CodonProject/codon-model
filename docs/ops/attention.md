@@ -165,6 +165,21 @@ output = apply_attention(
    `matmul → softmax → matmul` path is only entered for `output_attentions=True`
    or on backend refusal. It materialises the full score matrix, so it costs
    much more memory (measured 677 MB vs 58 MB for bf16 `[2,8,2048,96]`).
+7. **cuDNN fused attention**: for CUDA fp16/bf16 queries with `head_dim <= 128`
+   (and a multiple of 8), compute capability >= 8 and `dropout < 1`,
+   `apply_attention` first tries SDPA inside
+   `torch.nn.attention.sdpa_kernel(SDPBackend.CUDNN_ATTENTION)`; if the kernel
+   rejects the call it retries with the default backend order before falling
+   back to the manual path. Other shapes/dtypes keep the default order.
+   `CODON_DISABLE_CUDNN_ATTENTION=1` disables this opt-in.
+   QK RMSNorm is an autocast fp32 op, so under `torch.autocast` it promotes
+   Q/K back to fp32; `MultiHeadAttention` casts Q/K/V to the autocast compute
+   dtype after the norm (before attention and before the KV-cache write) —
+   without that cast attention silently runs in fp32 and never reaches the
+   fused half-precision kernels. In an 8-layer MotifA1 (dim 768, bf16, seq
+   1024, 3-step profile) attention kernel time went from mem-efficient
+   fwd 9.12 ms + bwd 38.09 ms to cuDNN fwd 6.25 ms + bwd 16.48 ms. Laptop
+   clocks drift, so treat these as indicative.
 
 ---
 

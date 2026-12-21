@@ -1,7 +1,14 @@
 from codon import *
 from functools import lru_cache
+import os
 import weakref
 import torch.utils._pytree as _pytree
+
+try:
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+except Exception:  # pragma: no cover - older torch without the SDPA context manager
+    SDPBackend = None
+    sdpa_kernel = None
 
 
 @dataclass
@@ -43,6 +50,31 @@ def _probe_gqa_sdpa() -> bool:
 
 
 _SUPPORTS_GQA_SDPA = _probe_gqa_sdpa()
+
+# cuDNN's fused attention is the fastest SDPA backend for prefill on recent
+# GPUs (2-2.4x faster than the mem-efficient fallback on sm120, bf16,
+# seq >= 1024), but PyTorch's default priority tries mem-efficient first.
+# Opt in explicitly for shapes the cuDNN kernel supports; unsupported shapes
+# (head_dim > 128, fp32, older GPUs) keep the default backend order.
+_CUDNN_ATTENTION_OK = os.environ.get('CODON_DISABLE_CUDNN_ATTENTION', '') not in ('1', 'true', 'yes')
+
+
+def _cudnn_sdpa_eligible(query_states: torch.Tensor, dropout: float) -> bool:
+    '''Whether to try cuDNN fused attention for this SDPA call.'''
+    if not _CUDNN_ATTENTION_OK or sdpa_kernel is None or not query_states.is_cuda:
+        return False
+    if query_states.dtype not in (torch.float16, torch.bfloat16):
+        return False
+    head_dim = query_states.size(-1)
+    if head_dim > 128 or head_dim % 8 != 0:
+        return False
+    if dropout < 0.0 or dropout >= 1.0:
+        return False
+    try:
+        major, _ = torch.cuda.get_device_capability(query_states.device)
+    except Exception:
+        return False
+    return major >= 8
 
 
 def _is_tracing_or_compiling() -> bool:
@@ -235,7 +267,8 @@ def apply_attention(
         kwargs = {}
         if enable_gqa and _SUPPORTS_GQA_SDPA:
             kwargs['enable_gqa'] = True
-        try:
+
+        def _sdpa_call():
             if needs_explicit_mask:
                 attn_mask = attention_mask
                 if is_causal and tgt_len > 1:
@@ -243,7 +276,7 @@ def apply_attention(
                         tgt_len, src_len, query_states.dtype, query_states.device
                     )
                     attn_mask = causal if attn_mask is None else attn_mask + causal
-                output = F.scaled_dot_product_attention(
+                return F.scaled_dot_product_attention(
                     query_states,
                     key_states,
                     value_states,
@@ -252,18 +285,30 @@ def apply_attention(
                     dropout_p=dropout,
                     **kwargs,
                 )
+            # tgt_len == 1 (decode) needs no mask; pure prefill uses is_causal.
+            use_causal_flag = bool(is_causal) and tgt_len > 1 and src_len == tgt_len
+            return F.scaled_dot_product_attention(
+                query_states,
+                key_states,
+                value_states,
+                attn_mask=None,
+                is_causal=use_causal_flag,
+                dropout_p=dropout,
+                **kwargs,
+            )
+
+        try:
+            if _cudnn_sdpa_eligible(query_states, dropout):
+                try:
+                    with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+                        output = _sdpa_call()
+                except (RuntimeError, TypeError):
+                    # cuDNN has no kernel for this shape; keep the fast SDPA
+                    # path with the default backend order instead of dropping
+                    # to the hand-written attention below.
+                    output = _sdpa_call()
             else:
-                # tgt_len == 1 (decode) needs no mask; pure prefill uses is_causal.
-                use_causal_flag = bool(is_causal) and tgt_len > 1 and src_len == tgt_len
-                output = F.scaled_dot_product_attention(
-                    query_states,
-                    key_states,
-                    value_states,
-                    attn_mask=None,
-                    is_causal=use_causal_flag,
-                    dropout_p=dropout,
-                    **kwargs,
-                )
+                output = _sdpa_call()
             return AttentionOutput(output=output, attention_weights=None)
         except (RuntimeError, TypeError):
             pass

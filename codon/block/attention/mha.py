@@ -348,6 +348,26 @@ class MultiHeadAttention(BasicAttention):
             if position_emb is not None:
                 k = position_emb(k, start_pos=embedding_start, positions=embedding_pos)
 
+        # Under mixed-precision autocast the QK RMSNorm (an autocast fp32 op) promotes
+        # Q/K back to fp32; without restoring the compute dtype, attention runs in fp32
+        # and never reaches cuDNN's fused bf16/fp16 SDPA kernels. Cast Q/K/V (and the
+        # cached K/V) back to the autocast compute dtype for half-precision autocast.
+        try:
+            device_type = q.device.type
+            if torch.is_autocast_enabled(device_type):
+                compute_dtype = torch.get_autocast_dtype(device_type)
+            else:
+                compute_dtype = None
+        except Exception:
+            compute_dtype = None
+        if compute_dtype in (torch.float16, torch.bfloat16):
+            if q.dtype == torch.float32:
+                q = q.to(compute_dtype)
+            if k.dtype == torch.float32:
+                k = k.to(compute_dtype)
+            if v.dtype == torch.float32:
+                v = v.to(compute_dtype)
+
         if use_cache:
             k, v = past_key_value.update(k, v, dim=2)
             current_key_value = past_key_value

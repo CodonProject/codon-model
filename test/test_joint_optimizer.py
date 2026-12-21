@@ -38,11 +38,14 @@ from codon.pipeline.pretrain import (
 )
 
 
-def _muon_kernel_ref(p_data, grad, buf, step_size, momentum, nesterov, ns_steps):
+def _muon_kernel_ref(p_data, grad, buf, lr, scale, momentum, nesterov, ns_steps,
+                     weight_decay=0.0):
     '''Pure-Python copy of ``muon_kernel_step`` (CPU tests need no inductor).'''
     original_shape = grad.shape
     if len(original_shape) > 2:
         grad = grad.view(original_shape[0], -1)
+    if weight_decay != 0.0:
+        p_data.mul_(1.0 - lr * weight_decay)
     buf.mul_(momentum).add_(grad)
     g = grad.add(buf, alpha=momentum) if nesterov else buf
     M, N = g.shape
@@ -61,7 +64,7 @@ def _muon_kernel_ref(p_data, grad, buf, step_size, momentum, nesterov, ns_steps)
     g_orth = X.to(grad.dtype)
     if len(original_shape) > 2:
         g_orth = g_orth.view(original_shape)
-    p_data.add_(g_orth * step_size, alpha=-1.0)
+    p_data.add_(g_orth * (lr * scale), alpha=-1.0)
 
 
 @pytest.fixture(autouse=True)
@@ -291,6 +294,48 @@ class TestJointOptimizer(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             joint.replace_children({'adamw': wrapped['adamw']})
+
+    def test_state_is_live_child_view(self):
+        p1 = nn.Parameter(torch.randn(4, 4))
+        p2 = nn.Parameter(torch.randn(4))
+        joint = build_muon_adamw([('w', p1), ('n', p2)], lr=0.05)
+        self.assertEqual(len(joint.state), 0)
+        p1.grad = torch.randn_like(p1)
+        p2.grad = torch.randn_like(p2)
+        joint.step()
+        view = joint.state
+        self.assertEqual(len(view), 2)
+        self.assertIn(p1, view)
+        self.assertIn(p2, view)
+        # Looking up a Muon parameter must not insert an empty entry into the
+        # AdamW child's defaultdict state.
+        self.assertNotIn(p1, joint.child_optimizers['adamw'].state)
+        # The view is live: steps taken after it was created stay visible.
+        joint.step()
+        self.assertIs(
+            view[p1],
+            joint.child_optimizers['muon'].state[p1],
+        )
+        self.assertIs(
+            view[p2],
+            joint.child_optimizers['adamw'].state[p2],
+        )
+
+    def test_replace_children_keeps_order(self):
+        p1 = nn.Parameter(torch.randn(4, 4))
+        p2 = nn.Parameter(torch.randn(4))
+        joint = build_muon_adamw([('w', p1), ('n', p2)], lr=0.05)
+        order = list(joint.child_optimizers)
+        self.assertEqual([g['lr'] for g in joint.param_groups],
+                         [g['lr'] for opt in joint.child_optimizers.values()
+                          for g in opt.param_groups])
+        wrapped = {
+            name: ZeroRedundancyOptimizer(
+                opt, shard_mode='param' if name == 'muon' else 'element')
+            for name, opt in reversed(list(joint.child_optimizers.items()))
+        }
+        joint.replace_children(wrapped)
+        self.assertEqual(list(joint.child_optimizers), order)
 
 
 class _FakeTokenizer:

@@ -43,6 +43,43 @@ __all__ = ['JointOptimizer', 'build_muon_adamw']
 
 _STATE_MARKER = '__joint_optimizer__'
 _STATE_VERSION = 1
+_NOT_FOUND = object()
+
+
+class _ChildStateView(Mapping):
+    '''Read-only live mapping over the disjoint states of child optimizers.
+
+    Child optimizers keep state in ``defaultdict(dict)``; a plain ``ChainMap``
+    looks keys up with ``state[key]``, which invokes the first child's
+    ``__missing__`` for keys owned by a later child and pollutes its state with
+    empty entries.  This view uses non-mutating lookups instead.
+    '''
+
+    __slots__ = ('_maps',)
+
+    def __init__(self, children):
+        maps = []
+        for opt in children:
+            state = getattr(opt, 'state', None)
+            maps.append({} if state is None else state)
+        self._maps = tuple(maps)
+
+    def __getitem__(self, key):
+        for state in self._maps:
+            if isinstance(state, dict):
+                value = dict.get(state, key, _NOT_FOUND)
+            else:
+                value = state[key] if key in state else _NOT_FOUND
+            if value is not _NOT_FOUND:
+                return value
+        raise KeyError(key)
+
+    def __iter__(self):
+        for state in self._maps:
+            yield from state
+
+    def __len__(self):
+        return sum(len(state) for state in self._maps)
 
 
 def _validate_children(
@@ -129,9 +166,13 @@ class JointOptimizer(BasicOptimizer):
         finally:
             self._allow_add_group = False
         self.defaults = defaults
+        self._refresh_param_groups()
+
+    def _refresh_param_groups(self) -> None:
+        '''Rebuild the flattened group view after a child's groups were replaced.'''
         self.param_groups = [
             group
-            for opt in children.values()
+            for opt in self._optimizers.values()
             for group in opt.param_groups
         ]
 
@@ -160,21 +201,17 @@ class JointOptimizer(BasicOptimizer):
         if old_params != new_params:
             raise ValueError(
                 'JointOptimizer.replace_children must keep the same parameters')
-        self._optimizers = children
-        self.param_groups = [
-            group
-            for opt in children.values()
-            for group in opt.param_groups
-        ]
+        # Keep the original child order so the flattened param_groups (and thus
+        # the order in which child optimizers step) stays deterministic even if
+        # the caller passed the mapping in a different order.
+        self._optimizers = {name: children[name] for name in self._optimizers}
+        self._refresh_param_groups()
 
     # ------------------------------------------------------------------ state view
     @property
     def state(self):
-        '''Merged child states (read-only view rebuilt on access).'''
-        merged: Dict = {}
-        for opt in self._optimizers.values():
-            merged.update(getattr(opt, 'state', {}) or {})
-        return merged
+        '''Live read-through view over the child states (no per-access copy).'''
+        return _ChildStateView(self._optimizers.values())
 
     @state.setter
     def state(self, value):
@@ -255,21 +292,13 @@ class JointOptimizer(BasicOptimizer):
             self._optimizers[name].load_state_dict(_clone_state(child_state))
         # Child load_state_dict replaces each child's param_groups list; keep
         # the joint's flattened view pointing at the current group dicts.
-        self.param_groups = [
-            group
-            for opt in self._optimizers.values()
-            for group in opt.param_groups
-        ]
+        self._refresh_param_groups()
 
     def load_legacy_state_dict(self, adamw_state, muon_state) -> None:
         '''Restore a checkpoint saved as two separate optimizers (legacy layout).'''
         self._optimizers['adamw'].load_state_dict(_clone_state(adamw_state))
         self._optimizers['muon'].load_state_dict(_clone_state(muon_state))
-        self.param_groups = [
-            group
-            for opt in self._optimizers.values()
-            for group in opt.param_groups
-        ]
+        self._refresh_param_groups()
 
 
 def _default_excludes_muon(name: str, param: torch.Tensor) -> bool:

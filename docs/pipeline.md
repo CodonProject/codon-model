@@ -228,8 +228,10 @@ cfg = PretrainConfig(global_batch_tokens=32768, grad_accum_steps=4)  # 4 个微�
   首个内层迭代的 `new_lp.detach()` 兼作 `old_logprobs`（`num_iterations=1` 时不再额外
   跑一次 no-grad 前向）；GRPO/DPO 的 padding batch 先在 CPU 构造再整块搬运，指标归约合并为
   一次同步。
-- **优化器微优化**：`build_adamw` 的 CUDA 非融合回退优先 `foreach=True`；`Muon` 按
-  `(dtype, device)` 复用 0-dim `step_size` 张量，数值变化时才 `fill_`。
+- **优化器微优化**：`build_adamw` 的 CUDA 非融合回退优先 `foreach=True`；`Muon` 把
+  学习率与维度 scale 拆成两个 0-dim 张量传入编译内核（`_lr_cache` 按
+  `(dtype, device)` 每步最多 `fill_` 一次，`_scale_cache` 按矩阵形状常驻），
+  `weight_decay` 也并入同一个编译内核，不同形状的参数不再互相触发 `fill_`。
 
 ### 联合优化器（Muon + AdamW）
 
@@ -240,12 +242,15 @@ cfg = PretrainConfig(global_batch_tokens=32768, grad_accum_steps=4)  # 4 个微�
 - `JointOptimizer({'adamw': adamw_opt, 'muon': muon_opt})`：子优化器名字与参数集合必须
   互不重叠，名字必须非空且为 `Optimizer` 子类；`step()` 依次调用各子优化器（closure
   只求值一次），`zero_grad()` / `sync_from_params()` 转发到所有子优化器；
-  `state` 是子优化器状态的合并只读视图；`state_dict()` 形如
+  `state` 是子优化器状态的实时只读视图（`_ChildStateView`，不再每次访问重建合并
+  dict，也不会像 `ChainMap` 那样在 `defaultdict` 上为别的子优化器的参数插入空条目）；
+  `state_dict()` 形如
   `{'__joint_optimizer__': 1, 'optimizers': {name: child_state, ...}, 'kinds': {...}}`。
   `load_state_dict` 校验标记、子优化器名字与类型，并**克隆**状态张量（避免与源 dict
   共享 momentum buffer），加载后重建扁平的 `param_groups`。
   `replace_children()` 用于给子优化器换壳（例如套 ZeRO wrapper），要求名字与管理的
-  参数集合（含未分片全量参数）保持不变。
+  参数集合（含未分片全量参数）保持不变，并保持原有子优化器顺序（扁平
+  `param_groups` 与 `step()` 顺序不变）。
 - `build_muon_adamw(named_params, *, lr=3e-4, betas=(0.9, 0.95), eps=1e-8,
   weight_decay=0.1, fused=None, muon_lr=None, muon_lr_multiplier=1.0,
   muon_momentum=0.95, muon_nesterov=True, muon_ns_steps=5, muon_weight_decay=0.0,
@@ -360,6 +365,12 @@ fp32 码表约 22.8 GiB——旧默认（整表 gather 到 rank0 内存）会直
   `Mismatch dtype ... Cannot dispatch to fused implementation` 警告并恢复融合内核；
   `MultiHeadAttention` 的逐头 QK-norm 改用 `NativeRMSNorm`（`nn.RMSNorm` + 同一 cast，
   保持 `weight` 参数名，旧 checkpoint 可直接加载）。
+- `MultiHeadAttention` 在 QK-norm（autocast 下被提升为 fp32）之后把 Q/K/V 恢复为
+  autocast 计算 dtype（fp16/bf16）再进行 attention 与 KV cache 更新，避免半精度训练
+  实际以 fp32 做 attention。`codon.ops.attention.apply_attention` 对受支持的 CUDA
+  fp16/bf16 形状（`head_dim <= 128` 且为 8 的倍数、compute capability ≥ 8、
+  `dropout < 1`）显式尝试 `SDPBackend.CUDNN_ATTENTION` 融合内核，不支持时回退默认后端
+  顺序；可用 `CODON_DISABLE_CUDNN_ATTENTION=1` 关闭该 opt-in。
 
 ### RL 管线（DPO / GRPO）
 

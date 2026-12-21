@@ -4,7 +4,8 @@ from .base import BasicOptimizer
 
 @torch.compile(fullgraph=True, dynamic=True)
 def muon_kernel_step(
-    p_data, grad, buf, step_size, momentum, nesterov, ns_steps
+    p_data, grad, buf, lr, scale, momentum, nesterov, ns_steps,
+    weight_decay=0.0,
 ):
     '''
     Core kernel step for Muon optimizer.
@@ -15,17 +16,25 @@ def muon_kernel_step(
         p_data: Parameter tensor to be updated in-place.
         grad: Gradient tensor for the parameter.
         buf: Momentum buffer tensor.
+        lr: 0-dim tensor holding the learning rate. Kept as a tensor so
+            torch.compile does not specialize the graph on the scalar value.
+        scale: 0-dim tensor holding max(rows, cols) ** 0.5. Cached per matrix
+            shape by ``Muon`` so changing the learning rate never refills it.
         momentum: Momentum coefficient.
         nesterov: Whether to use Nesterov momentum.
         ns_steps: Number of Newton-Schulz iterations.
-        step_size: 0-dim tensor holding lr * dimension scale. Kept as a tensor so
-            torch.compile does not specialize the graph on the scalar value.
+        weight_decay: Decoupled weight decay coefficient.
     '''
     original_shape = grad.shape
-    
+
     if len(original_shape) > 2:
         grad = grad.view(original_shape[0], -1)
-    
+
+    # Decoupled weight decay (Loshchilov & Hutter), applied before the update
+    # and folded into the compiled graph so it costs no extra launch.
+    if weight_decay != 0.0:
+        p_data.mul_(1.0 - lr * weight_decay)
+
     buf.mul_(momentum).add_(grad)
     g = grad.add(buf, alpha=momentum) if nesterov else buf
 
@@ -51,12 +60,11 @@ def muon_kernel_step(
     
     if len(original_shape) > 2:
         g_orth = g_orth.view(original_shape)
-        
-    # Apply the update. `step_size` is a 0-dim tensor so the compiled graph does
-    # not specialize on the scalar value (a plain python float would make every
-    # learning-rate change and every distinct matrix size recompile the graph).
-    update = g_orth * step_size
-    p_data.add_(update, alpha=-1.0)
+
+    # Apply the update. `lr` and `scale` are 0-dim tensors so the compiled graph
+    # does not specialize on the scalar value (a plain python float would make
+    # every learning-rate change and every distinct matrix size recompile it).
+    p_data.add_(g_orth * (lr * scale), alpha=-1.0)
 
 
 class Muon(BasicOptimizer):
@@ -97,9 +105,34 @@ class Muon(BasicOptimizer):
 
         defaults = dict(lr=lr, momentum=momentum, nesterov=nesterov, ns_steps=ns_steps, weight_decay=weight_decay)
         super().__init__(params, defaults)
-        # One reusable 0-dim tensor per (dtype, device) so a constant learning
-        # rate does not allocate a new device tensor for every parameter/step.
-        self._step_size_cache = {}
+        # Reusable 0-dim device tensors. The learning rate changes every step
+        # (scheduler), so it gets one cached tensor per (dtype, device) that is
+        # refilled at most once per step; the dimension scale is constant per
+        # matrix shape and gets its own cache entry, which also stops shapes
+        # with different dimensions from refilling each other every step.
+        self._lr_cache = {}
+        self._scale_cache = {}
+
+    def _lr_tensor(self, lr, dtype, device):
+        key = (dtype, device)
+        cached = self._lr_cache.get(key)
+        if cached is None:
+            tensor = torch.tensor(lr, dtype=dtype, device=device)
+            self._lr_cache[key] = (tensor, lr)
+            return tensor
+        tensor, prev = cached
+        if prev != lr:
+            tensor.fill_(lr)
+            self._lr_cache[key] = (tensor, lr)
+        return tensor
+
+    def _scale_tensor(self, scale, dtype, device):
+        key = (dtype, device, scale)
+        tensor = self._scale_cache.get(key)
+        if tensor is None:
+            tensor = torch.tensor(scale, dtype=dtype, device=device)
+            self._scale_cache[key] = tensor
+        return tensor
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -134,13 +167,6 @@ class Muon(BasicOptimizer):
                 if len(grad.shape) < 2:
                     raise ValueError('Muon only supports 2D/4D weights.')
 
-                # Decoupled weight decay (Loshchilov & Hutter), applied to the
-                # parameter before the orthogonalized update so it is independent
-                # of the Newton-Schulz step size. Kept outside the compiled kernel
-                # to preserve a single dynamic graph.
-                if weight_decay != 0.0:
-                    p.data.mul_(1.0 - lr * weight_decay)
-
                 state = self.state[p]
                 
                 if 'momentum_buffer' not in state:
@@ -148,28 +174,21 @@ class Muon(BasicOptimizer):
                     state['momentum_buffer'] = torch.zeros(flat_shape, dtype=grad.dtype, device=grad.device)
                 
                 buf = state['momentum_buffer']
-                
+
                 scale = max(grad.shape[0], grad.shape[1] if len(grad.shape) > 1 else 1) ** 0.5
-                value = lr * scale
-                key = (grad.dtype, grad.device)
-                cached = self._step_size_cache.get(key)
-                if cached is None:
-                    step_size = torch.tensor(value, dtype=grad.dtype, device=grad.device)
-                    self._step_size_cache[key] = (step_size, value)
-                else:
-                    step_size, prev = cached
-                    if prev != value:
-                        step_size.fill_(value)
-                        self._step_size_cache[key] = (step_size, value)
-                
+                lr_tensor = self._lr_tensor(lr, grad.dtype, grad.device)
+                scale_tensor = self._scale_tensor(scale, grad.dtype, grad.device)
+
                 muon_kernel_step(
                     p_data=p.data,
                     grad=grad,
                     buf=buf,
-                    step_size=step_size,
+                    lr=lr_tensor,
+                    scale=scale_tensor,
                     momentum=momentum,
                     nesterov=nesterov,
                     ns_steps=ns_steps,
+                    weight_decay=weight_decay,
                 )
                 
         return loss
