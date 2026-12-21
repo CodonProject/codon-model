@@ -97,6 +97,9 @@ class Muon(BasicOptimizer):
 
         defaults = dict(lr=lr, momentum=momentum, nesterov=nesterov, ns_steps=ns_steps, weight_decay=weight_decay)
         super().__init__(params, defaults)
+        # One reusable 0-dim tensor per (dtype, device) so a constant learning
+        # rate does not allocate a new device tensor for every parameter/step.
+        self._step_size_cache = {}
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -147,7 +150,17 @@ class Muon(BasicOptimizer):
                 buf = state['momentum_buffer']
                 
                 scale = max(grad.shape[0], grad.shape[1] if len(grad.shape) > 1 else 1) ** 0.5
-                step_size = torch.tensor(lr * scale, dtype=grad.dtype, device=grad.device)
+                value = lr * scale
+                key = (grad.dtype, grad.device)
+                cached = self._step_size_cache.get(key)
+                if cached is None:
+                    step_size = torch.tensor(value, dtype=grad.dtype, device=grad.device)
+                    self._step_size_cache[key] = (step_size, value)
+                else:
+                    step_size, prev = cached
+                    if prev != value:
+                        step_size.fill_(value)
+                        self._step_size_cache[key] = (step_size, value)
                 
                 muon_kernel_step(
                     p_data=p.data,

@@ -1,5 +1,18 @@
 from codon import *
+from functools import lru_cache
 from .tensor_utils import prepare_input_tensor
+
+
+@lru_cache(maxsize=16)
+def _lab_constants(device: torch.device, dtype: torch.dtype):
+    '''Cached sRGB->XYZ matrix and D65 white point (read-only constants).'''
+    M = torch.tensor([
+        [0.4124564, 0.3575761, 0.1804375],
+        [0.2126729, 0.7151522, 0.0721750],
+        [0.0193339, 0.1191920, 0.9503041]
+    ], device=device, dtype=dtype)
+    xyz_ref = torch.tensor([0.95047, 1.00000, 1.08883], device=device)
+    return M, xyz_ref
 
 def rgb_to_gray(img_tensor: torch.Tensor, device: str = 'cpu') -> torch.Tensor:
     '''
@@ -35,16 +48,11 @@ def rgb_to_lab(img_tensor: torch.Tensor, device: str = 'cpu') -> torch.Tensor:
     mask = img_tensor > 0.04045
     rgb_lin = torch.where(mask, ((img_tensor + 0.055) / 1.055) ** 2.4, img_tensor / 12.92)
 
-    M = torch.tensor([
-        [0.4124564, 0.3575761, 0.1804375],
-        [0.2126729, 0.7151522, 0.0721750],
-        [0.0193339, 0.1191920, 0.9503041]
-    ], device=img_tensor.device, dtype=img_tensor.dtype)
+    M, xyz_ref = _lab_constants(img_tensor.device, img_tensor.dtype)
 
     rgb_perm = rgb_lin.permute(0, 2, 3, 1)
     xyz = torch.matmul(rgb_perm, M.T)
 
-    xyz_ref = torch.tensor([0.95047, 1.00000, 1.08883], device=img_tensor.device)
     xyz_normalized = xyz / xyz_ref
 
     delta = 6.0 / 29.0

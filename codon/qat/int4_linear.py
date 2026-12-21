@@ -27,6 +27,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from codon.base import BasicModel
+from codon.ops.meta import is_meta
 
 from .int4 import (
     _apply_int4_scale,
@@ -51,6 +52,21 @@ _INT4_MIN_OUT_FEATURES = 256
 # Frozen small-M floor: the int4 path has 2-3 launches (unpack + GEMM + dequantisation),
 # and for small M it costs more than a single bf16 GEMM (measured crossover near 1024 rows).
 _INT4_FROZEN_MIN_ROWS = 1024
+
+
+def _qat_cache_disabled() -> bool:
+    '''Caches must not be consulted while tracing/compiling (stale Python state).'''
+    return (torch.compiler.is_compiling() or torch.jit.is_tracing()
+            or torch.onnx.is_in_onnx_export())
+
+
+def _tensor_sig(t: torch.Tensor):
+    '''Identity/version signature used to invalidate weight caches.'''
+    return (id(t), t._version, t.device, t.dtype, t.data_ptr())
+
+
+def _cache_enabled_for(*tensors) -> bool:
+    return not _qat_cache_disabled() and not any(is_meta(t) for t in tensors)
 
 
 def int4_fast_path_enabled(in_features: int, out_features: int) -> bool:
@@ -146,6 +162,39 @@ class _Int4MatmulFrozen(torch.autograd.Function):
         return grad_x, None, None, None
 
 
+class _Int4MatmulCached(torch.autograd.Function):
+    '''Same as `_Int4Matmul`, but takes pre-quantised packed weights from the layer cache.'''
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, save_int4: bool,
+                group_size: int, w4: torch.Tensor, sw: torch.Tensor):
+        in_features = weight.shape[1]
+        x2 = x.reshape(-1, in_features)
+        xq, sx = quantize_per_token(x2)
+        out = int4_gemm(xq, w4, sx, sw, group_size=group_size)
+        if save_int4:
+            ctx.save_for_backward(xq, sx, w4, sw)
+        else:
+            ctx.save_for_backward(x2, weight)
+        ctx.save_int4 = bool(save_int4)
+        ctx.group_size = group_size
+        return out.to(x.dtype).reshape(*x.shape[:-1], weight.shape[0])
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        if ctx.save_int4:
+            xq, sx, w4, sw = ctx.saved_tensors
+            x2 = dequantize(xq, sx, dtype=torch.bfloat16)
+            weight = _dequant_weight(w4, sw, x2.dtype, ctx.group_size)
+        else:
+            x2, weight = ctx.saved_tensors
+        dy = grad_output.reshape(-1, grad_output.shape[-1]).to(weight.dtype)
+        grad_weight = dy.transpose(0, 1) @ x2.to(weight.dtype)
+        grad_x = dy @ weight
+        return (grad_x.reshape(*grad_output.shape[:-1], weight.shape[1]),
+                grad_weight, None, None, None, None)
+
+
 class _Int4MatmulPair(torch.autograd.Function):
     '''
     W4A8 forward for `[gate; up] = x @ cat([Wg, Wu]).T` plus STE backward.
@@ -226,6 +275,48 @@ class _Int4MatmulPairFrozen(torch.autograd.Function):
         return grad_x.reshape(*grad_gate.shape[:-1], weight.shape[1]), None, None, None, None
 
 
+class _Int4MatmulPairCached(torch.autograd.Function):
+    '''Pair GEMM variant with pre-quantised packed weights from the fused cache.'''
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, gate_weight: torch.Tensor, up_weight: torch.Tensor,
+                save_int4: bool, group_size: int, packed: torch.Tensor, scale: torch.Tensor):
+        in_features = gate_weight.shape[1]
+        n_gate = gate_weight.shape[0]
+        x2 = x.reshape(-1, in_features)
+        xq, sx = quantize_per_token(x2)
+        out = int4_gemm(xq, packed, sx, scale, group_size=group_size)
+        if save_int4:
+            ctx.save_for_backward(xq, sx, packed, scale)
+        else:
+            ctx.save_for_backward(x2, gate_weight, up_weight)
+        ctx.save_int4 = bool(save_int4)
+        ctx.n_gate = int(n_gate)
+        ctx.group_size = group_size
+        gate, up = out.to(x.dtype).reshape(*x.shape[:-1], 2 * n_gate).chunk(2, dim=-1)
+        return gate, up
+
+    @staticmethod
+    def backward(ctx, grad_gate: torch.Tensor, grad_up: torch.Tensor):
+        if ctx.save_int4:
+            xq, sx, packed, scale = ctx.saved_tensors
+            x2 = dequantize(xq, sx, dtype=torch.bfloat16)
+            weights = _dequant_weight(packed, scale, torch.bfloat16, ctx.group_size)
+            n_gate = ctx.n_gate
+            gate_weight, up_weight = weights[:n_gate], weights[n_gate:]
+        else:
+            x2, gate_weight, up_weight = ctx.saved_tensors
+        dtype = gate_weight.dtype
+        x_t = x2.to(dtype)
+        dg = grad_gate.reshape(-1, grad_gate.shape[-1]).to(dtype)
+        du = grad_up.reshape(-1, grad_up.shape[-1]).to(dtype)
+        grad_x = dg @ gate_weight + du @ up_weight
+        grad_gate_weight = dg.transpose(0, 1) @ x_t
+        grad_up_weight = du.transpose(0, 1) @ x_t
+        return (grad_x.reshape(*grad_gate.shape[:-1], x2.shape[1]),
+                grad_gate_weight, grad_up_weight, None, None, None, None)
+
+
 class Int4Linear(BasicModel):
     '''
     W4A8 quantized linear layer with STE backward.
@@ -271,9 +362,26 @@ class Int4Linear(BasicModel):
         else:
             self.register_parameter('bias', None)
         self._frozen = False
+        self._wq_cache = None
+        self._fused_cache = None
         self.register_buffer('weight_u4', None, persistent=False)
         self.register_buffer('weight_scale', None, persistent=False)
         self.reset_parameters()
+
+    def _get_quantized_weight(self):
+        '''Packed int4 weight + scale, reused while the master weight is unchanged.'''
+        if not _cache_enabled_for(self.weight):
+            return quantize_weight_int4(self.weight, group_size=self.group_size)
+        key = (_tensor_sig(self.weight), self.group_size)
+        cache = self._wq_cache
+        if cache is not None and cache[0] == key:
+            return cache[1], cache[2]
+        # Keep cached packed weights free of the quantisation autograd graph
+        # (gradients flow through the `weight` input of the custom Function).
+        with torch.no_grad():
+            w4, sw = quantize_weight_int4(self.weight, group_size=self.group_size)
+        self._wq_cache = (key, w4, sw)
+        return w4, sw
 
     def reset_parameters(self):
         '''Same initialisation as `nn.Linear`.'''
@@ -292,8 +400,10 @@ class Int4Linear(BasicModel):
                 out = _Int4MatmulFrozen.apply(hidden_states, self.weight_u4,
                                               self.weight_scale, self.group_size)
         elif self.force_int4 or int4_fast_path_enabled(self.in_features, self.out_features):
-            out = _Int4Matmul.apply(hidden_states, self.weight,
-                                    self.save_int4_activations, self.group_size)
+            w4, sw = self._get_quantized_weight()
+            out = _Int4MatmulCached.apply(hidden_states, self.weight,
+                                          self.save_int4_activations, self.group_size,
+                                          w4, sw)
         else:
             out = F.linear(hidden_states, self.weight, None)
         if self.bias is not None:
@@ -312,6 +422,8 @@ class Int4Linear(BasicModel):
         self.weight_u4 = packed
         self.weight_scale = scale
         self._frozen = True
+        self._wq_cache = None
+        self._fused_cache = None
         return self
 
     @torch.no_grad()
@@ -320,6 +432,8 @@ class Int4Linear(BasicModel):
         self.weight_u4 = None
         self.weight_scale = None
         self._frozen = False
+        self._wq_cache = None
+        self._fused_cache = None
         return self
 
     @classmethod
@@ -394,23 +508,58 @@ def fused_gate_up_int4(gate_proj: 'Int4Linear', up_proj: 'Int4Linear',
         (gate, up), both shaped `[..., out_features]`.
     '''
     rows = x.numel() // x.shape[-1]
+    cache_enabled = _cache_enabled_for(x, gate_proj.weight, up_proj.weight)
+    cache = getattr(gate_proj, '_fused_cache', None) if cache_enabled else None
     grouped_fallback = (gate_proj._frozen and up_proj._frozen
                         and not (gate_proj.force_int4 or up_proj.force_int4)
                         and rows < _INT4_FROZEN_MIN_ROWS)
     if grouped_fallback:
-        weight = torch.cat([gate_proj.weight.detach(), up_proj.weight.detach()], dim=0)
+        key = (('bf16', id(up_proj), _tensor_sig(gate_proj.weight),
+                _tensor_sig(up_proj.weight)) if cache_enabled else None)
+        if cache is not None and cache[0] == key:
+            weight = cache[1]
+        else:
+            weight = torch.cat([gate_proj.weight.detach(), up_proj.weight.detach()], dim=0)
+            if cache_enabled:
+                gate_proj._fused_cache = (key, weight)
         gate, up = F.linear(x, weight).chunk(2, dim=-1)
     elif gate_proj._frozen and up_proj._frozen:
-        packed = torch.cat([gate_proj.weight_u4, up_proj.weight_u4], dim=0)
-        scale = torch.cat([gate_proj.weight_scale, up_proj.weight_scale], dim=0)
+        cache_enabled = cache_enabled and _cache_enabled_for(
+            gate_proj.weight_u4, up_proj.weight_u4,
+            gate_proj.weight_scale, up_proj.weight_scale)
+        cache = getattr(gate_proj, '_fused_cache', None) if cache_enabled else None
+        key = (('frozen_i4', id(up_proj), _tensor_sig(gate_proj.weight_u4),
+                _tensor_sig(gate_proj.weight_scale), _tensor_sig(up_proj.weight_u4),
+                _tensor_sig(up_proj.weight_scale), gate_proj.group_size)
+               if cache_enabled else None)
+        if cache is not None and cache[0] == key:
+            packed, scale = cache[1], cache[2]
+        else:
+            packed = torch.cat([gate_proj.weight_u4, up_proj.weight_u4], dim=0)
+            scale = torch.cat([gate_proj.weight_scale, up_proj.weight_scale], dim=0)
+            if cache_enabled:
+                gate_proj._fused_cache = (key, packed, scale)
         gate, up = _Int4MatmulPairFrozen.apply(x, packed, scale,
                                                gate_proj.out_features,
                                                gate_proj.group_size)
     else:
-        gate, up = _Int4MatmulPair.apply(
+        key = (('train_i4', id(up_proj), _tensor_sig(gate_proj.weight),
+                _tensor_sig(up_proj.weight), gate_proj.group_size, up_proj.group_size,
+                bool(gate_proj.save_int4_activations or up_proj.save_int4_activations))
+               if cache_enabled else None)
+        if cache is not None and cache[0] == key:
+            packed, scale = cache[1], cache[2]
+        else:
+            pg, sg = gate_proj._get_quantized_weight()
+            pu, su = up_proj._get_quantized_weight()
+            packed = torch.cat([pg, pu], dim=0)
+            scale = torch.cat([sg, su], dim=0)
+            if cache_enabled:
+                gate_proj._fused_cache = (key, packed, scale)
+        gate, up = _Int4MatmulPairCached.apply(
             x, gate_proj.weight, up_proj.weight,
             gate_proj.save_int4_activations or up_proj.save_int4_activations,
-            gate_proj.group_size,
+            gate_proj.group_size, packed, scale,
         )
     if gate_proj.bias is not None:
         gate = gate + gate_proj.bias.to(gate.dtype)

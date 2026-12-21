@@ -90,8 +90,9 @@ class AutoCheckpoint(Callback):
         self._ckpts = []
         os.makedirs(directory, exist_ok=True)
 
-    def _save(self, tag: str) -> None:
-        path = self.pipeline.save_checkpoint(os.path.join(self.dir, f'{tag}.pt'))
+    def _save(self, tag: str, wait: bool = True) -> None:
+        path = self.pipeline.save_checkpoint(
+            os.path.join(self.dir, f'{tag}.pt'), wait=wait)
         tqdm.write(f'[*] Checkpoint saved to {path}')
         if tag in ('last', 'interrupted', 'emergency'):
             return
@@ -105,7 +106,10 @@ class AutoCheckpoint(Callback):
 
     def on_step_end(self, pipeline, metrics):
         if self.every and pipeline.state.global_step % self.every == 0:
-            self._save('last')
+            # periodic rolling checkpoint is written in the background so the
+            # training loop is not stalled by torch.save; final/interrupted
+            # saves below stay synchronous.
+            self._save('last', wait=False)
 
     def on_interrupt(self, pipeline):
         self._save('interrupted')

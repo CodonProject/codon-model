@@ -123,11 +123,16 @@ class DiagnosticsMixin:
     
     @property
     def grad_norm(self) -> float:
-        total_norm = 0.0
-        for p in self.parameters():
-            if p.requires_grad and p.grad is not None:
-                total_norm += p.grad.data.norm(2).item() ** 2
-        return total_norm ** 0.5
+        # Gather per-parameter norms on-device and perform a single host sync
+        # (the previous implementation called .item() once per parameter).
+        norms = [
+            torch.linalg.vector_norm(p.grad.detach(), 2, dtype=torch.float32)
+            for p in self.parameters()
+            if p.requires_grad and p.grad is not None
+        ]
+        if not norms:
+            return 0.0
+        return torch.stack(norms).pow(2).sum().sqrt().item()
     
     @property
     def has_grad(self) -> bool:

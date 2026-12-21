@@ -17,11 +17,12 @@ import torch
 import torch.nn as nn
 
 from codon.block.norm import RMSNorm
+from codon.loss.cross_entropy import chunked_cross_entropy
 from codon.motif.motif_a1 import MotifA1
 from codon.optim import RowSparseAdam
 from codon.pipeline.base import (
-    BasicPipeline, forward_accepted_kwargs, move_to_device, slice_batch_value,
-    split_chunk_slices,
+    BasicPipeline, _BatchPrefetcher, forward_accepted_kwargs, move_to_device,
+    resolve_compile_mode, slice_batch_value, split_chunk_slices,
 )
 from codon.pipeline.pretrain import PretrainConfig, PretrainPipeline
 from codon.pipeline.rl.utils import build_lm_optimizers
@@ -450,3 +451,187 @@ def test_evaluate_failure_restores_training_phase():
                        eval_every_epochs=1, eval_dataset=data)
     assert pipe.state.phase == PipelinePhase.TRAINING
 
+
+# ---------------------------------------------------------------------------
+# 本轮高效训练优化：异步 checkpoint / 数据预取 / compile auto / chunked CE
+# ---------------------------------------------------------------------------
+
+class _PayloadPipe(BasicPipeline):
+    def __init__(self, device='cpu'):
+        super().__init__(device=device)
+        self.value = torch.arange(4.0)
+
+    def train_step(self, batch):
+        return {}
+
+    def state_payload(self):
+        return {'value': self.value}
+
+    def load_state_payload(self, payload):
+        self.value = payload['value']
+
+
+def test_async_checkpoint_writes_snapshot_and_waits(tmp_path):
+    pipe = _PayloadPipe()
+    path = str(tmp_path / 'ckpt.pt')
+    pipe.save_checkpoint(path, wait=False)
+    # Mutating the live tensors right after the call must not affect the snapshot.
+    pipe.value.fill_(99.0)
+    pipe.wait_checkpoint()
+    payload = torch.load(path, weights_only=False)
+    assert torch.equal(payload['payload']['value'], torch.arange(4.0))
+
+
+def test_async_checkpoint_error_surfaces_on_wait(tmp_path, monkeypatch):
+    pipe = _PayloadPipe()
+
+    def boom(*args, **kwargs):
+        raise RuntimeError('disk full')
+
+    monkeypatch.setattr(pipe, '_write_checkpoint', boom)
+    pipe.save_checkpoint(str(tmp_path / 'x.pt'), wait=False)
+    with pytest.raises(RuntimeError, match='disk full'):
+        pipe.wait_checkpoint()
+
+
+def test_batch_prefetcher_yields_in_order():
+    batches = [[torch.full((2,), float(i))] for i in range(5)]
+    prefetcher = _BatchPrefetcher(iter(batches), max_prefetch=2)
+    got = [batch[0][0].item() for batch in prefetcher]
+    prefetcher.close()
+    assert got == [0.0, 1.0, 2.0, 3.0, 4.0]
+
+
+def test_batch_prefetcher_propagates_errors():
+    def bad_stream():
+        yield [torch.zeros(1)]
+        raise ValueError('data boom')
+
+    prefetcher = _BatchPrefetcher(bad_stream(), max_prefetch=1)
+    assert next(prefetcher)[0].item() == 0.0
+    with pytest.raises(ValueError, match='data boom'):
+        next(prefetcher)
+    prefetcher.close()
+
+
+def test_resolve_compile_mode_auto():
+    class HyperStackLike(nn.Module):
+        pass
+
+    class GQALike(nn.Module):
+        pass
+
+    pure = HyperStackLike()
+    assert resolve_compile_mode('auto', pure, torch.device('cuda')) == 'reduce-overhead'
+    with_gqa = HyperStackLike()
+    with_gqa.attn = GQALike()
+    assert resolve_compile_mode('auto', with_gqa, torch.device('cuda')) == 'default'
+    assert resolve_compile_mode('auto', pure, torch.device('cpu')) == 'default'
+    assert resolve_compile_mode('max-autotune', None, torch.device('cuda')) == 'max-autotune'
+
+
+def test_chunked_cross_entropy_matches_shifted_reference():
+    torch.manual_seed(0)
+    base = torch.randn(2, 7, 11)
+    labels = torch.randint(0, 11, (2, 7))
+    labels[:, :2] = -100
+
+    logits_chunk = base.clone().requires_grad_(True)
+    logits_ref = base.clone().requires_grad_(True)
+    got = chunked_cross_entropy(
+        logits_chunk, labels, ignore_index=-100, chunk_size=3, shift=True)
+    ref = torch.nn.functional.cross_entropy(
+        logits_ref[:, :-1, :].transpose(1, 2), labels[:, 1:], ignore_index=-100)
+    assert torch.allclose(got, ref, atol=1e-6)
+    got.backward()
+    ref.backward()
+    assert torch.allclose(logits_chunk.grad, logits_ref.grad, atol=1e-6)
+
+
+def test_grpo_rollout_uses_one_batched_generate_call():
+    from codon.pipeline.rl.grpo import GRPOPipeline
+    from codon.model.sampler import Sampler
+
+    class _FakeModel:
+        def __init__(self):
+            self.calls = []
+
+        def generate(self, input_ids, max_new_tokens, sampler, eos_token_id):
+            self.calls.append(tuple(input_ids.shape))
+            # append a fixed response: eos, token 5
+            resp = torch.tensor([[eos_token_id, 5]] * input_ids.shape[0])
+            return torch.cat([input_ids.cpu(), resp], dim=1)
+
+    class _FakeTok:
+        def decode(self, ids, skip_special_tokens=True):
+            return 'x'
+
+    pipe = object.__new__(GRPOPipeline)
+    from codon.pipeline.rl.grpo import GRPOConfig
+    pipe.config = GRPOConfig(group_size=4, max_prompt_tokens=8, max_new_tokens=4)
+    pipe.device = 'cpu'
+    pipe.eos_id = 9
+    pipe.tokenizer = _FakeTok()
+    pipe.model = _FakeModel()
+    pipe._build_prompt_ids = lambda prompt: [1, 2, 3]
+    rollouts = pipe._rollout_group('hi')
+    assert pipe.model.calls == [(4, 3)]
+    assert len(rollouts) == 4
+    assert all(r.response_ids == [9] for r in rollouts)
+
+
+def test_muon_step_size_cache_reuses_tensor(monkeypatch):
+    from codon.optim.muon import Muon
+    import codon.optim.muon as muon_mod
+    monkeypatch.setattr(muon_mod, 'muon_kernel_step',
+                        lambda **kwargs: None)
+    p1 = nn.Parameter(torch.randn(2, 4))
+    p2 = nn.Parameter(torch.randn(4, 4))
+    opt = Muon([p1, p2], lr=1e-3, ns_steps=1)
+    for p in (p1, p2):
+        p.grad = torch.ones_like(p)
+    opt.step()
+    p1.grad = torch.ones_like(p1)
+    opt.step()
+    # cache holds one reusable tensor per (dtype, device)
+    assert list(opt._step_size_cache) == [(torch.float32, torch.device('cpu'))]
+    steps = len(opt._step_size_cache)
+    assert steps == 1
+
+
+def test_gradient_checkpointing_recomputes_only_in_train():
+    '''set_checkpoint 传播到解码层：训练态走 torch.utils.checkpoint，eval/no_grad 走直算。'''
+    model = _tiny_model()
+    model.set_checkpoint(True)
+    decoders = [m for m in model.modules() if hasattr(m, '_forward_impl')
+                and m is not model]
+    assert decoders
+    assert all(m.gradient_checkpointing for m in decoders)
+    ids = torch.randint(1, VOCAB, (2, 8))
+
+    real = torch.utils.checkpoint.checkpoint
+    calls = []
+
+    def spy(fn, *args, **kwargs):
+        calls.append(1)
+        return real(fn, *args, **kwargs)
+
+    model.train()
+    with mock.patch('torch.utils.checkpoint.checkpoint', side_effect=spy):
+        out = model(input_ids=ids)
+    assert len(calls) == len(decoders)
+    out.logits.sum().backward()
+    assert any(p.grad is not None for p in model.parameters())
+
+    calls.clear()
+    model.eval()
+    with torch.no_grad(), mock.patch('torch.utils.checkpoint.checkpoint', side_effect=spy):
+        model(input_ids=ids)
+    assert calls == []
+
+    model.train()
+    model.set_checkpoint(False)
+    assert not any(m.gradient_checkpointing for m in decoders)
+    with mock.patch('torch.utils.checkpoint.checkpoint', side_effect=spy):
+        model(input_ids=ids)
+    assert calls == []

@@ -34,6 +34,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from codon.base import BasicModel
+from codon.ops.meta import is_meta
 
 from .int8 import (
     _MIN_K_ALIGN as _INT8_K_ALIGN,
@@ -61,6 +62,21 @@ _INT8_MIN_OUT_FEATURES = 256
 # int8 is 3-8x slower at M <= 512, 1.33x at M=1024, 2.0x at M=2048, 2.24x at M=4096;
 # the crossover is 1024 rows. `force_int8=True` bypasses the floor.
 _INT8_FROZEN_MIN_ROWS = 1024
+
+
+def _qat_cache_disabled() -> bool:
+    '''Caches must not be consulted while tracing/compiling (stale Python state).'''
+    return (torch.compiler.is_compiling() or torch.jit.is_tracing()
+            or torch.onnx.is_in_onnx_export())
+
+
+def _tensor_sig(t: torch.Tensor):
+    '''Identity/version signature used to invalidate weight caches.'''
+    return (id(t), t._version, t.device, t.dtype, t.data_ptr())
+
+
+def _cache_enabled_for(*tensors) -> bool:
+    return not _qat_cache_disabled() and not any(is_meta(t) for t in tensors)
 
 
 def int8_fast_path_enabled(in_features: int, out_features: int) -> bool:
@@ -131,6 +147,38 @@ class _Int8MatmulFrozen(torch.autograd.Function):
         return grad_x, None, None
 
 
+class _Int8MatmulCached(torch.autograd.Function):
+    '''Same as `_Int8Matmul`, but takes pre-quantised (per-channel) weights from the layer cache.'''
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, save_int8: bool,
+                wq: torch.Tensor, sw: torch.Tensor):
+        in_features = weight.shape[1]
+        x2 = x.reshape(-1, in_features)
+        xq, sx = quantize_per_token(x2)
+        out = int8_gemm(xq, wq, sx, sw)
+        if save_int8:
+            ctx.save_for_backward(xq, sx, wq, sw)
+        else:
+            ctx.save_for_backward(x2, weight)
+        ctx.save_int8 = bool(save_int8)
+        return out.to(x.dtype).reshape(*x.shape[:-1], weight.shape[0])
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        if ctx.save_int8:
+            xq, sx, wq, sw = ctx.saved_tensors
+            x2 = dequantize(xq, sx, dtype=torch.bfloat16)
+            weight = dequantize(wq, sw, dtype=torch.bfloat16)
+        else:
+            x2, weight = ctx.saved_tensors
+        dy = grad_output.reshape(-1, grad_output.shape[-1]).to(weight.dtype)
+        grad_weight = dy.transpose(0, 1) @ x2.to(weight.dtype)
+        grad_x = dy @ weight
+        return (grad_x.reshape(*grad_output.shape[:-1], weight.shape[1]),
+                grad_weight, None, None, None)
+
+
 class Int8Linear(BasicModel):
     '''
     W8A8 quantized linear layer with STE backward.
@@ -170,9 +218,28 @@ class Int8Linear(BasicModel):
             self.register_parameter('bias', None)
         self.last_scale_stats = {}
         self._frozen = False
+        self._wq_cache = None
+        self._fused_cache = None
         self.register_buffer('weight_i8', None, persistent=False)
         self.register_buffer('weight_scale', None, persistent=False)
         self.reset_parameters()
+
+    def _get_quantized_weight(self):
+        '''Per-channel quantised weight, reused while the master weight is unchanged.'''
+        if not _cache_enabled_for(self.weight):
+            return quantize_per_channel(self.weight)
+        key = (_tensor_sig(self.weight),)
+        cache = self._wq_cache
+        if cache is not None and cache[0] == key:
+            return cache[1], cache[2]
+        # Quantised weights are pure forward constants: never keep the autograd
+        # graph of the quantisation attached, or a cached tensor would pin an old
+        # graph and break the next backward pass. Gradients flow through the
+        # `weight` input of the custom Function instead.
+        with torch.no_grad():
+            wq, sw = quantize_per_channel(self.weight)
+        self._wq_cache = (key, wq, sw)
+        return wq, sw
 
     def reset_parameters(self):
         '''Same initialisation as `nn.Linear`.'''
@@ -192,7 +259,9 @@ class Int8Linear(BasicModel):
                 # Deployment path: weights are already int8 constants, so only the int8 GEMM applies.
                 out = _Int8MatmulFrozen.apply(hidden_states, self.weight_i8, self.weight_scale)
         elif self.force_int8 or int8_fast_path_enabled(self.in_features, self.out_features):
-            out = _Int8Matmul.apply(hidden_states, self.weight, self.save_int8_activations)
+            wq, sw = self._get_quantized_weight()
+            out = _Int8MatmulCached.apply(hidden_states, self.weight,
+                                          self.save_int8_activations, wq, sw)
         else:
             # Shape not worthwhile (or K unaligned): compute straight from the bf16 master weight, see `int8_fast_path_enabled`.
             out = F.linear(hidden_states, self.weight, None)
@@ -213,6 +282,8 @@ class Int8Linear(BasicModel):
         self.weight_i8 = q
         self.weight_scale = s
         self._frozen = True
+        self._wq_cache = None
+        self._fused_cache = None
         return self
 
     @torch.no_grad()
@@ -221,6 +292,8 @@ class Int8Linear(BasicModel):
         self.weight_i8 = None
         self.weight_scale = None
         self._frozen = False
+        self._wq_cache = None
+        self._fused_cache = None
         return self
 
     @classmethod
@@ -344,6 +417,47 @@ class _Int8MatmulPairFrozen(torch.autograd.Function):
         return grad_x.reshape(*grad_gate.shape[:-1], weight.shape[1]), None, None, None
 
 
+class _Int8MatmulPairCached(torch.autograd.Function):
+    '''Pair GEMM variant with pre-quantised concatenated weights from the fused cache.'''
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, gate_weight: torch.Tensor, up_weight: torch.Tensor,
+                save_int8: bool, wq: torch.Tensor, sw: torch.Tensor):
+        in_features = gate_weight.shape[1]
+        n_gate = gate_weight.shape[0]
+        x2 = x.reshape(-1, in_features)
+        xq, sx = quantize_per_token(x2)
+        out = int8_gemm(xq, wq, sx, sw)
+        if save_int8:
+            ctx.save_for_backward(xq, sx, wq, sw)
+        else:
+            ctx.save_for_backward(x2, gate_weight, up_weight)
+        ctx.save_int8 = bool(save_int8)
+        ctx.n_gate = int(n_gate)
+        gate, up = out.to(x.dtype).reshape(*x.shape[:-1], 2 * n_gate).chunk(2, dim=-1)
+        return gate, up
+
+    @staticmethod
+    def backward(ctx, grad_gate: torch.Tensor, grad_up: torch.Tensor):
+        if ctx.save_int8:
+            xq, sx, wq, sw = ctx.saved_tensors
+            x2 = dequantize(xq, sx, dtype=torch.bfloat16)
+            weights = dequantize(wq, sw, dtype=torch.bfloat16)
+            n_gate = ctx.n_gate
+            gate_weight, up_weight = weights[:n_gate], weights[n_gate:]
+        else:
+            x2, gate_weight, up_weight = ctx.saved_tensors
+        dtype = gate_weight.dtype
+        x_t = x2.to(dtype)
+        dg = grad_gate.reshape(-1, grad_gate.shape[-1]).to(dtype)
+        du = grad_up.reshape(-1, grad_up.shape[-1]).to(dtype)
+        grad_x = dg @ gate_weight + du @ up_weight
+        grad_gate_weight = dg.transpose(0, 1) @ x_t
+        grad_up_weight = du.transpose(0, 1) @ x_t
+        return (grad_x.reshape(*grad_gate.shape[:-1], x2.shape[1]),
+                grad_gate_weight, grad_up_weight, None, None, None)
+
+
 def int8_pair_enabled(gate_proj: 'Int8Linear', up_proj: 'Int8Linear',
                       rows: int = None) -> bool:
     '''
@@ -377,10 +491,19 @@ def fused_gate_up(gate_proj: 'Int8Linear', up_proj: 'Int8Linear', x: torch.Tenso
         (gate, up), both shaped `[..., out_features]`.
     '''
     rows = x.numel() // x.shape[-1]
+    cache_enabled = _cache_enabled_for(x, gate_proj.weight, up_proj.weight)
+    cache = getattr(gate_proj, '_fused_cache', None) if cache_enabled else None
     if (gate_proj._frozen and up_proj._frozen
             and not (gate_proj.force_int8 or up_proj.force_int8)
             and rows < _INT8_FROZEN_MIN_ROWS):
-        weight = torch.cat([gate_proj.weight.detach(), up_proj.weight.detach()], dim=0)
+        key = (('bf16', id(up_proj), _tensor_sig(gate_proj.weight),
+                _tensor_sig(up_proj.weight)) if cache_enabled else None)
+        if cache is not None and cache[0] == key:
+            weight = cache[1]
+        else:
+            weight = torch.cat([gate_proj.weight.detach(), up_proj.weight.detach()], dim=0)
+            if cache_enabled:
+                gate_proj._fused_cache = (key, weight)
         gate, up = F.linear(x, weight).chunk(2, dim=-1)
         if gate_proj.bias is not None:
             gate = gate + gate_proj.bias.to(gate.dtype)
@@ -388,14 +511,40 @@ def fused_gate_up(gate_proj: 'Int8Linear', up_proj: 'Int8Linear', x: torch.Tenso
             up = up + up_proj.bias.to(up.dtype)
         return gate, up
     if gate_proj._frozen and up_proj._frozen:
-        weight_i8 = torch.cat([gate_proj.weight_i8, up_proj.weight_i8], dim=0)
-        weight_scale = torch.cat([gate_proj.weight_scale, up_proj.weight_scale], dim=0)
+        cache_enabled = cache_enabled and _cache_enabled_for(
+            gate_proj.weight_i8, up_proj.weight_i8,
+            gate_proj.weight_scale, up_proj.weight_scale)
+        cache = getattr(gate_proj, '_fused_cache', None) if cache_enabled else None
+        key = (('frozen_i8', id(up_proj), _tensor_sig(gate_proj.weight_i8),
+                _tensor_sig(gate_proj.weight_scale), _tensor_sig(up_proj.weight_i8),
+                _tensor_sig(up_proj.weight_scale)) if cache_enabled else None)
+        if cache is not None and cache[0] == key:
+            weight_i8, weight_scale = cache[1], cache[2]
+        else:
+            weight_i8 = torch.cat([gate_proj.weight_i8, up_proj.weight_i8], dim=0)
+            weight_scale = torch.cat([gate_proj.weight_scale, up_proj.weight_scale], dim=0)
+            if cache_enabled:
+                gate_proj._fused_cache = (key, weight_i8, weight_scale)
         gate, up = _Int8MatmulPairFrozen.apply(x, weight_i8, weight_scale,
                                               gate_proj.out_features)
     else:
-        gate, up = _Int8MatmulPair.apply(
+        key = (('train_i8', id(up_proj), _tensor_sig(gate_proj.weight),
+                _tensor_sig(up_proj.weight),
+                bool(gate_proj.save_int8_activations or up_proj.save_int8_activations))
+               if cache_enabled else None)
+        if cache is not None and cache[0] == key:
+            wq, sw = cache[1], cache[2]
+        else:
+            wq_g, sw_g = gate_proj._get_quantized_weight()
+            wq_u, sw_u = up_proj._get_quantized_weight()
+            wq = torch.cat([wq_g, wq_u], dim=0)
+            sw = torch.cat([sw_g, sw_u], dim=0).reshape(-1, 1)
+            if cache_enabled:
+                gate_proj._fused_cache = (key, wq, sw)
+        gate, up = _Int8MatmulPairCached.apply(
             x, gate_proj.weight, up_proj.weight,
             gate_proj.save_int8_activations or up_proj.save_int8_activations,
+            wq, sw,
         )
     if gate_proj.bias is not None:
         gate = gate + gate_proj.bias.to(gate.dtype)

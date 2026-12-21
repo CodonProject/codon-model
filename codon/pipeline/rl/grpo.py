@@ -191,7 +191,7 @@ class GRPOPipeline(BasicPipeline):
         # --- Policy ---
         self.model = self.raw_model.to_device(str(self.device))
         if cfg.use_gradient_checkpointing:
-            self.model.gradient_checkpointing = True
+            self.model.set_checkpoint(True)
         if cfg.disable_dropout:
             self.model.eval()
 
@@ -215,7 +215,7 @@ class GRPOPipeline(BasicPipeline):
             else:
                 self.ref_model = copy.deepcopy(self.model)  # initial policy
             self.ref_model.eval()
-            self.ref_model.gradient_checkpointing = False  # no recompute needed under no_grad
+            self.ref_model.set_checkpoint(False)  # no recompute needed under no_grad
             for p in self.ref_model.parameters():
                 p.requires_grad_(False)
         else:
@@ -281,24 +281,26 @@ class GRPOPipeline(BasicPipeline):
 
     @torch.no_grad()
     def _rollout_group(self, prompt: Union[str, List[Message]]) -> List[Rollout]:
-        """Generate one group (G completions) for a single prompt."""
+        """Generate one group (G completions) for a single prompt in one batched call."""
         cfg = self.config
         prompt_ids = self._build_prompt_ids(prompt)
         P = len(prompt_ids)
         input_tensor = torch.tensor(
-            prompt_ids, dtype=torch.long, device=self.device,
-        ).unsqueeze(0)
+            [prompt_ids] * cfg.group_size, dtype=torch.long, device=self.device,
+        )
         sampler = Sampler(temperature=cfg.temperature)
 
+        # one batched generate instead of G sequential calls: the decode step is
+        # GPU-bound, so sharing the kernel launches across the group is nearly free.
+        generated = self.model.generate(
+            input_ids=input_tensor,
+            max_new_tokens=cfg.max_new_tokens,
+            sampler=sampler,
+            eos_token_id=self.eos_id,
+        )
         rollouts: List[Rollout] = []
-        for _ in range(cfg.group_size):
-            generated = self.model.generate(
-                input_ids=input_tensor,
-                max_new_tokens=cfg.max_new_tokens,
-                sampler=sampler,
-                eos_token_id=self.eos_id,
-            )
-            resp = generated[0, P:].tolist()
+        for row in range(cfg.group_size):
+            resp = generated[row, P:].tolist()
             truncated = True
             try:
                 eos_pos = resp.index(self.eos_id)
@@ -338,22 +340,18 @@ class GRPOPipeline(BasicPipeline):
         B = len(rollouts)
         T_max = max(len(r.prompt_ids) + len(r.response_ids) for r in rollouts)
 
-        input_ids = torch.full((B, T_max), self.pad_id, dtype=torch.long,
-                               device=self.device)
-        attention_mask = torch.zeros((B, T_max), dtype=torch.long,
-                                     device=self.device)
-        labels = torch.full((B, T_max), -100, dtype=torch.long,
-                            device=self.device)
-        truncated = torch.zeros(B, dtype=torch.bool, device=self.device)
+        # Build on CPU, then move the whole padded batch in one transfer.
+        input_ids = torch.full((B, T_max), self.pad_id, dtype=torch.long)
+        attention_mask = torch.zeros((B, T_max), dtype=torch.long)
+        labels = torch.full((B, T_max), -100, dtype=torch.long)
+        truncated = torch.zeros(B, dtype=torch.bool)
 
         for i, r in enumerate(rollouts):
             P, n = len(r.prompt_ids), len(r.response_ids)
             L = P + n
-            input_ids[i, :L] = torch.tensor(
-                r.prompt_ids + r.response_ids, device=self.device,
-            )
+            input_ids[i, :L] = torch.tensor(r.prompt_ids + r.response_ids, dtype=torch.long)
             attention_mask[i, :L] = 1
-            labels[i, P:L] = torch.tensor(r.response_ids, device=self.device)
+            labels[i, P:L] = torch.tensor(r.response_ids, dtype=torch.long)
             truncated[i] = r.truncated
 
         # Trainable mask in shifted space: labels[:, 1:] != -100
@@ -364,13 +362,14 @@ class GRPOPipeline(BasicPipeline):
         # Broadcast per-sequence advantage to token level
         adv_tok = adv_flat.to(self.device).unsqueeze(-1).expand_as(token_mask)
 
-        return {
-            'input_ids': input_ids,
-            'attention_mask': attention_mask,
-            'labels': labels,
-            'token_mask': token_mask,
+        out = {
+            'input_ids': input_ids.to(self.device),
+            'attention_mask': attention_mask.to(self.device),
+            'labels': labels.to(self.device),
+            'token_mask': token_mask.to(self.device),
             'advantages': adv_tok,
         }
+        return out
 
     # ------------------------------------------------------------------ #
     # Token logprobs — delegated to utils (thin adapter)
@@ -427,11 +426,15 @@ class GRPOPipeline(BasicPipeline):
             [r.reward for r in rollouts], dtype=torch.float32,
         ).view(num_groups, G)
 
+        reward_mean, reward_std, reward_max, reward_min = torch.stack([
+            group_rewards.mean(), group_rewards.std(),
+            group_rewards.max(), group_rewards.min(),
+        ]).tolist()
         reward_stats = {
-            'reward/mean': float(group_rewards.mean()),
-            'reward/std': float(group_rewards.std()),
-            'reward/max': float(group_rewards.max()),
-            'reward/min': float(group_rewards.min()),
+            'reward/mean': reward_mean,
+            'reward/std': reward_std,
+            'reward/max': reward_max,
+            'reward/min': reward_min,
             'response_len/mean': float(
                 sum(len(r.response_ids) for r in rollouts) / len(rollouts)
             ),
@@ -468,12 +471,11 @@ class GRPOPipeline(BasicPipeline):
             [r.advantage for r in kept_rollouts], dtype=torch.float32,
         )
 
-        # --- Phase 4: collate + no-grad old/ref logprobs ---
-        # old_logprobs come from a teacher-forced forward, not per-step sampler recording:
-        # same code path as the training forward -> ratio is exactly 1 when num_iterations=1
+        # --- Phase 4: collate + ref logprobs ---
+        # old_logprobs equal the first policy forward of this step (detached), so
+        # num_iterations=1 ratio is exactly 1 without a separate no-grad forward.
         bt = self._collate(kept_rollouts, adv_flat)
         with torch.no_grad():
-            old_lp = self._token_logprobs_of(self.model, bt)
             ref_lp = (
                 self.ref_logprobs(self.ref_model, bt)
                 if self.ref_model is not None else None
@@ -482,8 +484,11 @@ class GRPOPipeline(BasicPipeline):
         # --- Phase 5: inner iterations (KL-gated) ---
         it_metrics: List[Dict[str, float]] = []
         iterations_run = 0
+        old_lp = None
         for _ in range(cfg.num_iterations):
             new_lp = self._token_logprobs_of(self.model, bt)   # with grad
+            if old_lp is None:
+                old_lp = new_lp.detach()
 
             loss_out = self.loss(
                 policy_logprobs=new_lp,

@@ -1,5 +1,18 @@
 from codon import *
+from functools import lru_cache
 from .tensor_utils import prepare_input_tensor
+
+
+@lru_cache(maxsize=8)
+def _sobel_kernels(device: torch.device):
+    '''Cached 3x3 Sobel kernels (read-only constants) per device.'''
+    sobel_x = torch.tensor(
+        [[-1., 0., 1.], [-2., 0., 2.], [-1., 0., 1.]], device=device
+    ).view(1, 1, 3, 3)
+    sobel_y = torch.tensor(
+        [[-1., -2., -1.], [0., 0., 0.], [1., 2., 1.]], device=device
+    ).view(1, 1, 3, 3)
+    return sobel_x, sobel_y
 
 def get_gaussian_kernel_2d(kernel_size: int = 5, sigma: float = 1.0, device: str = 'cpu') -> torch.Tensor:
     '''
@@ -72,8 +85,7 @@ def compute_image_gradients(
         img_tensor = gaussian_blur_2d(img_tensor, sigma=blur_sigma, kernel_size=kernel_size)
 
     # 3. Sobel Convolution
-    sobel_x = torch.tensor([[-1., 0., 1.], [-2., 0., 2.], [-1., 0., 1.]], device=device).view(1, 1, 3, 3)
-    sobel_y = torch.tensor([[-1., -2., -1.], [0., 0., 0.], [1., 2., 1.]], device=device).view(1, 1, 3, 3)
+    sobel_x, sobel_y = _sobel_kernels(img_tensor.device)
 
     gx = F.conv2d(img_tensor, sobel_x, padding=1).squeeze(0).squeeze(0)
     gy = F.conv2d(img_tensor, sobel_y, padding=1).squeeze(0).squeeze(0)

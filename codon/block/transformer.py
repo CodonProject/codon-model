@@ -163,6 +163,38 @@ class _TransformerDecoder(BasicModel):
         Returns:
             TransformerDecoderOutput: Output object containing hidden states and other information.
         '''
+        if (getattr(self, 'gradient_checkpointing', False)
+                and torch.is_grad_enabled() and past_key_value is None):
+            return self.checkpoint(
+                self._forward_impl,
+                hidden_states,
+                attention_mask,
+                output_attentions,
+                position_emb,
+                embedding_start,
+                embedding_pos,
+                past_key_value,
+            )
+        return self._forward_impl(
+            hidden_states,
+            attention_mask,
+            output_attentions,
+            position_emb,
+            embedding_start,
+            embedding_pos,
+            past_key_value,
+        )
+
+    def _forward_impl(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor = None,
+        output_attentions: bool = False,
+        position_emb: BasicEmbedding = None,
+        embedding_start: Union[int, torch.Tensor] = 0,
+        embedding_pos: torch.Tensor = None,
+        past_key_value: Optional[BasicLayerCache] = None,
+    ) -> TransformerDecoderOutput:
         x = self.attn_norm(hidden_states)
 
         attention_output: AttentionOutput = self.attn(

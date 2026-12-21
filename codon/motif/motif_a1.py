@@ -46,6 +46,7 @@ class MotifA1(CausalLanguageModel):
         super().__init__()
         self.vocab_size = vocab_size
         self.model_dim = model_dim
+        self.gradient_checkpointing = bool(grad_checkpointing)
         self.grad_checkpointing = bool(grad_checkpointing)
         self.token_emb = nn.Embedding(vocab_size, model_dim)
         self.position_emb = RotaryEmbedding(model_dim // num_heads)
@@ -211,22 +212,16 @@ class MotifA1(CausalLanguageModel):
                     past_key_values[i] = build_cache(layer.attn)
                 layer_past = past_key_values[i]
             
-            if self.grad_checkpointing and self.training:
-                # Recompute the layer activations in backward to trade ~30%
-                # step time for a large drop in activation memory.
-                out = checkpoint(
-                    layer, x, mask, output_attentions, self.position_emb,
-                    start_pos, None, layer_past, use_reentrant=False,
-                )
-            else:
-                out = layer(
-                    hidden_states=x,
-                    attention_mask=mask,
-                    output_attentions=output_attentions,
-                    position_emb=self.position_emb,
-                    embedding_start=start_pos,
-                    past_key_value=layer_past,
-                )
+            # Layer-level checkpointing is handled by the decoder blocks
+            # themselves when gradient_checkpointing is enabled.
+            out = layer(
+                hidden_states=x,
+                attention_mask=mask,
+                output_attentions=output_attentions,
+                position_emb=self.position_emb,
+                embedding_start=start_pos,
+                past_key_value=layer_past,
+            )
             
             x = out.output
 

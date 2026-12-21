@@ -8,6 +8,8 @@ import tempfile
 import time
 import os
 import inspect
+import queue
+import threading
 
 from abc import abstractmethod
 from dataclasses import dataclass
@@ -34,21 +36,130 @@ MODEL_BATCH_KEYS: tuple = (
 MODEL_BATCH_ALIASES: Dict[str, str] = {'attention_mask': 'mask'}
 
 
-def move_to_device(value, device):
+def move_to_device(value, device, non_blocking: bool = False):
     '''Recursively move (possibly nested) tensors to the device.
 
     Multimodal ``images`` may be a flat list or one sub-list per batch row; flattening would lose
     batch ownership, so containers are rebuilt level by level instead of flattened.
+
+    ``non_blocking`` uses asynchronous H2D copies for CPU tensors; combine it with pinned
+    memory (see ``_BatchPrefetcher``) so the copy actually overlaps with compute.
     '''
     if isinstance(value, torch.Tensor):
+        if non_blocking and value.device.type == 'cpu':
+            return value.to(device, non_blocking=True)
         return value.to(device)
     if isinstance(value, list):
-        return [move_to_device(v, device) for v in value]
+        return [move_to_device(v, device, non_blocking) for v in value]
     if isinstance(value, tuple):
-        return tuple(move_to_device(v, device) for v in value)
+        return tuple(move_to_device(v, device, non_blocking) for v in value)
     if isinstance(value, dict):
-        return {k: move_to_device(v, device) for k, v in value.items()}
+        return {k: move_to_device(v, device, non_blocking) for k, v in value.items()}
     return value
+
+
+def pin_memory_value(value):
+    '''Recursively pin (page-lock) CPU tensors so later H2D copies can be asynchronous.'''
+    if isinstance(value, torch.Tensor):
+        if value.device.type == 'cpu' and not value.is_pinned():
+            try:
+                return value.pin_memory()
+            except (RuntimeError, TypeError):
+                return value
+        return value
+    if isinstance(value, list):
+        return [pin_memory_value(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(pin_memory_value(v) for v in value)
+    if isinstance(value, dict):
+        return {k: pin_memory_value(v) for k, v in value.items()}
+    return value
+
+
+class _BatchPrefetcher:
+    '''Background producer keeping up to ``max_prefetch`` batches ready ahead of the training loop.
+
+    Dataset / collation work (Python-heavy tokenization, image decoding, CPU transforms) runs in a
+    worker thread and overlaps with the GPU compute of the current step.  When ``pin_memory`` is on
+    CPU tensors are page-locked so the consumer can use non-blocking H2D copies.
+    '''
+
+    def __init__(self, batches, max_prefetch: int, pin_memory: bool = False):
+        self._iter = iter(batches)
+        self._queue: queue.Queue = queue.Queue(maxsize=max(1, int(max_prefetch)))
+        self._stop = threading.Event()
+        self._pin = pin_memory
+        self._thread = threading.Thread(
+            target=self._run, daemon=True, name='codon-data-prefetch')
+        self._thread.start()
+
+    def _put(self, item) -> bool:
+        while not self._stop.is_set():
+            try:
+                self._queue.put(item, timeout=0.05)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _run(self):
+        try:
+            while not self._stop.is_set():
+                try:
+                    batch = next(self._iter)
+                except StopIteration:
+                    break
+                if self._pin:
+                    batch = pin_memory_value(batch)
+                if not self._put((True, batch)):
+                    break
+        except BaseException as exc:  # surface dataset errors on the consumer thread
+            self._put((False, exc))
+        finally:
+            # sentinel distinguishes clean end-of-stream from a stored exception
+            self._put((False, None))
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        ok, item = self._queue.get()
+        if not ok:
+            if item is None:
+                raise StopIteration
+            raise item
+        return item
+
+    def close(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=2.0)
+
+
+def resolve_compile_mode(mode: str, model=None, device=None) -> str:
+    '''Resolve a ``compile_mode`` value; ``'auto'`` picks a safe mode for the model stack.
+
+    ``reduce-overhead`` uses CUDA Graphs and helps dispatch-bound stacks such as
+    ``HyperStack`` (~20k kernels/step).  On dense GQA stacks it can crash the CUDA
+    driver during attention backward, so ``'auto'`` only enables it for HyperStack
+    models on CUDA and keeps ``'default'`` everywhere else.
+    '''
+    if mode != 'auto':
+        return mode
+    if device is not None and getattr(device, 'type', str(device)) != 'cuda':
+        return 'default'
+    if model is None:
+        return 'default'
+    has_hyperstack = False
+    has_gqa = False
+    for module in model.modules():
+        name = type(module).__name__.lower()
+        if 'hyperstack' in name:
+            has_hyperstack = True
+        if 'gqa' in name:
+            has_gqa = True
+    if has_hyperstack and not has_gqa:
+        return 'reduce-overhead'
+    return 'default'
 
 
 def split_chunk_slices(size: int, chunks: int) -> List[slice]:
@@ -255,6 +366,8 @@ class BasicPipeline(SafecodeMixin):
             seed_everything(self.seed)
 
         self._setup_done = False
+        self._ckpt_thread: Optional[threading.Thread] = None
+        self._ckpt_error: Optional[BaseException] = None
 
     @property
     def name(self) -> str:
@@ -339,18 +452,23 @@ class BasicPipeline(SafecodeMixin):
             getattr(cb, 'stop_requested', False) for cb in self.callbacks
         )
 
-    # Checkpointing (atomic write)
+    # Checkpointing (atomic write; optional background serialisation)
 
-    def save_checkpoint(self, path: str) -> str:
-        payload = {
-            '__pipeline__': self.name,
-            '__version__': self.__pipeline_version__,
-            'state': self.state.__dict__.copy(),
-            'metrics': self.metrics.snapshot(),
-            'callbacks': {i: cb.state_dict() for i, cb in enumerate(self.callbacks)},
-            'payload': self.state_payload(),
-        }
-        # Atomic: write to temp then rename — never corrupt on crash mid-save
+    @staticmethod
+    def _cpu_snapshot(value):
+        '''Copy tensors to CPU memory for a background save so training can keep mutating the originals.'''
+        if isinstance(value, torch.Tensor):
+            return value.detach().to('cpu', copy=True)
+        if isinstance(value, dict):
+            return {k: BasicPipeline._cpu_snapshot(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [BasicPipeline._cpu_snapshot(v) for v in value]
+        if isinstance(value, tuple):
+            return tuple(BasicPipeline._cpu_snapshot(v) for v in value)
+        return value
+
+    def _write_checkpoint(self, payload, path: str) -> None:
+        '''Atomic write: temp file then rename — never corrupt on a crash mid-save.'''
         d = os.path.dirname(os.path.abspath(path))
         os.makedirs(d, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=d, suffix='.tmp')
@@ -359,12 +477,63 @@ class BasicPipeline(SafecodeMixin):
                 torch.save(payload, f)
             os.replace(tmp, path)
         except BaseException:
-            os.unlink(tmp)
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
             raise
         self._callback('on_checkpoint', path)
+
+    def wait_checkpoint(self) -> None:
+        '''Wait for an in-flight async checkpoint; re-raise any failure from the writer thread.'''
+        thread = self._ckpt_thread
+        if thread is not None:
+            thread.join()
+            self._ckpt_thread = None
+        err = self._ckpt_error
+        if err is not None:
+            self._ckpt_error = None
+            raise err
+
+    def save_checkpoint(self, path: str, wait: bool = True) -> str:
+        '''Save a checkpoint.
+
+        ``wait=True`` (default) writes synchronously and preserves the previous API.
+        ``wait=False`` snapshots the payload to CPU and serialises it in a background
+        thread so the training loop is not stalled by ``torch.save``; call
+        :meth:`wait_checkpoint` (or a subsequent synchronous save) to wait and collect
+        errors.  Only one background save runs at a time.
+        '''
+        self.wait_checkpoint()
+        payload = {
+            '__pipeline__': self.name,
+            '__version__': self.__pipeline_version__,
+            'state': self.state.__dict__.copy(),
+            'metrics': self.metrics.snapshot(),
+            'callbacks': {i: cb.state_dict() for i, cb in enumerate(self.callbacks)},
+            'payload': self.state_payload(),
+        }
+        if wait:
+            self._write_checkpoint(payload, path)
+            return path
+
+        # Snapshot on the calling thread (parameters/optimizer state are about to change).
+        snapshot = self._cpu_snapshot(payload)
+        self._ckpt_error = None
+
+        def _background_save():
+            try:
+                self._write_checkpoint(snapshot, path)
+            except BaseException as exc:
+                self._ckpt_error = exc
+
+        self._ckpt_thread = threading.Thread(
+            target=_background_save, daemon=True, name='codon-checkpoint')
+        self._ckpt_thread.start()
         return path
 
     def load_checkpoint(self, path: str, strict: bool = True) -> None:
+        self.wait_checkpoint()
         ckpt = torch.load(path, map_location=self.device, weights_only=False)
         if strict and ckpt.get('__pipeline__') != self.name:
             raise ValueError(
@@ -403,6 +572,7 @@ class BasicPipeline(SafecodeMixin):
         eval_every_epochs: Optional[int] = None,
         eval_dataset: Optional[List[Any]] = None,
         resume_from: Optional[str] = None,
+        prefetch_batches: int = 0,
     ) -> Dict[str, float]:
         '''
         Run the full training loop.
@@ -415,6 +585,9 @@ class BasicPipeline(SafecodeMixin):
             use_amp: Enable torch autocast.
             eval_every_epochs: Run evaluate() + on_evaluate every N epochs.
             resume_from: Checkpoint path to restore before training.
+            prefetch_batches: If > 0, batches are produced by a background thread with
+                this queue depth (pinned CPU tensors on CUDA) to overlap data work
+                with training.  0 keeps the synchronous in-line loop.
 
         Gradient accumulation and clipping belong to the pipeline's train_step
         (e.g. PretrainConfig / SFTConfig own the clip norm); the base loop runs
@@ -449,24 +622,35 @@ class BasicPipeline(SafecodeMixin):
                 data = next(epoch_iter)
 
                 batches = (batch_fn(data) if batch_fn else iter(data))
+                prefetcher = None
+                if prefetch_batches and prefetch_batches > 0:
+                    prefetcher = _BatchPrefetcher(
+                        batches, prefetch_batches,
+                        pin_memory=(self.device.type == 'cuda'),
+                    )
+                    batches = prefetcher
                 step_in_epoch = 0
 
-                for batch in batches:
-                    if steps_per_epoch is not None and step_in_epoch >= steps_per_epoch:
-                        break
+                try:
+                    for batch in batches:
+                        if steps_per_epoch is not None and step_in_epoch >= steps_per_epoch:
+                            break
 
-                    # --- One optimization iteration ---
-                    with amp_ctx:
-                        step_metrics = self.train_step(batch)
-                    # Subclass handles its own backward/step; base only tracks
-                    self.log(step_metrics)
-                    self.state.advance_step()
-                    step_in_epoch += 1
-                    self._callback('on_step_end', step_metrics)
+                        # --- One optimization iteration ---
+                        with amp_ctx:
+                            step_metrics = self.train_step(batch)
+                        # Subclass handles its own backward/step; base only tracks
+                        self.log(step_metrics)
+                        self.state.advance_step()
+                        step_in_epoch += 1
+                        self._callback('on_step_end', step_metrics)
 
-                    if self._should_stop():
-                        stop = True
-                        break
+                        if self._should_stop():
+                            stop = True
+                            break
+                finally:
+                    if prefetcher is not None:
+                        prefetcher.close()
 
                 self.state.epoch += 1
                 self._callback('on_epoch_end')
@@ -499,8 +683,13 @@ class BasicPipeline(SafecodeMixin):
 
         finally:
             self.state.elapsed = time.time() - self.state.start_time
-            self._callback('on_train_end')
-            self.teardown()
+            try:
+                self.wait_checkpoint()
+            finally:
+                try:
+                    self._callback('on_train_end')
+                finally:
+                    self.teardown()
 
         return self.metrics.snapshot()
 

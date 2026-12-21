@@ -53,4 +53,12 @@ def build_adamw(
             except (RuntimeError, ValueError, AssertionError, TypeError):
                 if fused:
                     raise
+    # Non-fused fallback: prefer the multi-tensor foreach loop (fewer kernel
+    # launches than the per-parameter single-tensor loop) when on CUDA; keep
+    # fused=False in the defaults so callers can still inspect the backend.
+    if _all_on_cuda(params):
+        try:
+            return torch.optim.AdamW(params, fused=False, foreach=True, **kwargs)
+        except (RuntimeError, ValueError, AssertionError, TypeError):
+            pass
     return torch.optim.AdamW(params, fused=False, **kwargs)

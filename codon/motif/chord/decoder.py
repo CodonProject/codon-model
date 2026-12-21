@@ -192,6 +192,40 @@ class HybridDecoder(BasicModel):
         past_key_value: Optional[BasicLayerCache] = None,
         value_residual_state: Optional[ValueResidualState] = None,
     ) -> DecoderOutput:
+        if past_key_value is None:
+            return self.checkpoint(
+                self._forward_impl,
+                hidden_states,
+                attention_mask,
+                output_attentions,
+                position_emb,
+                embedding_start,
+                embedding_pos,
+                past_key_value,
+                value_residual_state,
+            )
+        return self._forward_impl(
+            hidden_states,
+            attention_mask,
+            output_attentions,
+            position_emb,
+            embedding_start,
+            embedding_pos,
+            past_key_value,
+            value_residual_state,
+        )
+
+    def _forward_impl(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor = None,
+        output_attentions: bool = False,
+        position_emb: InterleavedRotaryEmbedding = None,
+        embedding_start: Union[int, torch.Tensor] = 0,
+        embedding_pos: torch.Tensor = None,
+        past_key_value: Optional[BasicLayerCache] = None,
+        value_residual_state: Optional[ValueResidualState] = None,
+    ) -> DecoderOutput:
         return self.inner(
             hidden_states=hidden_states,
             attention_mask=attention_mask,

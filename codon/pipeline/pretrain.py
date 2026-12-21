@@ -1,13 +1,15 @@
 from codon import *
 from codon.config import field, configclass
 from codon.pipeline.base import (
-    BasicPipeline, move_to_device, slice_batch_value, split_chunk_slices,
+    BasicPipeline, move_to_device, resolve_compile_mode,
+    slice_batch_value, split_chunk_slices,
 )
 from codon.pipeline.callback import Callback
 from codon.pipeline.callbacks import AutoCheckpoint, ProgressBar
 from codon.model.types.language import CausalLanguageModel, CausalLanguageModelOutput
 from codon.block.engram import Engram
 from codon.optim import build_adamw, Muon, RowSparseAdam
+from codon.loss.cross_entropy import chunked_cross_entropy
 from codon.utils.plan import ContextTrainingPlanner, StatefulPlanRunner, Stage, TrainingPlan
 
 import math
@@ -28,13 +30,23 @@ class PretrainConfig:
     # Use either this or compiled: compile_step covers more and compiles cheaper the first time
     # (2.8 s vs 14.9 s on an 8-layer MotifA1); measured fwd+bwd 1.23x / whole step 1.79x.
     compile_step: bool = field(default=False)
-    # torch.compile mode: 'default' | 'reduce-overhead' | 'max-autotune'.
+    # torch.compile mode: 'default' | 'reduce-overhead' | 'max-autotune' | 'auto'.
+    # 'auto' picks reduce-overhead for dispatch-bound HyperStack stacks on CUDA and
+    # keeps 'default' for dense GQA stacks (CUDA-graph autograd crash there).
     # 'reduce-overhead' amortises launch cost with CUDA Graphs and helps dispatch-bound stacks
     # (HyperStack: ~20k kernels per step) the most: 1.2x on 8-layer MotifA1,
     # 270->85 ms per step (3.2x) for 2 HyperStack blocks (340.9M) at L=512.
     # But combined with GQA flash-attn backward it crashes CUDA on this 8 GB machine (dense models),
     # so the default stays 'default'; callers opt in explicitly.
     compile_mode: str = field(default='default')
+    # Recompute each decoder layer in backward (activation memory vs ~20-30% step time).
+    gradient_checkpointing: bool = field(default=False)
+    # Token-chunked cross entropy (0 = plain F.cross_entropy). Reduces the peak
+    # [tokens, vocab] softmax/log-softmax allocation on large-vocabulary models.
+    ce_chunk_size: int = field(default=0)
+    # Background batch prefetch depth for the training loop (0 = disabled). CPU
+    # tensors are pinned and copied with non_blocking=True when available.
+    prefetch_batches: int = field(default=0)
 
     # ---- batch unpacking (for multimodal) ----
     # None = default text unpacking: batch -> ({'input_ids': inputs}, labels)
@@ -319,6 +331,8 @@ class PretrainPipeline(BasicPipeline):
     # ------------------------------------------------------------ setup
     def setup(self):
         self._model = self._model.to(self.device)
+        if getattr(self._config, 'gradient_checkpointing', False):
+            self._model.set_checkpoint(True)
 
         self._plan = self._build_plan()
         self._total_steps = self._plan.total_steps
@@ -511,13 +525,13 @@ class PretrainPipeline(BasicPipeline):
         return builder(batch)
 
     @staticmethod
-    def _to_device(value, device):
+    def _to_device(value, device, non_blocking: bool = False):
         '''Recursively move tensors in the kwargs to the device (see ``codon.pipeline.base.move_to_device``).
 
         Multimodal ``images`` may be a flat image list or one sub-list per batch row; flattening
         would lose batch ownership, so containers are rebuilt level by level instead of flattened.
         '''
-        return move_to_device(value, device)
+        return move_to_device(value, device, non_blocking=non_blocking)
 
     def _fwd_loss_bwd(self, model_kwargs, labels, loss_scale: float = 1.0):
         '''Forward + CE/aux loss + backward; the whole function is compiled when ``compile_step`` is on.
@@ -529,7 +543,13 @@ class PretrainPipeline(BasicPipeline):
         '''
         with torch.autocast(device_type=self.device.type, dtype=self._amp_dtype()):
             output: CausalLanguageModelOutput = self.model(**model_kwargs)
-            loss = F.cross_entropy(output.logits.view(-1, output.logits.size(-1)), labels.view(-1))
+            ce_chunk = int(getattr(self._config, 'ce_chunk_size', 0) or 0)
+            if ce_chunk > 0:
+                loss = chunked_cross_entropy(
+                    output.logits, labels, ignore_index=-100, chunk_size=ce_chunk)
+            else:
+                loss = F.cross_entropy(
+                    output.logits.view(-1, output.logits.size(-1)), labels.view(-1))
             if output.aux_loss is not None:
                 loss = loss + output.aux_loss
         (loss * loss_scale).backward()
@@ -539,9 +559,11 @@ class PretrainPipeline(BasicPipeline):
         '''Lazily built (compiled on the first ``train_step`` so setup does not wait).'''
         if getattr(self, '_step_fn', None) is None:
             if getattr(self._config, 'compile_step', False):
+                mode = resolve_compile_mode(
+                    getattr(self._config, 'compile_mode', 'default'),
+                    model=self._model, device=self.device)
                 self._step_fn = torch.compile(
-                    self._fwd_loss_bwd, dynamic=False,
-                    mode=getattr(self._config, 'compile_mode', 'default'))
+                    self._fwd_loss_bwd, dynamic=False, mode=mode)
             else:
                 self._step_fn = self._fwd_loss_bwd
         return self._step_fn
@@ -584,8 +606,12 @@ class PretrainPipeline(BasicPipeline):
     def train_step(self, batch):
         model_kwargs, labels = self._unpack_batch(batch)
         model_kwargs = self._add_document_ids(model_kwargs)
-        model_kwargs = {k: self._to_device(v, self.device) for k, v in model_kwargs.items()}
-        labels = labels.to(self.device)
+        non_blocking = self.device.type == 'cuda'
+        model_kwargs = {
+            k: self._to_device(v, self.device, non_blocking=non_blocking)
+            for k, v in model_kwargs.items()
+        }
+        labels = labels.to(self.device, non_blocking=non_blocking)
 
         for optimizer in self._optimizers.values():
             optimizer.zero_grad(set_to_none=True)
@@ -844,7 +870,7 @@ class PretrainPipeline(BasicPipeline):
             dist.broadcast(full, src=0)
             module.import_tables(full)
 
-    def save_checkpoint(self, path: str) -> str:
+    def save_checkpoint(self, path: str, wait: bool = True) -> str:
         '''Save a checkpoint; with sharding the filename gains ``.rank{rank}`` so ranks do not collide.
 
         The ``sharded_checkpoint`` path does no gather: each rank serialises its own
@@ -858,7 +884,7 @@ class PretrainPipeline(BasicPipeline):
                     path = f'{path}.rank{dist.get_rank()}.pt'
             except ImportError:
                 pass
-        return super().save_checkpoint(path)
+        return super().save_checkpoint(path, wait=wait)
 
     def load_checkpoint(self, path: str, strict: bool = True) -> None:
         super().load_checkpoint(path, strict=strict)
@@ -890,6 +916,7 @@ class PretrainPipeline(BasicPipeline):
         eval_every_epochs: Optional[int] = None,
         eval_dataset: Optional[List[Any]] = None,
         resume_from: Optional[str] = None,
+        prefetch_batches: Optional[int] = None,
     ) -> Dict[str, float]:
         # ---- internalised checkpointing: auto-load last.pt when resume_from is absent ----
         if resume_from is None:
@@ -902,6 +929,8 @@ class PretrainPipeline(BasicPipeline):
 
         if self._progress_cb is not None:
             self._progress_cb.num_epochs = num_epochs
+        if prefetch_batches is None:
+            prefetch_batches = int(getattr(self._config, 'prefetch_batches', 0) or 0)
 
         return super().train(
             dataset,
@@ -912,6 +941,7 @@ class PretrainPipeline(BasicPipeline):
             eval_every_epochs=eval_every_epochs,
             eval_dataset=eval_dataset,
             resume_from=resume_from,
+            prefetch_batches=prefetch_batches,
         )
 
     # ------------------------------------------------------------ safety save

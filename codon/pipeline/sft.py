@@ -1,13 +1,14 @@
 from codon import *
 from codon.config import field, configclass
 from codon.pipeline.base import (
-    BasicPipeline, move_to_device, select_model_kwargs,
+    BasicPipeline, move_to_device, resolve_compile_mode, select_model_kwargs,
     slice_batch_value, split_chunk_slices,
 )
 from codon.pipeline.callback import Callback
 from codon.pipeline.callbacks import AutoCheckpoint, ProgressBar
 from codon.model.types.language import CausalLanguageModel, CausalLanguageModelOutput
 from codon.optim import build_adamw
+from codon.loss.cross_entropy import chunked_cross_entropy
 from codon.utils.tokens import PackedTokenizer
 from codon.utils.media import modal_config
 
@@ -43,7 +44,13 @@ class SFTConfig:
     # Compile only "forward + shifted CE/aux loss + backward", the SFT twin of PretrainConfig.compile_step:
     # A1 8L, B=2, L=1024, bf16: 93.2 ms -> 54.6 ms/step (~1.7x), first compile ~3 s.
     compile_step: bool = field(default=False)
-    compile_mode: str = field(default='default')     # 'default' | 'reduce-overhead' | 'max-autotune'
+    compile_mode: str = field(default='default')     # 'default' | 'reduce-overhead' | 'max-autotune' | 'auto'
+    # Recompute decoder layers in backward (activation memory vs ~20-30% step time).
+    gradient_checkpointing: bool = field(default=False)
+    # Token-chunked shifted cross entropy (0 = single non-copy 3-D cross_entropy call).
+    ce_chunk_size: int = field(default=0)
+    # Background batch prefetch depth for the training loop (0 = disabled).
+    prefetch_batches: int = field(default=0)
 
     # ---- optimizer ----
     learning_rate: float = field(default=5e-5)
@@ -371,6 +378,8 @@ class SFTPipeline(BasicPipeline):
         if self._lora_active:
             self._assemble_lora()
         self._model = self._model.to(self.device)
+        if getattr(self._config, 'gradient_checkpointing', False):
+            self._model.set_checkpoint(True)
         # total steps = sum over stages of len(dataset) * epochs (needed to build the scheduler)
         self._total_steps = sum(len(s.dataset) * s.epochs for s in self._stages)
         self._build_optimizer_and_scheduler()
@@ -484,33 +493,43 @@ class SFTPipeline(BasicPipeline):
         '''
         with torch.autocast(device_type=self.device.type, dtype=self._amp_dtype()):
             output: CausalLanguageModelOutput = self.model(**model_kwargs)
-            # same as the reference script: cross-entropy after shifting
-            shift_logits = output.logits[:, :-1, :].reshape(-1, output.logits.size(-1))
-            shift_labels = labels[:, 1:].reshape(-1)
-            loss = F.cross_entropy(shift_logits, shift_labels)
+            ce_chunk = int(getattr(self._config, 'ce_chunk_size', 0) or 0)
+            if ce_chunk > 0:
+                loss = chunked_cross_entropy(
+                    output.logits, labels, ignore_index=-100,
+                    chunk_size=ce_chunk, shift=True)
+            else:
+                # Same as the reference script: cross-entropy after shifting.
+                # Passing the transposed 3-D view lets cross_entropy run over
+                # (N, C, d1) without copy-reshaping the whole [B*T, V] tensor.
+                loss = F.cross_entropy(
+                    output.logits[:, :-1, :].transpose(1, 2), labels[:, 1:])
             if output.aux_loss is not None:
                 loss = loss + self._aux_weight * output.aux_loss
-            (loss * loss_scale).backward()
+        (loss * loss_scale).backward()
         return loss
 
     def _get_step_fn(self):
         '''Lazily built (compiled on the first train_step so setup does not wait).'''
         if self._step_fn is None:
             if getattr(self._config, 'compile_step', False):
+                mode = resolve_compile_mode(
+                    getattr(self._config, 'compile_mode', 'default'),
+                    model=self._model, device=self.device)
                 self._step_fn = torch.compile(
-                    self._fwd_loss_bwd, dynamic=False,
-                    mode=getattr(self._config, 'compile_mode', 'default'))
+                    self._fwd_loss_bwd, dynamic=False, mode=mode)
             else:
                 self._step_fn = self._fwd_loss_bwd
         return self._step_fn
 
     def train_step(self, batch):
-        labels = batch['labels'].to(self.device)
+        non_blocking = self.device.type == 'cuda'
+        labels = batch['labels'].to(self.device, non_blocking=non_blocking)
 
         # multimodal batch fields (images / audios / *_patch_indices / attention_mask) pass through by forward signature;
         # text batches only yield input_ids (+ mask); custom models never see a TypeError from multimodal fields.
         model_kwargs = {
-            key: move_to_device(value, self.device)
+            key: move_to_device(value, self.device, non_blocking=non_blocking)
             for key, value in select_model_kwargs(self.model, batch).items()
         }
 
@@ -622,10 +641,13 @@ class SFTPipeline(BasicPipeline):
         eval_every_epochs: Optional[int] = None,
         eval_dataset: Optional[List[Any]] = None,
         resume_from: Optional[str] = None,
+        prefetch_batches: Optional[int] = None,
     ) -> Dict[str, float]:
         # without num_epochs, default to the sum of all stage epochs
         if num_epochs is None:
             num_epochs = sum(s.epochs for s in self._stages)
+        if prefetch_batches is None:
+            prefetch_batches = int(getattr(self._config, 'prefetch_batches', 0) or 0)
 
         # internalised checkpointing: auto-load last.pt when resume_from is absent
         if resume_from is None:
@@ -645,6 +667,7 @@ class SFTPipeline(BasicPipeline):
             eval_every_epochs=eval_every_epochs,
             eval_dataset=eval_dataset,
             resume_from=resume_from,
+            prefetch_batches=prefetch_batches,
         )
 
     def save_stage(self, stage: SFTStage) -> None:

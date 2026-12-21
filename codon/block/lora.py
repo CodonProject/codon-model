@@ -138,7 +138,7 @@ class BasicLoRA(BasicModel):
         Returns:
             torch.Tensor: Output tensor.
         '''
-        if self.gradient_checkpointing and self.training:
+        if self.gradient_checkpointing and torch.is_grad_enabled():
             if input_tensor.requires_grad:
                 return self.checkpoint(self._forward_impl, input_tensor)
             else:

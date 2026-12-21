@@ -191,6 +191,33 @@ cfg = PretrainConfig(global_batch_tokens=32768, grad_accum_steps=4)  # 4 个微�
 + `dev/_loss_report.py`，300 步真实训练）：修复后累积曲线与整批曲线的 max|Δloss|=0.002
 （bf16 噪声量级），未缩放的旧行为偏差 0.022（≈10×），见 `dev/_loss_out/report.md`。
 
+### 高效训练补充项
+
+- **梯度检查点**：`PretrainConfig.gradient_checkpointing` / `SFTConfig.gradient_checkpointing`
+  （默认 `False`）调用 `set_checkpoint(True)`，对解码器层做
+  `torch.utils.checkpoint(..., use_reentrant=False)` 重算；`eval()` 或参考模型分支不重算
+  （`set_checkpoint(False)`）。
+- **分块交叉熵**：`ce_chunk_size > 0` 走 `chunked_cross_entropy`（只保留 token 分块的
+  softmax 中间量，梯度照常回传）；默认 `0` 时 SFT 用
+  `F.cross_entropy(logits[:, :-1, :].transpose(1, 2), labels[:, 1:])` 的 3-D 视图，
+  避免把 `[B*T, V]` 整块复制。`fused_linear_cross_entropy` 也留给能拿到 projection 前
+  hidden 的模型。
+- **`compile_mode='auto'`**：CUDA 上且模型栈含 HyperStack、不含 GQA 类时选
+  `reduce-overhead`（CUDA Graphs 对 dispatch 受限深栈最有用），其余保持 `default`
+  （dense GQA 的 attention backward 在 CUDA Graph 下不稳）。
+- **数据预取**：`prefetch_batches`（Pretrain/SFT 的 `train()` 参数或
+  config 字段，>0 开启）用后台线程按该深度预取 batch；CUDA 下将 CPU batch 固定内存并
+  以 `non_blocking=True` 异步 H2D。默认 0 保持同步内联循环。
+- **异步 checkpoint**：`BasicPipeline.save_checkpoint(path, wait=False)` 先在调用线程做
+  CPU 快照，再由后台线程写文件；`wait_checkpoint()` 等待并抛出后台错误。`AutoCheckpoint`
+  的周期 `last.pt` 保存默认异步，`final` / `interrupted` / `emergency` 仍同步。
+- **RL 步内优化**：GRPO 一个组的 G 条 completion 合并为一次批量 `model.generate`；
+  首个内层迭代的 `new_lp.detach()` 兼作 `old_logprobs`（`num_iterations=1` 时不再额外
+  跑一次 no-grad 前向）；GRPO/DPO 的 padding batch 先在 CPU 构造再整块搬运，指标归约合并为
+  一次同步。
+- **优化器微优化**：`build_adamw` 的 CUDA 非融合回退优先 `foreach=True`；`Muon` 按
+  `(dtype, device)` 复用 0-dim `step_size` 张量，数值变化时才 `fill_`。
+
 ### 大表 checkpoint 自动分片
 
 `sharded_checkpoint=True` 时每个 rank 只写本 rank 持有的表分片（`<ckpt>.rank{rank}.pt`），
@@ -349,10 +376,12 @@ SFT 额外在每阶段 epoch 跑完时导出阶段权重。
   `train_step` 里自己管 `zero_grad()` 的时机。
 - 手动调用 `pipeline.setup()` 后再 `train()` 不会重复初始化（`setup()` 会置
   `_setup_done`），不会重建优化器、也不会重复注册进程退出兜底保存。
-- 全库覆盖现状：Pretrain 覆盖 `compiled` / `compile_step` / 融合 AdamW / Muon /
+- 全库覆盖现状：Pretrain 覆盖 `compiled` / `compile_step`（含 `compile_mode='auto'`）/
+  梯度检查点 / 分块交叉熵 / 融合 AdamW / Muon /
   Engram 稀疏表优化器 / 梯度累积 / 自动分片检查点；SFT 覆盖 `compile_step` / 融合
-  AdamW / LoRA + 冻结塔 / 梯度累积；DPO/GRPO 覆盖 Engram 感知优化器与 ref 编译
-  （不接梯度累积）。
+  AdamW / 梯度检查点 / 分块交叉熵 / LoRA + 冻结塔 / 梯度累积；DPO/GRPO 覆盖
+  Engram 感知优化器、ref 编译、GRPO 批量 rollout 与 old-logprob 复用（不接梯度累积）；
+  Pretrain/SFT 均支持 `prefetch_batches` 数据预取与异步 `save_checkpoint(wait=False)`。
 
 ## 注意事项
 

@@ -162,7 +162,7 @@ class DPOPipeline(BasicPipeline):
         # --- Policy ---
         self.model = self.raw_model.to_device(str(self.device))
         if cfg.use_gradient_checkpointing:
-            self.model.gradient_checkpointing = True
+            self.model.set_checkpoint(True)
         if cfg.disable_dropout:
             self.model.eval()
 
@@ -171,6 +171,7 @@ class DPOPipeline(BasicPipeline):
             self.ref_model = self.raw_ref.to_device(str(self.device))
         else:
             self.ref_model = copy.deepcopy(self.model)
+        self.ref_model.set_checkpoint(False)  # no recompute needed under no_grad
         self.ref_model.eval()
         for p in self.ref_model.parameters():
             p.requires_grad_(False)
@@ -281,23 +282,21 @@ class DPOPipeline(BasicPipeline):
         B = len(seqs)
         T_max = max(len(s) for s in seqs)
 
-        input_ids = torch.full((B, T_max), self.pad_id, dtype=torch.long,
-                               device=self.device)
-        attention_mask = torch.zeros((B, T_max), dtype=torch.long,
-                                     device=self.device)
-        labels = torch.full((B, T_max), -100, dtype=torch.long,
-                            device=self.device)
+        # Build on CPU, then move the whole padded batch in one transfer.
+        input_ids = torch.full((B, T_max), self.pad_id, dtype=torch.long)
+        attention_mask = torch.zeros((B, T_max), dtype=torch.long)
+        labels = torch.full((B, T_max), -100, dtype=torch.long)
 
         for i, (seq, pl, cl) in enumerate(zip(seqs, prompt_lens, completion_lens)):
             L = pl + cl
-            input_ids[i, :L] = torch.tensor(seq, device=self.device)
+            input_ids[i, :L] = torch.tensor(seq, dtype=torch.long)
             attention_mask[i, :L] = 1
-            labels[i, pl:L] = torch.tensor(seq[pl:], device=self.device)
+            labels[i, pl:L] = torch.tensor(seq[pl:], dtype=torch.long)
 
         return {
-            'input_ids': input_ids,
-            'attention_mask': attention_mask,
-            'labels': labels,
+            'input_ids': input_ids.to(self.device),
+            'attention_mask': attention_mask.to(self.device),
+            'labels': labels.to(self.device),
             'prompt_lens': prompt_lens,
             'completion_lens': completion_lens,
         }
@@ -396,7 +395,8 @@ class DPOPipeline(BasicPipeline):
         cfg = self.config
         self.model.eval()
 
-        loss_sum = acc_sum = nll_sum = lowprob_sum = 0.0
+        loss_sum = acc_sum = 0.0
+        nll_parts, lowprob_parts = [], []
         n = 0
 
         for i in range(0, len(dataset), cfg.eval_chunk_size):
@@ -422,11 +422,18 @@ class DPOPipeline(BasicPipeline):
             w = len(pairs)
             loss_sum += out.loss.item() * w
             acc_sum += out.metrics['rewards/accuracy'] * w
-            nll_sum += chosen_nll.item() * w
-            lowprob_sum += lowprob.item() * w
+            nll_parts.append(chosen_nll.detach().float() * w)
+            lowprob_parts.append(lowprob.detach().float() * w)
             n += w
 
         denom = max(n, 1)
+        if nll_parts:
+            nll_sum, lowprob_sum = (
+                torch.stack([torch.stack(nll_parts).sum(),
+                             torch.stack(lowprob_parts).sum()]).tolist()
+            )
+        else:
+            nll_sum = lowprob_sum = 0.0
         return {
             'eval/loss': loss_sum / denom,
             'eval/accuracy': acc_sum / denom,

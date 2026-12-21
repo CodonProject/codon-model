@@ -387,3 +387,127 @@ def test_json_constraint_mask_does_not_modify_input():
             assert torch.equal(out[0, i], original[0, i])
         else:
             assert torch.isneginf(out[0, i])
+
+
+def test_grad_norm_and_auto_clip_single_pass():
+    from codon.mixins.diagnostics import DiagnosticsMixin
+    from codon.mixins.parameters import ParameterMixin
+    from codon.mixins.training import TrainingUtilsMixin
+
+    class _Net(ParameterMixin, DiagnosticsMixin, TrainingUtilsMixin, torch.nn.Module):
+        pass
+
+    torch.manual_seed(0)
+    net = _Net().to(DEVICE)
+    net.a = torch.nn.Linear(8, 8, device=DEVICE)
+    net.b = torch.nn.Linear(8, 4, device=DEVICE)
+    x = torch.randn(3, 8, device=DEVICE)
+    (net.b(net.a(x)) ** 2).mean().backward()
+
+    grads = [p.grad for p in net.parameters() if p.grad is not None]
+    expected = torch.sqrt(sum((g.float() ** 2).sum() for g in grads)).item()
+    got = net.grad_norm
+    assert isinstance(got, float)
+    assert got == pytest.approx(expected, rel=1e-5)
+
+    # auto mode: one norm pass, then clip to the adaptive threshold.
+    ret = net.clip_grad_norm('auto', auto_multiplier=0.5)
+    scaled = torch.nn.utils.get_total_norm(
+        [p.grad for p in net.parameters() if p.grad is not None], 2.0
+    ).item()
+    assert scaled == pytest.approx(0.5 * expected, rel=1e-4)
+    assert float(ret) == pytest.approx(expected, rel=1e-5)
+    assert net._grad_norm_ema == pytest.approx(expected, rel=1e-5)
+    # Non-auto mode still clips like torch.
+    net.zero_grad()
+    (net.b(net.a(x)) ** 2).mean().backward()
+    net.clip_grad_norm(0.1)
+    clipped = torch.nn.utils.get_total_norm(
+        [p.grad for p in net.parameters() if p.grad is not None], 2.0
+    ).item()
+    assert clipped == pytest.approx(0.1, rel=1e-4)
+
+
+def test_sobel_and_lab_constants_are_cached():
+    from codon.ops.filters import _sobel_kernels, compute_image_gradients
+    from codon.ops.color import _lab_constants, rgb_to_lab
+
+    dev = torch.device('cpu')
+    assert _sobel_kernels(dev)[0] is _sobel_kernels(dev)[0]
+    assert _lab_constants(dev, torch.float32)[0] is _lab_constants(dev, torch.float32)[0]
+    torch.manual_seed(0)
+    img = torch.rand(1, 3, 8, 8)
+    g1 = compute_image_gradients(img)
+    g2 = compute_image_gradients(img)
+    assert all(torch.equal(a, b) for a, b in zip(g1, g2))
+    lab1 = rgb_to_lab(img)
+    lab2 = rgb_to_lab(img)
+    assert torch.equal(lab1, lab2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='QAT int8/int4 GEMM needs CUDA')
+def test_qat_weight_cache_invalidation_and_backward():
+    from codon.qat.int8_linear import Int8Linear, fused_gate_up
+    from codon.qat.int4_linear import Int4Linear, fused_gate_up_int4
+
+    dev, dt = 'cuda', torch.bfloat16
+    torch.manual_seed(0)
+
+    def _check_single(cls, force_name, x):
+        layer = cls(64, 128, **{force_name: True}).to(dev, dt)
+        x = x.clone().requires_grad_(True)
+        y = layer(x)
+        assert layer._wq_cache is not None
+        cached = layer._wq_cache[1]
+        assert not cached.requires_grad and cached.grad_fn is None
+        y2 = layer(x)                      # fresh graph must not reuse the old one
+        assert layer._wq_cache[1] is cached
+        y.sum().backward()
+        layer.weight.grad = None
+        y2.sum().backward()               # would fail if a cached tensor pinned old graph
+        assert layer.weight.grad is not None and torch.isfinite(layer.weight.grad).all()
+        with torch.no_grad():
+            layer.weight.add_(0.01)
+        y3 = layer(x.detach())
+        assert layer._wq_cache[1] is not cached
+        fresh = cls(64, 128, **{force_name: True}).to(dev, dt)
+        fresh.load_state_dict(layer.state_dict())
+        with torch.no_grad():
+            assert torch.equal(y3, fresh(x.detach()))
+        layer.freeze()
+        assert layer._wq_cache is None and layer._fused_cache is None
+        layer.unfreeze()
+        return layer
+
+    x = torch.randn(32, 64, device=dev, dtype=dt)
+    _check_single(Int8Linear, 'force_int8', x)
+    _check_single(Int4Linear, 'force_int4', x)
+
+    def _check_pair(cls, fuse, force_name):
+        gate = cls(64, 128, **{force_name: True}).to(dev, dt)
+        up = cls(64, 128, **{force_name: True}).to(dev, dt)
+        xx = x.clone().requires_grad_(True)
+        g1, u1 = fuse(gate, up, xx)
+        assert gate._fused_cache is not None
+        cached = gate._fused_cache[1]
+        g2, u2 = fuse(gate, up, xx)
+        assert gate._fused_cache[1] is cached
+        (g1 + u1).sum().backward()
+        gate.weight.grad = up.weight.grad = None
+        (g2 + u2).sum().backward()
+        assert torch.isfinite(gate.weight.grad).all() and torch.isfinite(up.weight.grad).all()
+        with torch.no_grad():
+            gate.weight.add_(0.01)
+            up.weight.add_(0.01)
+        g3, u3 = fuse(gate, up, xx.detach())
+        assert gate._fused_cache[1] is not cached
+        fresh_g = cls(64, 128, **{force_name: True}).to(dev, dt)
+        fresh_u = cls(64, 128, **{force_name: True}).to(dev, dt)
+        fresh_g.load_state_dict(gate.state_dict())
+        fresh_u.load_state_dict(up.state_dict())
+        with torch.no_grad():
+            rg, ru = fuse(fresh_g, fresh_u, xx.detach())
+            assert torch.equal(g3, rg) and torch.equal(u3, ru)
+
+    _check_pair(Int8Linear, fused_gate_up, 'force_int8')
+    _check_pair(Int4Linear, fused_gate_up_int4, 'force_int4')
