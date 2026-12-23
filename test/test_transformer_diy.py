@@ -5,15 +5,13 @@ import pytest
 import torch
 import torch.nn as nn
 
-from codon.config import (
-    DecoderLayerConfig,
-)
+from codon.block.transformer import DecoderLayerConfig
 from codon.block import (
     DecoderLayer,
     MultiHeadAttention,
     TransformerDenseDecoder,
     TransformerMoEDecoder,
-    _TransformerDecoder,
+    DecoderLayer,
     build_attention,
     build_ffn,
     build_norm,
@@ -199,7 +197,7 @@ def test_config_built_layer_matches_legacy_dense():
         ffn='mlp', ffn_kwargs={'mlp_ratio': 2.0, 'use_gate': True, 'bias': True, 'dropout': 0.0},
         idx=7,
     )
-    from_cfg = _TransformerDecoder(config=cfg)
+    from_cfg = DecoderLayer(config=cfg)
     assert list(from_cfg.state_dict().keys()) == list(legacy.state_dict().keys())
     from_cfg.load_state_dict(legacy.state_dict(), strict=True)
     _eval_layer(legacy)
@@ -222,7 +220,7 @@ def test_custom_blocks_are_used_and_trainable():
         norm='pre', norm_type='diy_ln', residual='diy_half', residual_scale=2.0,
         attn_dropout=True, ffn_dropout=False, idx='diy',
     )
-    layer = _TransformerDecoder(config=cfg)
+    layer = DecoderLayer(config=cfg)
     assert isinstance(layer.attn, MultiHeadAttention)
     assert layer.attn.q_proj.bias is not None
     assert isinstance(layer.mlp, _LinearFFN)
@@ -274,7 +272,7 @@ def test_register_helpers_accept_decorator_and_direct_forms():
         attn='diy_second_mha', ffn='diy_second_ffn',
         norm_type='diy_second_norm', residual='diy_second_res',
     )
-    layer = _eval_layer(_TransformerDecoder(config=cfg))
+    layer = _eval_layer(DecoderLayer(config=cfg))
     out = layer(torch.randn(1, 3, 32))
     assert out.output.shape == (1, 3, 32)
     assert isinstance(layer.mlp, _LinearFFN)
@@ -290,7 +288,7 @@ def test_custom_attention_works_with_kv_cache():
         model_dim=32, num_heads=4, num_kv_heads=2, dropout=0.0,
         attn='diy_tagged_mha', ffn='diy_linear_ffn',
     )
-    layer = _eval_layer(_TransformerDecoder(config=cfg))
+    layer = _eval_layer(DecoderLayer(config=cfg))
     cache = build_cache(layer.attn)
     prefill = layer(torch.randn(1, 4, 32), past_key_value=cache)
     assert prefill.output.shape == (1, 4, 32)
@@ -310,7 +308,7 @@ def _topology_layer(**overrides):
         ffn='mlp', ffn_kwargs={'mlp_ratio': 2.0, 'dropout': 0.0},
     )
     cfg_kwargs.update(overrides)
-    layer = _TransformerDecoder(config=DecoderLayerConfig(**cfg_kwargs))
+    layer = DecoderLayer(config=DecoderLayerConfig(**cfg_kwargs))
     return _eval_layer(layer)
 
 
@@ -403,8 +401,8 @@ def test_config_serialization_roundtrip():
     assert restored == cfg
 
     torch.manual_seed(0)
-    layer = _eval_layer(_TransformerDecoder(config=cfg))
-    restored_layer = _eval_layer(_TransformerDecoder(config=restored))
+    layer = _eval_layer(DecoderLayer(config=cfg))
+    restored_layer = _eval_layer(DecoderLayer(config=restored))
     assert list(layer.state_dict().keys()) == list(restored_layer.state_dict().keys())
     restored_layer.load_state_dict(layer.state_dict(), strict=True)
     x = torch.randn(2, 4, 32)
@@ -422,7 +420,7 @@ def test_flat_config_and_concise_keywords():
     assert cfg.to_dict()['ffn_kwargs'] == {'mlp_ratio': 2.0}
 
     torch.manual_seed(0)
-    layer = _eval_layer(_TransformerDecoder(
+    layer = _eval_layer(DecoderLayer(
         model_dim=32, num_heads=4, num_kv_heads=2, dropout=0.0,
         attn='mha', attn_kwargs={'bias': True},
         ffn='swiglu', ffn_kwargs={'hidden_features': 64, 'dropout': 0.0},
@@ -449,7 +447,7 @@ def test_base_decoder_with_config_moe_ffn():
         },
         idx='base_moe',
     )
-    layer = _TransformerDecoder(config=cfg)
+    layer = DecoderLayer(config=cfg)
     assert hasattr(layer, 'moe') and not hasattr(layer, 'mlp')
     assert layer._ffn_attr == 'moe'
     assert layer.moe.hidden_features == 64
@@ -510,17 +508,17 @@ def test_unknown_building_blocks_raise_informative_value_error():
     with pytest.raises(ValueError, match='Unsupported attn_type'):
         TransformerDenseDecoder(attn_type='not_a_real_attn', **kw)
     with pytest.raises(ValueError, match='Unsupported ffn kind'):
-        _TransformerDecoder(config=DecoderLayerConfig(
+        DecoderLayer(config=DecoderLayerConfig(
             model_dim=32, num_heads=4, num_kv_heads=2, dropout=0.0,
             ffn='not_a_real_ffn',
         ))
     with pytest.raises(ValueError, match='Unsupported norm_type'):
-        _TransformerDecoder(config=DecoderLayerConfig(
+        DecoderLayer(config=DecoderLayerConfig(
             model_dim=32, num_heads=4, num_kv_heads=2, dropout=0.0,
             norm_type='not_a_real_norm',
         ))
     with pytest.raises(ValueError, match='Unsupported residual'):
-        _TransformerDecoder(config=DecoderLayerConfig(
+        DecoderLayer(config=DecoderLayerConfig(
             model_dim=32, num_heads=4, num_kv_heads=2, dropout=0.0,
             residual='not_a_real_residual',
         ))
@@ -540,7 +538,7 @@ def test_gradient_checkpointing_still_works():
 
 
 def test_legacy_flow_override_still_supported():
-    class CustomFlowDecoder(_TransformerDecoder):
+    class CustomFlowDecoder(DecoderLayer):
         def __init__(self):
             super().__init__(model_dim=32, num_heads=4, num_kv_heads=2, dropout=0.0)
             self.mlp = nn.Linear(32, 32)

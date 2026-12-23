@@ -1,5 +1,6 @@
 '''DIY Transformer layers (config-driven, plugin-friendly).'''
 from .outputs import FlowOutput, TransformerDecoderOutput, TransformerEncoderOutput
+from .config import DecoderLayerConfig, EncoderConfig, attention_kwargs_from_legacy
 from .base import _TransformerDecoder, DecoderLayer
 from .dense import TransformerDenseDecoder
 from .moe import TransformerMoEDecoder
@@ -21,6 +22,9 @@ __all__ = [
     'TransformerEncoderOutput',
     'DecoderLayer',
     'EncoderLayer',
+    'DecoderLayerConfig',
+    'EncoderConfig',
+    'attention_kwargs_from_legacy',
     '_TransformerDecoder',
     'TransformerDenseDecoder',
     'TransformerMoEDecoder',

@@ -51,6 +51,24 @@ def calculate_training_schedule(
 
 ## Classes
 
+### TrainingStepsConfig / ContextTrainingParams / Stage / TrainingPlan
+
+These four classes are `@configclass` objects (`codon.config.configclass`), so they
+support keyword construction, schema validation, `to_dict()`, `from_dict()`,
+`load_json()` / `save_json()` and `load_yaml()` / `save_yaml()`:
+
+```python
+from codon.utils.plan import Stage, TrainingPlan
+
+stage = Stage(name='s', seq_len=512, chunk_len=512, batch_size=4, tokens=8192, steps=2)
+plan = TrainingPlan(total_tokens=8192, total_steps=2, stages=[stage], step_mode='min')
+data = plan.to_dict()              # {'stages': [{'name': 's', ...}], ...}
+plan2 = TrainingPlan(**data)       # stages[0] is a Stage again
+```
+
+`calculate_training_schedule()` returns `input_parameters` as a plain dict
+(`ContextTrainingParams.to_dict()`), suitable for JSON serialization.
+
 ### ContextTrainingPlanner
 
 Planner for context-length training.
@@ -129,7 +147,7 @@ Total Budget: 8.000 B Tokens | Total Steps: 12,345
 Training plan data class.
 
 ```python
-@dataclass
+@configclass
 class TrainingPlan:
     total_tokens: int
     total_steps: int
@@ -146,7 +164,7 @@ class TrainingPlan:
 Single training stage.
 
 ```python
-@dataclass
+@configclass
 class Stage:
     name: str
     seq_len: int

@@ -5,7 +5,6 @@ import glob
 import hashlib
 import os, io
 import pickle
-import tarfile
 import tempfile
 import threading
 

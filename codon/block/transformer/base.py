@@ -7,7 +7,7 @@ from codon.block.attention import MultiHeadAttention, AttentionOutput
 from codon.block.moe import MoE, ParallelMoE
 from codon.model.cache import BasicLayerCache
 
-from codon.config import (
+from .config import (
     DecoderLayerConfig,
     attention_kwargs_from_legacy,
 )
@@ -176,6 +176,24 @@ class _TransformerDecoder(BasicModel):
             )
         elif isinstance(attn, nn.Module) or isinstance(ffn, nn.Module):
             raise ValueError('Pass attn/ffn modules via attn=/ffn= instead of combining them with config.')
+        else:
+            # Config path: explicit constructor overrides take precedence over
+            # the config's own ``attn_kwargs['is_causal']`` and ``idx``. An
+            # encoder config carries causality as a top-level field.
+            current_kwargs = _plain_kwargs(config.attn_kwargs) if config.attn_kwargs is not None else {}
+            effective_kwargs = dict(current_kwargs)
+            if is_causal is not None:
+                effective_kwargs['is_causal'] = bool(is_causal)
+            elif 'is_causal' not in effective_kwargs:
+                cfg_causal = getattr(config, 'is_causal', None)
+                if cfg_causal is not None:
+                    effective_kwargs['is_causal'] = bool(cfg_causal)
+            effective_idx = idx if idx is not None else getattr(config, 'idx', None)
+            if effective_kwargs != current_kwargs or effective_idx != getattr(config, 'idx', None):
+                rebuilt = type(config)(**config.to_dict())
+                rebuilt.attn_kwargs = effective_kwargs
+                rebuilt.idx = effective_idx
+                config = rebuilt
 
         self.config = config
         self.idx = str(config.idx) if config.idx is not None else safecode()

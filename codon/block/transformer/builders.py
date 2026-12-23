@@ -1,10 +1,11 @@
 '''
-Registries and builders that turn a :class:`codon.config.DecoderLayerConfig`
+Registries and builders that turn a :class:`DecoderLayerConfig`
 into PyTorch modules.
 
-The config class (``DecoderLayerConfig``) lives in :mod:`codon.config`; this
-module holds the construction logic so the config package stays free of torch
-imports.  A new attention / feed-forward / normalization / residual building
+The config class (``DecoderLayerConfig``) lives in
+:mod:`codon.block.transformer.config`; this module holds the construction
+logic so the config module stays free of torch imports.  A new attention /
+feed-forward / normalization / residual building
 block only needs to be registered once here (``register_*``) and can then be
 selected by name from the config.
 
@@ -14,7 +15,7 @@ normalization and ``factory(config)`` for residual (returning a function).
 '''
 from codon import *
 
-from codon.config import DecoderLayerConfig
+from .config import DecoderLayerConfig
 from codon.block.attention import MultiHeadAttention
 from codon.block.fourier import MultiHeadFourier
 from codon.block.mlp import MLP

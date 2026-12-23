@@ -1,5 +1,6 @@
 from codon import *
 from codon.config import field, configclass
+from codon.pipeline.config import CompileMixin, CheckpointMixin, OptimizerMixin
 from codon.pipeline.base import (
     BasicPipeline, move_to_device, resolve_compile_mode, select_model_kwargs,
     slice_batch_value, split_chunk_slices, enable_auto_kda_compile,
@@ -85,49 +86,25 @@ class LoRAConfig:
 
 
 @configclass
-class SFTConfig:
+class SFTConfig(CompileMixin, CheckpointMixin, OptimizerMixin):
     # None = auto: compile the model on CUDA, stay eager on CPU. Explicit True/False wins.
     compiled: Optional[bool] = field(default=None)
-    # Compile only "forward + shifted CE/aux loss + backward", the SFT twin of PretrainConfig.compile_step:
-    # A1 8L, B=2, L=1024, bf16: 93.2 ms -> 54.6 ms/step (~1.7x), first compile ~3 s.
-    compile_step: bool = field(default=False)
-    compile_mode: str = field(default='default')     # 'default' | 'reduce-overhead' | 'max-autotune' | 'auto'
-    # Recompute decoder layers in backward (activation memory vs ~20-30% step time).
-    # None = auto: enabled only on CUDA when the estimated training memory exceeds
-    # the free budget; True/False force it.
-    gradient_checkpointing: Optional[bool] = field(default=None)
-    # Token-chunked shifted cross entropy (0 = single non-copy 3-D cross_entropy call).
-    # None = auto: chunk when the full [tokens, vocab] logits are large (>32 MiB);
-    # 0 = force off; >0 = fixed token chunk.
-    ce_chunk_size: Optional[int] = field(default=None)
-    # Fused linear cross-entropy (skip LM-head projection; chunked linear + CE).
-    # None = auto (CUDA on supported models), False = off, True = force on.
-    fused_linear_ce: Optional[bool] = field(default=None)
-    # Background batch prefetch depth for the training loop (0 = disabled).
-    # None = auto: 2 on CUDA, 0 on CPU.
-    prefetch_batches: Optional[int] = field(default=None)
+    # compile_step / compile_mode / gradient_checkpointing / ce_chunk_size /
+    # fused_linear_ce / prefetch_batches come from CompileMixin.
 
     # ---- optimizer ----
     learning_rate: float = field(default=5e-5)
     weight_decay: float = field(default=0.01)
-    # Fused AdamW (2.8x per step on CUDA); None = auto, falls back on failure.
-    optimizer_fused: Optional[bool] = field(default=None)
+    # optimizer_fused / distributed_optimizer come from OptimizerMixin.
     # Gradient accumulation: micro-batches along dim 0, step once after n backwards.
     grad_accum_steps: int = field(default=1)
     warmup_steps: int = field(default=100)
     lr_min_ratio: float = field(default=0.1)        # cosine floor = lr_min_ratio * peak
     grad_clip_norm: float = field(default=1.0)
-    # ZeRO-1: shard optimizer state across ranks (requires torch.distributed initialized).
-    # Dense parameters are sharded; routed EP experts and Engram tables stay in their own optimizers.
-    distributed_optimizer: bool = field(default=False)
 
     # ---- checkpoints (internalised) ----
     ckpt_dir: str = field(default='./sft_ckpt')
-    save_every_steps: int = field(default=2000)
-    keep_last: int = field(default=3)
-    # Streaming sharded checkpoints (directory per checkpoint, bounded CPU-memory
-    # shards written by the background saver when save_every_steps uses wait=False).
-    stream_shards: bool = field(default=False)
+    # save_every_steps / keep_last / stream_shards come from CheckpointMixin.
 
     # ---- progress bar ----
     use_progress: bool = field(default=True)

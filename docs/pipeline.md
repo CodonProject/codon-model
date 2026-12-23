@@ -10,11 +10,22 @@
 
 ```python
 @configclass
-class PretrainConfig:
+class PretrainConfig(CompileMixin, CheckpointMixin, OptimizerMixin):
     compiled: bool = True
     batch_builder: Optional[Callable] = None     # batch -> (model_kwargs, labels)
     ...
 ```
+
+共用字段放在 `codon.pipeline.config` 的 mixin 里，字段名和默认值保持平铺在各自配置上：
+
+* `CompileMixin`（Pretrain / SFT）：`compile_step`、`compile_mode`、`gradient_checkpointing`、
+  `ce_chunk_size`、`fused_linear_ce`、`prefetch_batches`；
+* `CheckpointMixin`（Pretrain / SFT）：`save_every_steps`、`keep_last`、`stream_shards`；
+* `OptimizerMixin`（Pretrain / SFT / DPO / GRPO）：`distributed_optimizer`、`optimizer_fused`；
+* `RLCompileMixin`（DPO / GRPO）：`compile_ref`、`use_gradient_checkpointing`、`disable_dropout`。
+
+`compiled`、`learning_rate`、`weight_decay`、`ckpt_dir` 等各 pipeline 默认值不同的字段
+仍由子类自己声明。
 
 `train_step` 的流程：
 

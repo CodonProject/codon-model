@@ -1,5 +1,6 @@
 from codon import *
 from codon.config import field, configclass
+from codon.pipeline.config import CompileMixin, CheckpointMixin, OptimizerMixin
 from codon.pipeline.base import (
     BasicPipeline, move_to_device, resolve_compile_mode,
     slice_batch_value, split_chunk_slices, enable_auto_kda_compile,
@@ -27,39 +28,11 @@ from tqdm import tqdm
 # =========================================================================
 
 @configclass
-class PretrainConfig:
+class PretrainConfig(CompileMixin, CheckpointMixin, OptimizerMixin):
     # ---- model ----
     compiled: bool = field(default=True)
-    # Hand the whole "forward + CE/aux loss + backward" to torch.compile (off by default).
-    # Use either this or compiled: compile_step covers more and compiles cheaper the first time
-    # (2.8 s vs 14.9 s on an 8-layer MotifA1); measured fwd+bwd 1.23x / whole step 1.79x.
-    compile_step: bool = field(default=False)
-    # torch.compile mode: 'default' | 'reduce-overhead' | 'max-autotune' | 'auto'.
-    # 'auto' picks reduce-overhead for dispatch-bound HyperStack stacks on CUDA and
-    # keeps 'default' for dense GQA stacks (CUDA-graph autograd crash there).
-    # 'reduce-overhead' amortises launch cost with CUDA Graphs and helps dispatch-bound stacks
-    # (HyperStack: ~20k kernels per step) the most: 1.2x on 8-layer MotifA1,
-    # 270->85 ms per step (3.2x) for 2 HyperStack blocks (340.9M) at L=512.
-    # But combined with GQA flash-attn backward it crashes CUDA on this 8 GB machine (dense models),
-    # so the default stays 'default'; callers opt in explicitly.
-    compile_mode: str = field(default='default')
-    # Recompute each decoder layer in backward (activation memory vs ~20-30% step time).
-    # None = auto: enabled only on CUDA when the estimated training memory exceeds
-    # the free budget; True/False force it.
-    gradient_checkpointing: Optional[bool] = field(default=None)
-    # Token-chunked cross entropy (0 = plain F.cross_entropy). Reduces the peak
-    # [tokens, vocab] softmax/log-softmax allocation on large-vocabulary models.
-    # None = auto: chunk when the full logits are large (>32 MiB); 0 = force off;
-    # >0 = fixed token chunk.
-    ce_chunk_size: Optional[int] = field(default=None)
-    # Fused linear cross-entropy: skip the LM-head projection in the model and
-    # compute linear + CE chunk by chunk (never materialises [tokens, vocab] logits).
-    # None = auto (CUDA on supported models), False = off, True = force on.
-    fused_linear_ce: Optional[bool] = field(default=None)
-    # Background batch prefetch depth for the training loop (0 = disabled). CPU
-    # tensors are pinned and copied with non_blocking=True when available.
-    # None = auto: 2 on CUDA, 0 on CPU.
-    prefetch_batches: Optional[int] = field(default=None)
+    # compile_step / compile_mode / gradient_checkpointing / ce_chunk_size /
+    # fused_linear_ce / prefetch_batches come from CompileMixin.
 
     # ---- batch unpacking (for multimodal) ----
     # None = default text unpacking: batch -> ({'input_ids': inputs}, labels)
@@ -84,16 +57,9 @@ class PretrainConfig:
     beta2: float = field(default=0.95)
     eps: float = field(default=1e-8)
     grad_clip_norm: float = field(default=1.0)
-    # ZeRO-1: shard dense optimizer state across the initialized torch.distributed
-    # process group (AdamW -> element shards, Muon -> whole-parameter shards).
-    # Requires the launcher to initialize torch.distributed (torchrun / env://);
-    # gradients are averaged over the default group and clipped inside the wrapper.
-    distributed_optimizer: bool = field(default=False)
     min_lr_ratio: float = field(default=0.1)
     warmup_steps: Optional[int] = field(default=None)
-    # AdamW uses the fused CUDA implementation (multi-tensor, 2.8x per step; slightly more memory).
-    # None = auto (on when all params are on CUDA, fall back on failure).
-    optimizer_fused: Optional[bool] = field(default=None)
+    # distributed_optimizer / optimizer_fused come from OptimizerMixin.
     # Gradient accumulation: split the batch into n micro-batches along dim 0, step after n backwards.
     # Splits one step's batch (global_batch_tokens) into N micro-batches, steps once after N backwards;
     # each micro-batch is scaled by its valid-token share, so gradients match one big batch (effective batch unchanged).
@@ -125,9 +91,7 @@ class PretrainConfig:
     # this only warns: the gather is unavoidable, so split by rank or shrink the tables.
     auto_shard_checkpoint: bool = field(default=True)
     auto_shard_threshold_bytes: int = field(default=2 * 1024 ** 3)
-    # Streaming sharded checkpoints (directory per checkpoint, bounded CPU-memory
-    # shards written by the background saver when save_every_steps uses wait=False).
-    stream_shards: bool = field(default=False)
+    # save_every_steps / keep_last / stream_shards come from CheckpointMixin.
 
     # ---- Muon (2D/4D backbone weights; embeddings/1D/norm stay on AdamW) ----
     use_muon: bool = field(default=False)
@@ -140,8 +104,6 @@ class PretrainConfig:
 
     # ---- checkpoints (internalised) ----
     ckpt_dir: str = field(default='./ckpt')
-    save_every_steps: int = field(default=2000)
-    keep_last: int = field(default=3)
 
     # ---- progress bar ----
     use_progress: bool = field(default=True)

@@ -4,11 +4,11 @@ import numpy as np
 from codon.data import ChunkedTokenStream, CodonDataset, Stateful
 from codon.base import BasicModel
 
-from dataclasses import dataclass
 from typing import List, Dict, Any, Union, Iterable, Optional
 
+from codon.config import configclass
 
-@dataclass
+@configclass
 class TrainingStepsConfig:
     tokens_per_step: int
     model_size: int
@@ -20,6 +20,9 @@ class TrainingStepsConfig:
     min_steps: int
     recommended_steps: int
     overfit_steps: int
+
+    def __post_init__(self) -> None:
+        self.validate()
 
 def calculate_training_steps(
     model_size: int, 
@@ -47,12 +50,15 @@ def calculate_training_steps(
     )
 
 
-@dataclass
+@configclass
 class ContextTrainingParams:
     base_context: int = 1024
     total_token_budget: float = 100.0
     data_distribution_factor: float = 0.5
     performance_tradeoff_preference: float = 0.5
+
+    def __post_init__(self) -> None:
+        self.validate()
 
 def calculate_training_schedule(params: ContextTrainingParams, target_len: int) -> Dict[str, Any]:
     foundation_weight = 0.4 
@@ -107,7 +113,7 @@ def calculate_training_schedule(params: ContextTrainingParams, target_len: int) 
     )
     
     return {
-        'input_parameters': params.__dict__,
+        'input_parameters': params.to_dict(),
         'target_context_length': target_len,
         'stages': stages,
         'weights_normalized': normalized_weights,
@@ -115,7 +121,7 @@ def calculate_training_schedule(params: ContextTrainingParams, target_len: int) 
     }
 
 
-@dataclass
+@configclass
 class Stage:
     name: str
     seq_len: int
@@ -123,6 +129,9 @@ class Stage:
     batch_size: int
     tokens: int
     steps: int
+
+    def __post_init__(self) -> None:
+        self.validate()
 
     def build_stream(
         self, 
@@ -141,12 +150,15 @@ class Stage:
             world_size=world_size,
         )
 
-@dataclass
+@configclass
 class TrainingPlan:
     total_tokens: int
     total_steps: int
     stages: List[Stage]
     step_mode: str
+
+    def __post_init__(self) -> None:
+        self.validate()
 
     def print_report(self) -> 'TrainingPlan':
         print('=' * 70)

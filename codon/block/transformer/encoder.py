@@ -5,6 +5,7 @@ from codon.block.embedding import BasicEmbedding
 from .base import _TransformerDecoder
 from .builders import build_norm
 from .outputs import TransformerEncoderOutput
+from .config import _plain_kwargs
 
 
 class EncoderLayer(_TransformerDecoder):
@@ -31,7 +32,17 @@ class EncoderLayer(_TransformerDecoder):
         ...     ffn=MLP.SwiGLU(256),
         ... )
     '''
-    def __init__(self, *args, is_causal: bool = False, **kwargs):
+    def __init__(self, *args, is_causal: Optional[bool] = None, **kwargs):
+        if is_causal is None:
+            config = kwargs.get('config')
+            if config is not None:
+                ak = _plain_kwargs(config.attn_kwargs) if config.attn_kwargs is not None else {}
+                if 'is_causal' in ak:
+                    is_causal = bool(ak['is_causal'])
+                else:
+                    is_causal = bool(getattr(config, 'is_causal', False))
+            else:
+                is_causal = False
         super().__init__(*args, is_causal=is_causal, **kwargs)
 
 
@@ -90,8 +101,20 @@ class TransformerEncoder(BasicModel):
         final_norm: bool = True,
         layers: Optional[Sequence[nn.Module]] = None,
         gradient_checkpointing: bool = False,
+        config: Optional[Union['EncoderConfig', 'DecoderLayerConfig']] = None,
     ):
         super().__init__()
+        if config is not None and layers is not None:
+            raise ValueError('Pass either `layers` or `config`, not both.')
+        if config is not None:
+            model_dim = config.model_dim
+            dropout = config.dropout
+            norm = config.norm
+            norm_type = config.norm_type
+            residual = config.residual
+            final_norm = bool(getattr(config, 'final_norm', final_norm))
+            gradient_checkpointing = bool(getattr(config, 'gradient_checkpointing', gradient_checkpointing))
+            num_layers = int(getattr(config, 'num_layers', num_layers))
         self.gradient_checkpointing = bool(gradient_checkpointing)
 
         if layers is not None:
@@ -99,6 +122,10 @@ class TransformerEncoder(BasicModel):
             if not layers:
                 raise ValueError('`layers` must contain at least one layer.')
             model_dim = getattr(layers[0], 'model_dim', model_dim)
+        elif config is not None:
+            if num_layers < 1:
+                raise ValueError('`num_layers` must be at least 1.')
+            layers = [EncoderLayer(config=config, idx=i) for i in range(num_layers)]
         else:
             if (isinstance(attn, nn.Module) or isinstance(ffn, nn.Module)) and num_layers > 1:
                 raise ValueError(

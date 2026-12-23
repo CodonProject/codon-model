@@ -10,6 +10,7 @@ Data flow:
 
 from codon import *
 from codon.config import field, configclass
+from codon.pipeline.config import OptimizerMixin, RLCompileMixin
 from codon.loss.rl.dpo import DPOLoss
 from codon.pipeline.base import BasicPipeline, register_pipeline, Callback
 from codon.pipeline.rl.utils import (
@@ -32,7 +33,7 @@ from torch.optim import Optimizer
 # =============================================================================
 
 @configclass
-class DPOConfig:
+class DPOConfig(OptimizerMixin, RLCompileMixin):
     """DPO training configuration."""
 
     # --- Loss variant ---
@@ -74,13 +75,8 @@ class DPOConfig:
     learning_rate: float = field(default=5e-7, validator=lambda x: x > 0)
     weight_decay: float = field(default=0.0, validator=lambda x: x >= 0)
     max_grad_norm: float = field(default=1.0, validator=lambda x: x > 0)
-    # ZeRO-1 over the dense parameters (requires torch.distributed initialized)
-    distributed_optimizer: bool = False
-    optimizer_fused: Optional[bool] = None
-    # compile the ref branch (less dispatch on CUDA; stays eager on CPU).
-    compile_ref: bool = field(default=True)
-    use_gradient_checkpointing: bool = True
-    disable_dropout: bool = True
+    # distributed_optimizer / optimizer_fused come from OptimizerMixin;
+    # compile_ref / use_gradient_checkpointing / disable_dropout from RLCompileMixin.
 
     # --- Logging / diagnostics ---
     log_interval: int = field(default=10, validator=lambda x: x > 0)

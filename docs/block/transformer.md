@@ -302,3 +302,55 @@ decoder = TransformerMoEDecoder(
     use_aux_loss=True  # Enable load balancing loss
 )
 ```
+
+## Config-driven layers and builders
+
+`codon.block.transformer` can also be configured through `@configclass` objects
+(`codon.block.transformer.config`) instead of positional arguments:
+
+```python
+from codon.block.transformer import DecoderLayerConfig
+from codon.block import DecoderLayer
+
+cfg = DecoderLayerConfig(
+    model_dim=256, num_heads=4, num_kv_heads=2,
+    attn='mha',          # registry name or nn.Module
+    ffn='swiglu',        # 'swiglu' | 'moe' | 'dense' | ... or nn.Module
+    attn_kwargs={'bias': True},
+    dropout=0.0,
+)
+layer = DecoderLayer(config=cfg)   # or DecoderLayer(**cfg.to_dict())
+```
+
+Strings in `attn` / `ffn` / `norm_type` / `residual` resolve through registries in
+`codon.block.transformer.builders`:
+
+```python
+from codon.block.transformer.builders import (
+    register_attention, register_ffn, register_norm, register_residual,
+)
+
+register_attention('my_attn', lambda cfg, dim: MyAttention(dim, **cfg.attn_kwargs))
+register_ffn('my_ffn', lambda cfg, dim: MyFFN(dim, **cfg.ffn_kwargs))
+```
+
+## Encoder
+
+`EncoderLayer` is a `DecoderLayer` whose attention is bidirectional
+(`is_causal=False`) by default; `TransformerEncoder` stacks encoder layers and
+applies a final norm:
+
+```python
+from codon.block.transformer import EncoderConfig
+from codon.block import TransformerEncoder
+
+cfg = EncoderConfig(
+    model_dim=256, num_heads=4, num_kv_heads=2, num_layers=6,
+    attn='mha', ffn='swiglu', dropout=0.0,
+)
+encoder = TransformerEncoder(config=cfg)
+out = encoder(x, attention_mask=mask).output   # [B, L, 256]
+```
+
+Pass `is_causal=True` to `EncoderLayer` (or `config.attn_kwargs={'is_causal': True}`)
+to get causal attention inside the encoder stack.

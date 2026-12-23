@@ -9,7 +9,7 @@ The actual module construction and the registries live in
 
 Example::
 
-    from codon.config import DecoderLayerConfig
+    from codon.block.transformer import DecoderLayerConfig
 
     cfg = DecoderLayerConfig(
         model_dim=64, num_heads=4, num_kv_heads=2, dropout=0.0,
@@ -22,7 +22,7 @@ Example::
 '''
 from typing import Any, Dict, Optional, Union
 
-from . import configclass, field
+from codon.config import configclass, field
 
 
 def _plain_kwargs(value: Any) -> Dict[str, Any]:
@@ -132,3 +132,48 @@ def attention_kwargs_from_legacy(
             'use_triton': use_triton,
         }
     return {}
+
+
+@configclass
+class EncoderConfig(DecoderLayerConfig):
+    '''
+    Configuration for a bidirectional Transformer encoder.
+
+    Builds on :class:`DecoderLayerConfig` (geometry plus attention /
+    feed-forward / norm / residual building blocks) and adds the stack-level
+    fields. Encoder attention defaults to bidirectional (``is_causal=False``);
+    set ``is_causal=True`` for a causal encoder or override per attention
+    module with ``attn_kwargs['is_causal']``.
+
+    Example::
+
+        from codon.block.transformer import EncoderConfig
+        from codon.block import TransformerEncoder
+
+        cfg = EncoderConfig(model_dim=256, num_heads=4, num_layers=6,
+                            attn='mha', attn_kwargs={'bias': True})
+        enc = TransformerEncoder(config=cfg)
+    '''
+    num_layers: int = 6
+    final_norm: bool = True
+    gradient_checkpointing: bool = False
+    is_causal: bool = False
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.num_layers = int(self.num_layers)
+        if self.num_layers < 1:
+            raise ValueError(f'num_layers must be >= 1, got {self.num_layers}')
+        self.final_norm = bool(self.final_norm)
+        self.gradient_checkpointing = bool(self.gradient_checkpointing)
+        self.is_causal = bool(self.is_causal)
+
+    def to_dict(self) -> Dict[str, Any]:
+        data = super().to_dict()
+        data.update({
+            'num_layers': self.num_layers,
+            'final_norm': self.final_norm,
+            'gradient_checkpointing': self.gradient_checkpointing,
+            'is_causal': self.is_causal,
+        })
+        return data

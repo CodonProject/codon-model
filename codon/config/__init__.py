@@ -40,6 +40,17 @@ def _ann_to_rule(ann: Any) -> Any:
         _literal_check.__name__ = f'Literal[{sorted(map(str, choices))}]'
         return _literal_check
 
+    if origin is list:
+        args = _tp.get_args(ann)
+        if args and isinstance(args[0], type) and issubclass(args[0], BasicConfig):
+            elem_cls = args[0]
+            def _list_of_check(v, _elem=elem_cls):
+                return isinstance(v, list) and all(isinstance(x, _elem) for x in v)
+            _list_of_check.__name__ = f'List[{elem_cls.__name__}]'
+            _list_of_check.__config_element__ = elem_cls
+            return _list_of_check
+        return None
+
     if origin is not None:
         return None
 
@@ -143,12 +154,20 @@ class BasicConfig:
             return s
 
     def to_dict(self) -> Dict[str, Any]:
+        def _convert(value: Any) -> Any:
+            if isinstance(value, BasicConfig):
+                return value.to_dict()
+            if isinstance(value, list):
+                return [_convert(v) for v in value]
+            if isinstance(value, tuple):
+                return tuple(_convert(v) for v in value)
+            if isinstance(value, dict):
+                return {k: _convert(v) for k, v in value.items()}
+            return value
+
         result = {}
         for key, value in self._data.items():
-            if isinstance(value, BasicConfig):
-                result[key] = value.to_dict()
-            else:
-                result[key] = value
+            result[key] = _convert(value)
         return result
 
     def get(self, key: str, default: Any = None) -> Any:
@@ -200,8 +219,9 @@ class BasicConfig:
             other = other.to_dict()
         schema = getattr(self, '__schema__', {})
         for key, value in other.items():
+            rule = schema.get(key)
             if isinstance(value, dict):
-                target_cls = _config_target(schema.get(key))
+                target_cls = _config_target(rule)
                 if target_cls is not None:
                     if key in self._data and isinstance(self._data[key], target_cls):
                         self._data[key].update(value)
@@ -211,6 +231,17 @@ class BasicConfig:
                     self._data[key].update(value)
                 else:
                     self._data[key] = BasicConfig(**value)
+            elif isinstance(value, (list, tuple)):
+                elem_cls = getattr(rule, '__config_element__', None)
+                if elem_cls is not None:
+                    converted = [
+                        elem_cls(**item) if isinstance(item, dict) else item
+                        for item in value
+                    ]
+                    self._data[key] = converted if isinstance(value, list) else tuple(converted)
+                else:
+                    self._data[key] = value
+                self._trigger_callback(key, self._data[key])
             else:
                 self._data[key] = value
                 self._trigger_callback(key, value)
@@ -515,7 +546,7 @@ class BasicConfig:
         return type(self) is type(other) and self.to_dict() == other.to_dict()
 
     def __repr__(self) -> str:
-        return json.dumps(self.to_safe_dict(), indent=4, ensure_ascii=False)
+        return json.dumps(self.to_safe_dict(), indent=4, ensure_ascii=False, default=str)
 
     @classmethod
     def from_dataclass(cls, dc) -> 'BasicConfig':
@@ -566,17 +597,28 @@ def configclass(cls: type) -> type:
         annotations.update(getattr(base, '__annotations__', {}))
 
     raw_defaults: Dict[str, Any] = {}
-    for base in reversed(cls.__mro__):
-        if base is object or base is cls:
-            continue
-        inherited = getattr(base, '__config_defaults__', None)
-        if inherited:
-            raw_defaults.update(inherited)
     for name in annotations:
         if name in cls.__dict__:
             attr = cls.__dict__[name]
             if not isinstance(attr, _FieldSpec) and not callable(attr):
                 raw_defaults[name] = attr
+
+    def _inherited_field(name: str):
+        # Nearest decorated base class that defines the field, either as a
+        # default or as a factory. Defaults and factories must be resolved
+        # per field: merging both dictionaries independently would let a
+        # distant base's factory shadow a nearer base's plain default.
+        for base in cls.__mro__[1:]:
+            if base is object or base is BasicConfig:
+                continue
+            base_dict = getattr(base, '__dict__', {})
+            b_defaults = base_dict.get('__config_defaults__')
+            if b_defaults and name in b_defaults:
+                return 'default', b_defaults[name]
+            b_factories = base_dict.get('__factories__')
+            if b_factories and name in b_factories:
+                return 'factory', b_factories[name]
+        return None
 
     schema: Dict[str, Any] = {}
     defaults: Dict[str, Any] = {}
@@ -592,8 +634,24 @@ def configclass(cls: type) -> type:
                 factories[name] = attr.default_factory
             elif attr.default is not ...:
                 defaults[name] = _copy_default(attr.default)
+            else:
+                inherited = _inherited_field(name)
+                if inherited is not None:
+                    kind, val = inherited
+                    if kind == 'factory':
+                        factories[name] = val
+                    else:
+                        defaults[name] = _copy_default(val)
         elif name in raw_defaults:
             defaults[name] = _copy_default(raw_defaults[name])
+        else:
+            inherited = _inherited_field(name)
+            if inherited is not None:
+                kind, val = inherited
+                if kind == 'factory':
+                    factories[name] = val
+                else:
+                    defaults[name] = _copy_default(val)
         schema[name] = rule
 
     for name in list(cls.__dict__):
@@ -657,15 +715,18 @@ def configclass(cls: type) -> type:
     return new_cls
 
 
-from .transformer import (  # noqa: E402  (re-exported after the framework is defined)
-    DecoderLayerConfig,
-    attention_kwargs_from_legacy,
-)
+def __getattr__(name):
+    '''Lazily re-export Transformer configs from their canonical module.'''
+    if name in ('DecoderLayerConfig', 'EncoderConfig', 'attention_kwargs_from_legacy'):
+        from codon.block.transformer import config as _transformer_config
+        return getattr(_transformer_config, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
     'BasicConfig',
     'field',
     'configclass',
     'DecoderLayerConfig',
+    'EncoderConfig',
     'attention_kwargs_from_legacy',
 ]

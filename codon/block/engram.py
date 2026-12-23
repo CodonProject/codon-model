@@ -46,6 +46,7 @@ import torch.nn.functional as F
 
 from codon.base import BasicModel
 from codon.block.norm import RMSNorm
+from codon.config import configclass
 from codon.ops.engram import (
     apply_token_compression,
     build_ngram_indices,
@@ -197,6 +198,7 @@ class EngramStepOutput:
     gate: torch.Tensor
 
 
+@configclass
 class EngramConfig:
     '''
     Configuration for :class:`Engram`.
@@ -273,64 +275,67 @@ class EngramConfig:
     head_dim=80, table_size=2262400`` with ``token_compression`` enabled.
     '''
 
-    def __init__(
-        self,
-        vocab_size: int,
-        hidden_size: int,
-        ngram_orders: Sequence[int] = (2, 3),
-        num_heads: int = 8,
-        head_dim: int = 80,
-        table_size: int = 262_144,
-        token_compression: Optional[object] = None,
-        conv_kernel: int = 4,
-        conv_dilation: int = 3,
-        num_branches: int = 1,
-        pad_id: int = 0,
-        hash_seed: int = 0,
-        gate_bias_init: float = 0.0,
-        zero_init_output: bool = False,
-        conv_zero_init: bool = True,
-        sparse_grad: bool = False,
-        dedup_lookup: bool = False,
-        index_dtype: str = 'int64',
-        compile_hash: bool = False,
-        memory_chunk_size: Optional[int] = None,
-        offload_dedup: bool = True,
-        offload_dedup_min_reuse: float = 0.05,
-        auto_prefetch: bool = False,
-        activation_offload: bool = False,
-        activation_offload_min_bytes: int = 1 << 20,
-        head_init_std: float = 0.02,
-        norm_eps: float = 1e-6,
-    ):
-        self.vocab_size = int(vocab_size)
-        self.hidden_size = int(hidden_size)
-        self.ngram_orders = tuple(sorted(int(n) for n in ngram_orders))
-        self.num_heads = int(num_heads)
-        self.head_dim = int(head_dim)
-        self.table_size = int(table_size)
-        self.token_compression = token_compression
-        self.conv_kernel = int(conv_kernel)
-        self.conv_dilation = int(conv_dilation)
-        self.num_branches = int(num_branches)
-        self.pad_id = int(pad_id)
-        self.hash_seed = int(hash_seed)
-        self.gate_bias_init = float(gate_bias_init)
-        self.zero_init_output = bool(zero_init_output)
-        self.conv_zero_init = bool(conv_zero_init)
-        self.sparse_grad = bool(sparse_grad)
-        self.dedup_lookup = bool(dedup_lookup)
-        self.index_dtype = str(index_dtype)
-        self.compile_hash = bool(compile_hash)
-        self.memory_chunk_size = None if memory_chunk_size is None else int(memory_chunk_size)
-        self.offload_dedup = bool(offload_dedup)
-        self.offload_dedup_min_reuse = float(offload_dedup_min_reuse)
-        self.auto_prefetch = bool(auto_prefetch)
-        self.activation_offload = bool(activation_offload)
-        self.activation_offload_min_bytes = int(activation_offload_min_bytes)
-        self.head_init_std = float(head_init_std)
-        self.norm_eps = float(norm_eps)
+    vocab_size: int
+    hidden_size: int
+    ngram_orders: Sequence[int] = (2, 3)
+    num_heads: int = 8
+    head_dim: int = 80
+    table_size: int = 262_144
+    token_compression: Optional[object] = None
+    conv_kernel: int = 4
+    conv_dilation: int = 3
+    num_branches: int = 1
+    pad_id: int = 0
+    hash_seed: int = 0
+    gate_bias_init: float = 0.0
+    zero_init_output: bool = False
+    conv_zero_init: bool = True
+    sparse_grad: bool = False
+    dedup_lookup: bool = False
+    index_dtype: str = 'int64'
+    compile_hash: bool = False
+    memory_chunk_size: Optional[int] = None
+    offload_dedup: bool = True
+    offload_dedup_min_reuse: float = 0.05
+    auto_prefetch: bool = False
+    activation_offload: bool = False
+    activation_offload_min_bytes: int = 1 << 20
+    head_init_std: float = 0.02
+    norm_eps: float = 1e-6
+
+    def __post_init__(self) -> None:
+        for key in ('vocab_size', 'hidden_size'):
+            if key not in self._data:
+                raise ValueError(f"[Schema Error] Required config key '{key}' is missing.")
+        self.vocab_size = int(self.vocab_size)
+        self.hidden_size = int(self.hidden_size)
+        self.ngram_orders = tuple(sorted(int(n) for n in self.ngram_orders))
+        self.num_heads = int(self.num_heads)
+        self.head_dim = int(self.head_dim)
+        self.table_size = int(self.table_size)
+        self.token_compression = self.token_compression
+        self.conv_kernel = int(self.conv_kernel)
+        self.conv_dilation = int(self.conv_dilation)
+        self.num_branches = int(self.num_branches)
+        self.pad_id = int(self.pad_id)
+        self.hash_seed = int(self.hash_seed)
+        self.gate_bias_init = float(self.gate_bias_init)
+        self.zero_init_output = bool(self.zero_init_output)
+        self.conv_zero_init = bool(self.conv_zero_init)
+        self.sparse_grad = bool(self.sparse_grad)
+        self.dedup_lookup = bool(self.dedup_lookup)
+        self.index_dtype = str(self.index_dtype)
+        self.compile_hash = bool(self.compile_hash)
+        self.memory_chunk_size = None if self.memory_chunk_size is None else int(self.memory_chunk_size)
+        self.offload_dedup = bool(self.offload_dedup)
+        self.offload_dedup_min_reuse = float(self.offload_dedup_min_reuse)
+        self.auto_prefetch = bool(self.auto_prefetch)
+        self.activation_offload = bool(self.activation_offload)
+        self.activation_offload_min_bytes = int(self.activation_offload_min_bytes)
+        self.head_init_std = float(self.head_init_std)
+        self.norm_eps = float(self.norm_eps)
         self._validate()
+        self.validate()
 
     def _validate(self) -> None:
         if self.vocab_size <= 0:

@@ -52,13 +52,14 @@ from .moe import Expert, MoE, MoEInfo, MoEOutput, ParallelExpert, ParallelMoE
 from .pixelshuffle import PixelShuffleUpSample, UnPixelShuffleDownSample
 from .transformer import (
     DecoderLayer,
+    DecoderLayerConfig,
     EncoderLayer,
+    EncoderConfig,
     TransformerDecoderOutput,
     TransformerDenseDecoder,
     TransformerEncoder,
     TransformerEncoderOutput,
     TransformerMoEDecoder,
-    _TransformerDecoder,
     build_attention,
     build_ffn,
     build_norm,
@@ -67,9 +68,6 @@ from .transformer import (
     register_ffn,
     register_norm,
     register_residual,
-)
-from codon.config import (
-    DecoderLayerConfig,
 )
 from .manifold import (
     MainfoldLoss,
@@ -167,13 +165,13 @@ __all__ = [
     # transformer
     'DecoderLayer',
     'EncoderLayer',
-    '_TransformerDecoder',
     'TransformerDecoderOutput',
     'TransformerDenseDecoder',
     'TransformerEncoder',
     'TransformerEncoderOutput',
     'TransformerMoEDecoder',
     'DecoderLayerConfig',
+    'EncoderConfig',
     'build_attention',
     'build_ffn',
     'build_norm',

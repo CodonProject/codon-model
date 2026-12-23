@@ -1,7 +1,7 @@
 '''Dense (MLP / SwiGLU) Transformer decoder layer.'''
 from codon import *
 
-from codon.config import (
+from .config import (
     DecoderLayerConfig,
     attention_kwargs_from_legacy,
 )
