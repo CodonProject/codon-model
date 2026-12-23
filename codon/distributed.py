@@ -63,7 +63,10 @@ def shard_by_rank(
     rank = get_rank() if rank is None else int(rank)
     world_size = get_world_size() if world_size is None else int(world_size)
     world_size = max(1, world_size)
-    data = list(items)
+    # Only copy when the input is not already a list; shard_by_rank never
+    # mutates its input, so the extra full copy is pure waste for large
+    # in-memory epoch lists.
+    data = items if isinstance(items, list) else list(items)
     if world_size == 1:
         return data
     local = data[rank::world_size]

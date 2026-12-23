@@ -235,6 +235,7 @@ class MotifChord(CausalLanguageModel):
         start_pos: Union[int, torch.Tensor] = 0,
         past_key_values: Optional[ModelCache] = None,
         output_attentions: bool = False,
+        return_last_hidden: bool = False,
     ) -> CausalLanguageModelOutput:
         '''
         Args:
@@ -256,6 +257,9 @@ class MotifChord(CausalLanguageModel):
             start_pos: starting position; with a cache it equals the cache's current sequence length.
             past_key_values: incremental decoding cache.
             output_attentions: whether to return per-layer attention weights.
+            return_last_hidden: skip the LM-head projection and return the final
+                normalised hidden states in ``last_hidden_state`` (``logits`` is None).
+                Used by fused linear cross-entropy training.
         '''
         if image_patch_indices is None and image_patch_id is not None:
             image_patch_indices = self._scan_patch_indices(input_ids, image_patch_id)
@@ -314,6 +318,14 @@ class MotifChord(CausalLanguageModel):
                 all_attentions.append(out.attention_weights)
 
         x = self.norm(x)
+        if return_last_hidden:
+            return CausalLanguageModelOutput(
+                logits=None,
+                past_key_values=past_key_values,
+                aux_loss=None,
+                attentions=all_attentions,
+                last_hidden_state=x,
+            )
         logits = self.proj_out(x)
 
         return CausalLanguageModelOutput(

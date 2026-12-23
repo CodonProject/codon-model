@@ -2,6 +2,7 @@ from codon import *
 from typing import Dict, Tuple
 from codon.utils.theta import validate_rope_config
 from codon.block.mlp   import MLP
+from codon.ops.rope import fused_rope, fused_rope_eligible
 
 
 class BasicEmbedding(BasicModel):
@@ -376,6 +377,8 @@ class RotaryEmbedding(BasicRotaryEmbedding):
         cos = cos.to(x.dtype)
         sin = sin.to(x.dtype)
 
+        if fused_rope_eligible(x, cos, sin):
+            return fused_rope(x, cos, sin)
         return (x * cos) + (self._rotate_half(x) * sin)
 
 

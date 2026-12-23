@@ -72,12 +72,16 @@ class CausalLanguageModelOutput:
         aux_loss (torch.Tensor, optional): Auxiliary loss.
         attentions (list, optional): List of attention weights.
         hidden_states (tuple, optional): Tuple of hidden states.
+        last_hidden_state (torch.Tensor, optional): Final normalised hidden states
+            before the LM projection, returned when forward is called with
+            ``return_last_hidden=True`` (used by fused linear cross-entropy).
     '''
-    logits: torch.Tensor
+    logits: Optional[torch.Tensor]
     past_key_values: Optional[ModelCache] = None
     aux_loss: Optional[torch.Tensor] = None
     attentions: Optional[List[torch.Tensor]] = None
     hidden_states: Optional[Tuple[torch.Tensor]] = None
+    last_hidden_state: Optional[torch.Tensor] = None
 
 
 @dataclass

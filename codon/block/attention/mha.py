@@ -281,6 +281,19 @@ class MultiHeadAttention(BasicAttention):
         if self.use_gate:
             G = torch.sigmoid(self.g_proj(hidden_states))
 
+        # Under mixed-precision autocast the QK RMSNorm (an autocast fp32 op) promotes
+        # Q/K back to fp32.  Determine the compute dtype up front so Q/K are restored
+        # *before* RoPE: RoPE then runs in bf16/fp16 (halving its memory traffic and
+        # letting the fused Triton RoPE kernel operate on half-precision tensors).
+        try:
+            device_type = hidden_states.device.type
+            if torch.is_autocast_enabled(device_type):
+                compute_dtype = torch.get_autocast_dtype(device_type)
+            else:
+                compute_dtype = None
+        except Exception:
+            compute_dtype = None
+
         # ---- 1. Query ----
         if self.fuse_qkv:
             if kv_states is not hidden_states:
@@ -300,12 +313,16 @@ class MultiHeadAttention(BasicAttention):
             q_c, q_p = q.split([self.head_dim - self.rope_dim, self.rope_dim], dim=-1)
             if self.use_qk_norm:
                 q_c = self.q_norm(q_c)
+            if compute_dtype in (torch.float16, torch.bfloat16) and q_c.dtype == torch.float32:
+                q_c = q_c.to(compute_dtype)
             if position_emb is not None:
                 q_p = position_emb(q_p, start_pos=embedding_start, positions=embedding_pos)
             q = torch.cat([q_c, q_p], dim=-1)
         else:
             if self.use_qk_norm:
                 q = self.q_norm(q)
+            if compute_dtype in (torch.float16, torch.bfloat16) and q.dtype == torch.float32:
+                q = q.to(compute_dtype)
             if position_emb is not None:
                 q = position_emb(q, start_pos=embedding_start, positions=embedding_pos)
 
@@ -339,27 +356,22 @@ class MultiHeadAttention(BasicAttention):
             k_c, k_p = k.split([self.head_dim - self.rope_dim, self.rope_dim], dim=-1)
             if self.use_qk_norm:
                 k_c = self.k_norm(k_c)
+            if compute_dtype in (torch.float16, torch.bfloat16) and k_c.dtype == torch.float32:
+                k_c = k_c.to(compute_dtype)
             if position_emb is not None:
                 k_p = position_emb(k_p, start_pos=embedding_start, positions=embedding_pos)
             k = torch.cat([k_c, k_p], dim=-1)
         else:
             if self.use_qk_norm:
                 k = self.k_norm(k)
+            if compute_dtype in (torch.float16, torch.bfloat16) and k.dtype == torch.float32:
+                k = k.to(compute_dtype)
             if position_emb is not None:
                 k = position_emb(k, start_pos=embedding_start, positions=embedding_pos)
 
-        # Under mixed-precision autocast the QK RMSNorm (an autocast fp32 op) promotes
-        # Q/K back to fp32; without restoring the compute dtype, attention runs in fp32
-        # and never reaches cuDNN's fused bf16/fp16 SDPA kernels. Cast Q/K/V (and the
-        # cached K/V) back to the autocast compute dtype for half-precision autocast.
-        try:
-            device_type = q.device.type
-            if torch.is_autocast_enabled(device_type):
-                compute_dtype = torch.get_autocast_dtype(device_type)
-            else:
-                compute_dtype = None
-        except Exception:
-            compute_dtype = None
+        # Safety net: if any branch above still produced fp32 Q/K/V (e.g. QK norm
+        # without autocast compute dtype), restore the half-precision compute dtype
+        # before attention sees the tensors.
         if compute_dtype in (torch.float16, torch.bfloat16):
             if q.dtype == torch.float32:
                 q = q.to(compute_dtype)

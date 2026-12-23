@@ -345,7 +345,10 @@ class Session:
         return self
 
     def _encode_message(self, message: dict) -> list[int]:
-        msg = copy.deepcopy(message)
+        # Shallow-copy only the message dict so the defaults below never leak
+        # into the caller's object; nested multimodal payloads are left
+        # untouched (copy.deepcopy would clone every image/audio tensor).
+        msg = dict(message)
         role = self._ROLE_ALIAS.get(msg.get('role', 'user'), msg.get('role', 'user'))
         msg['role'] = role
         if role == 'model':
@@ -852,46 +855,45 @@ class Session:
         pad_to: Optional[int] = None,
         batch_dim: bool = False,
     ) -> dict[str, torch.Tensor]:
-        ids = self.input_ids
-        # The `labels` property would rebuild input_ids again; compute from the `ids` just assembled to
-        # save one O(len) list rebuild per sample (the hot path of SFT data collation).
-        lbl = [-100 if ig else tid for tid, ig in zip(ids, self.ignore_mask)]
-        att = [1] * len(ids)
-
-        patch_id = self._ids.get('image_patch')
-        audio_patch_id = self._ids.get('audio_patch')
-
-        if pad_to is not None and len(ids) < pad_to:
+        ids_list: list[int] = []
+        mask_list: list[bool] = []
+        for m in self.messages:
+            ids_list.extend(m.ids)
+            mask_list.extend(bool(x) for x in m.ignore_mask)
+        n_real = len(ids_list)
+        if pad_to is not None and n_real < pad_to:
             pad_id_token = self._ids.get('pad') or 0
-            delta = pad_to - len(ids)
-            ids += [pad_id_token] * delta
-            lbl += [-100] * delta
-            att += [0] * delta
+            delta = pad_to - n_real
+            ids_list.extend([pad_id_token] * delta)
+            mask_list.extend([True] * delta)
 
-        t = lambda xs: torch.tensor(xs, dtype=torch.long, device=device)
-        
-        patch_indices = [idx for idx, tid in enumerate(ids) if patch_id is not None and tid == patch_id]
-        audio_patch_indices = [idx for idx, tid in enumerate(ids) if audio_patch_id is not None and tid == audio_patch_id]
+        # Vectorized: one tensor construction and one mask assignment instead
+        # of Python list comprehensions over every token plus five separate
+        # enumerate scans (the hot path of SFT data collation).
+        input_ids = torch.tensor(ids_list, dtype=torch.long, device=device)
+        labels = input_ids.clone()
+        labels[torch.tensor(mask_list, dtype=torch.bool, device=device)] = -100
+        attn_len = len(ids_list)
+        if pad_to is not None and n_real < attn_len:
+            attention_mask = torch.zeros(attn_len, dtype=torch.long, device=device)
+            attention_mask[:n_real] = 1
+        else:
+            attention_mask = torch.ones(attn_len, dtype=torch.long, device=device)
 
-        def block_indices(name: str) -> list[int]:
-            block_patch_id = self._ids.get(f'{name}_pad')
-            if block_patch_id is None:
-                return []
-            return [idx for idx, tid in enumerate(ids) if tid == block_patch_id]
-
-        action_patch_indices = block_indices('action')
-        proprio_patch_indices = block_indices('proprio')
-        tactile_patch_indices = block_indices('tactile')
+        def index_tensor(token_id: Optional[int]) -> torch.Tensor:
+            if token_id is None:
+                return torch.empty(0, dtype=torch.long, device=device)
+            return torch.nonzero(input_ids == token_id, as_tuple=False).flatten()
 
         out = {
-            'input_ids': t(ids), 
-            'labels': t(lbl), 
-            'attention_mask': t(att),
-            'image_patch_indices': t(patch_indices),
-            'audio_patch_indices': t(audio_patch_indices),
-            'action_patch_indices': t(action_patch_indices),
-            'proprio_patch_indices': t(proprio_patch_indices),
-            'tactile_patch_indices': t(tactile_patch_indices),
+            'input_ids': input_ids,
+            'labels': labels,
+            'attention_mask': attention_mask,
+            'image_patch_indices': index_tensor(self._ids.get('image_patch')),
+            'audio_patch_indices': index_tensor(self._ids.get('audio_patch')),
+            'action_patch_indices': index_tensor(self._ids.get('action_pad')),
+            'proprio_patch_indices': index_tensor(self._ids.get('proprio_pad')),
+            'tactile_patch_indices': index_tensor(self._ids.get('tactile_pad')),
         }
 
         all_images = []

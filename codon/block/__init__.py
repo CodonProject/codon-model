@@ -51,10 +51,25 @@ from codon.qat import (
 from .moe import Expert, MoE, MoEInfo, MoEOutput, ParallelExpert, ParallelMoE
 from .pixelshuffle import PixelShuffleUpSample, UnPixelShuffleDownSample
 from .transformer import (
+    DecoderLayer,
+    EncoderLayer,
     TransformerDecoderOutput,
     TransformerDenseDecoder,
+    TransformerEncoder,
+    TransformerEncoderOutput,
     TransformerMoEDecoder,
     _TransformerDecoder,
+    build_attention,
+    build_ffn,
+    build_norm,
+    build_residual,
+    register_attention,
+    register_ffn,
+    register_norm,
+    register_residual,
+)
+from codon.config import (
+    DecoderLayerConfig,
 )
 from .manifold import (
     MainfoldLoss,
@@ -150,10 +165,23 @@ __all__ = [
     'PixelShuffleUpSample',
     'UnPixelShuffleDownSample',
     # transformer
+    'DecoderLayer',
+    'EncoderLayer',
     '_TransformerDecoder',
     'TransformerDecoderOutput',
     'TransformerDenseDecoder',
+    'TransformerEncoder',
+    'TransformerEncoderOutput',
     'TransformerMoEDecoder',
+    'DecoderLayerConfig',
+    'build_attention',
+    'build_ffn',
+    'build_norm',
+    'build_residual',
+    'register_attention',
+    'register_ffn',
+    'register_norm',
+    'register_residual',
     # manifold
     'MainfoldLoss',
     'BasicManifoldLinear',

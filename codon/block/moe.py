@@ -82,7 +82,16 @@ class Expert(MLP):
     Attributes:
         See codon.block.mlp.MLP for attributes.
     '''
-    def __init__(self, in_features: int, hidden_features: int, out_features: int, use_gate: bool = False, dropout: float = 0.1):
+    def __init__(
+        self,
+        in_features: int,
+        hidden_features: int,
+        out_features: int,
+        use_gate: bool = False,
+        dropout: float = 0.1,
+        bias: bool = True,
+        use_swiglu: bool = False,
+    ):
         '''
         Initialize the Expert module.
 
@@ -92,13 +101,17 @@ class Expert(MLP):
             out_features (int): Number of output features.
             use_gate (bool, optional): Whether to use Gated MLP (e.g. SwiGLU). Defaults to False.
             dropout (float, optional): Dropout probability. Defaults to 0.1.
+            bias (bool, optional): Whether linear layers carry a bias. Defaults to True.
+            use_swiglu (bool, optional): Use the fused gate_up_proj SwiGLU layout. Defaults to False.
         '''
         super().__init__(
             in_features=in_features,
             hidden_features=hidden_features,
             out_features=out_features,
+            bias=bias,
             use_gate=use_gate,
-            dropout=dropout
+            dropout=dropout,
+            act_layer='swiglu' if use_swiglu else 'silu',
         )
 
 
@@ -128,6 +141,9 @@ class MoE(BasicModel):
         grouped_train_max_tokens: int = 1024,
         chunk_size: Optional[int] = None,
         recompute: bool = False,
+        use_swiglu: bool = False,
+        bias: bool = True,
+        dropout: float = 0.1,
     ):
         '''
         Initialize the MoE module.
@@ -163,6 +179,10 @@ class MoE(BasicModel):
             recompute (bool, optional): activation-checkpoint each chunk's expert compute during training,
                 recomputing the forward on backward and trading time for expert activation memory
                 (the `moe_act` style recompute from Megatron; like `ParallelMoE.recompute`).
+            use_swiglu (bool, optional): use the fused `gate_up_proj` SwiGLU layout for experts. Defaults to False.
+                (Per-expert fallback is used; `torch._grouped_mm` stacked paths stay on the plain/gated layouts.)
+            bias (bool, optional): whether expert linear layers carry a bias. Defaults to True.
+            dropout (float, optional): expert dropout probability. Defaults to 0.1.
         '''
         super().__init__()
         self.model_dim = model_dim
@@ -171,6 +191,9 @@ class MoE(BasicModel):
         self.num_shared_experts = num_shared_experts
         self.use_aux_loss = use_aux_loss
         self.use_gate = use_gate
+        self.use_swiglu = bool(use_swiglu)
+        self.expert_bias = bool(bias)
+        self.expert_dropout = float(dropout)
         # At inference, token counts at or below this use the fixed-shape dispatch (dense comb): static shapes, CUDA-Graph-friendly.
         self._dense_dispatch_tokens = 8
         self.grouped_gemm = grouped_gemm
@@ -185,13 +208,19 @@ class MoE(BasicModel):
         hidden_dim = self.hidden_features
 
         self.experts = nn.ModuleList([
-            Expert(model_dim, hidden_dim, model_dim, use_gate=use_gate) for _ in range(num_experts)
+            Expert(
+                model_dim, hidden_dim, model_dim,
+                use_gate=use_gate, dropout=dropout, bias=bias, use_swiglu=use_swiglu,
+            ) for _ in range(num_experts)
         ])
 
         self.shared_experts = None
         if num_shared_experts > 0:
             self.shared_experts = nn.ModuleList([
-                Expert(model_dim, hidden_dim, model_dim, use_gate=use_gate) for _ in range(num_shared_experts)
+                Expert(
+                    model_dim, hidden_dim, model_dim,
+                    use_gate=use_gate, dropout=dropout, bias=bias, use_swiglu=use_swiglu,
+                ) for _ in range(num_shared_experts)
             ])
         
         self.gate = nn.Linear(model_dim, num_experts, bias=False)
@@ -977,6 +1006,11 @@ class ParallelMoE(BasicModel):
             ParallelMoE: the parallel implementation, mathematically equivalent to `moe` (dropout / activation copied too).
         '''
         expert0 = moe.experts[0]
+        if getattr(moe, 'use_swiglu', False):
+            raise NotImplementedError(
+                'ParallelMoE does not support use_swiglu experts yet; '
+                'use MoE without ep_group or a gated/plain expert layout.'
+            )
         hidden_features = kwargs.pop('hidden_features', expert0.hidden_features)
         model = cls(
             model_dim=moe.model_dim,

@@ -70,6 +70,12 @@ def _cudnn_sdpa_eligible(query_states: torch.Tensor, dropout: float) -> bool:
         return False
     if dropout < 0.0 or dropout >= 1.0:
         return False
+    # cuDNN's dropout mask resolution is 1/16: a probability such as 0.1 is
+    # rejected at runtime ("No available kernel. Aborting execution.") and,
+    # under torch.compile, the fake-tensor call fails while tracing instead of
+    # reaching apply_attention's try/except fallback.
+    if dropout != 0.0 and abs(dropout * 16.0 - round(dropout * 16.0)) > 1e-9:
+        return False
     try:
         major, _ = torch.cuda.get_device_capability(query_states.device)
     except Exception:

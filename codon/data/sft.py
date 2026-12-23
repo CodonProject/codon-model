@@ -3,6 +3,8 @@ import json
 import os
 import random
 import re
+import threading
+from collections import OrderedDict
 from glob import glob
 from typing import Any, Optional, Sequence
 
@@ -413,6 +415,7 @@ class CodonSFT(CodonDataset):
         merge_turns: bool = True,
         patch_size: int = 12,
         audio_pool_stride: int = 8,
+        cache_bytes: int = 64 * 1024 * 1024,
     ) -> None:
         if two_turn_prob < 0 or three_turn_prob < 0:
             raise ValueError('turn probabilities must be non-negative')
@@ -438,6 +441,13 @@ class CodonSFT(CodonDataset):
         # Modality placeholder expansion parameters (must match the model: MotifChord+DINOv3 is 16, Whisper pooling is 8)
         self.patch_size = patch_size
         self.audio_pool_stride = audio_pool_stride
+        # LRU cache of built batches (tensor bytes budget). Re-encoding the
+        # same conversation every epoch is pure repeated work; cached values
+        # are shared read-only tensors.
+        self.cache_bytes = max(0, int(cache_bytes))
+        self._batch_cache: 'OrderedDict[int, tuple]' = OrderedDict()
+        self._batch_cache_used = 0
+        self._batch_cache_lock = threading.Lock()
 
         rows = self._load_rows(folder)
         if not rows:
@@ -600,12 +610,35 @@ class CodonSFT(CodonDataset):
     def __len__(self) -> int:
         return len(self.groups) // self.batch_size
 
+    @staticmethod
+    def _value_nbytes(value: Any) -> int:
+        if torch.is_tensor(value):
+            return value.numel() * value.element_size()
+        if isinstance(value, dict):
+            return sum(CodonSFT._value_nbytes(v) for v in value.values())
+        if isinstance(value, (list, tuple)):
+            return sum(CodonSFT._value_nbytes(v) for v in value)
+        return 0
+
+    def clear_cache(self) -> None:
+        with self._batch_cache_lock:
+            self._batch_cache.clear()
+            self._batch_cache_used = 0
+
     def __getitem__(self, idx: int) -> dict[str, Any]:
         length = len(self)
         if idx < 0:
             idx += length
         if idx < 0 or idx >= length:
             raise IndexError(f'index {idx} out of range for {length} batches')
+
+        budget = self.cache_bytes
+        if budget > 0:
+            with self._batch_cache_lock:
+                entry = self._batch_cache.get(idx)
+                if entry is not None:
+                    self._batch_cache.move_to_end(idx)
+                    return dict(entry[0])
 
         start = idx * self.batch_size
         end = start + self.batch_size
@@ -617,4 +650,17 @@ class CodonSFT(CodonDataset):
                 out[key] = torch.stack(vals)
             elif vals[0] is not None:
                 out[key] = [v for item in vals for v in item]
+
+        if budget > 0:
+            size = self._value_nbytes(out)
+            if size <= budget:
+                with self._batch_cache_lock:
+                    old = self._batch_cache.pop(idx, None)
+                    if old is not None:
+                        self._batch_cache_used -= old[1]
+                    while self._batch_cache and self._batch_cache_used + size > budget:
+                        _, evicted = self._batch_cache.popitem(last=False)
+                        self._batch_cache_used -= evicted[1]
+                    self._batch_cache[idx] = (out, size)
+                    self._batch_cache_used += size
         return out

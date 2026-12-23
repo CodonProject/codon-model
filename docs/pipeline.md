@@ -200,10 +200,16 @@ cfg = PretrainConfig(global_batch_tokens=32768, grad_accum_steps=4)  # 4 个微�
 - **分块交叉熵**：`ce_chunk_size > 0` 走 `chunked_cross_entropy`（只保留 token 分块的
   softmax 中间量，梯度照常回传）；默认 `0` 时 SFT 用
   `F.cross_entropy(logits[:, :-1, :].transpose(1, 2), labels[:, 1:])` 的 3-D 视图，
-  避免把 `[B*T, V]` 整块复制。`fused_linear_cross_entropy` 也留给能拿到 projection 前
-  hidden 的模型。`PretrainPipeline.evaluate()` 同样按 `self._ce_chunk_size` 分块
-  （`None` 时按 logits 大小自动解析），多卡评估按 rank 切分样本列表，并在设备上累加
-  总损失、末尾只同步一次。
+  避免把 `[B*T, V]` 整块复制。**Fused linear CE**：`PretrainConfig.fused_linear_ce` /
+  `SFTConfig.fused_linear_ce`（`None` = 自动：CUDA 且模型支持时开启；`True/False` 强制）。
+  开启后模型 forward 传 `return_last_hidden=True`，跳过 LM-head 投影并返回
+  `CausalLanguageModelOutput.last_hidden_state`，管线用
+  `fused_linear_cross_entropy(hidden, proj_out.weight, labels, bias, chunk_size, shift)`
+  逐 token 块做 linear+CE，不物化 `[tokens, vocab]` logits（`MotifA1` / `MotifA2` /
+  `MotifChord` 均已支持；`MotifA2` 的 MoE 路由 dropout 仍在训练模式生效）。
+  `PretrainPipeline.evaluate()` 同样走 fused 路径或按 `self._ce_chunk_size`
+  分块（`None` 时按 logits 大小自动解析），多卡评估按 rank 切分样本列表，并在设备上
+  累加总损失、末尾只同步一次。
 - **`compile_mode='auto'`**：CUDA 上且模型栈含 HyperStack、不含 GQA 类时选
   `reduce-overhead`（CUDA Graphs 对 dispatch 受限深栈最有用），其余保持 `default`
   （dense GQA 的 attention backward 在 CUDA Graph 下不稳）。
@@ -232,6 +238,29 @@ cfg = PretrainConfig(global_batch_tokens=32768, grad_accum_steps=4)  # 4 个微�
   学习率与维度 scale 拆成两个 0-dim 张量传入编译内核（`_lr_cache` 按
   `(dtype, device)` 每步最多 `fill_` 一次，`_scale_cache` 按矩阵形状常驻），
   `weight_decay` 也并入同一个编译内核，不同形状的参数不再互相触发 `fill_`。
+- **数据侧优化**：
+  - `ChunkedTokenStream` 的 token 缓冲改用 `array('q')`（8 B/token，无 Python
+    int 对象开销），`_drain_buffer` 用 `torch.frombuffer` 零拷贝视图后 `clone`，
+    避免对整块 Python list 逐元素建张量；`_extract_ids` / `_normalize_item` 对
+    tensor、numpy 数组、array、dict 记录不再先转成 Python list；
+    `shard_by_rank` 对已是 list 的输入不再整体复制（`world_size==1` 直接返回原对象）。
+  - `CodonSFT(cache_bytes=64 MiB)`：对 `__getitem__` 构建好的 batch 做按张量字节
+    估算的 LRU 缓存，跨 epoch 直接命中；`cache_bytes=0` 关闭，`clear_cache()` 手动清空。
+    实测 64 行/16 batch：冷 epoch 约 24.7→24.0 ms，热 epoch 约 27.6→0.01 ms。
+  - `TextFileDataset(token_cache_bytes=64 MiB)`：按条目缓存 tokenize 后的 segment
+    （LRU），避免每 epoch 重复读文件+编码；`token_cache_bytes=0` 关闭，
+    `state_dict()/load_state_dict()` 保留该字段并在值变化时清空缓存。
+  - `Session.to_tensors` 向量化：labels/attention_mask 由一次张量构造 + 布尔掩码赋值
+    生成，`*_patch_indices` 由 `torch.nonzero` 得到；实测 0.84→0.22 ms/sample。
+  - `PackedTokenizer.apply_chat_template` 对**单条纯文本消息**做有界 LRU 编码缓存
+    （上限 1024 条，key 含消息字典、`add_generation_prompt`、kwargs、`safe_rules`
+    与 `safe_escape` 快照），返回列表副本；多消息/多模态 content/非标量 kwargs 走
+    未缓存路径。`set_chat_template` 重建 fast tokenizer 时清空缓存。常见重复 system
+    prompt 的 SFT 冷 epoch 实测 42.3→22.3 ms（64 行）。
+  - SFT 多卡下 `_shard_stage_dataset` 对 map-style 数据集返回 `_LazyRankShard`
+    惰性视图（首次访问时才构建本地 batch，`setup()`/epoch 开始不再一次性编码全部
+    本地 batch）；list/tuple 输入仍返回分片后的 list，索引与 `shard_by_rank`
+    的 `pad=True` 循环补齐语义一致。
 
 ### 联合优化器（Muon + AdamW）
 
@@ -365,12 +394,26 @@ fp32 码表约 22.8 GiB——旧默认（整表 gather 到 rank0 内存）会直
   `Mismatch dtype ... Cannot dispatch to fused implementation` 警告并恢复融合内核；
   `MultiHeadAttention` 的逐头 QK-norm 改用 `NativeRMSNorm`（`nn.RMSNorm` + 同一 cast，
   保持 `weight` 参数名，旧 checkpoint 可直接加载）。
-- `MultiHeadAttention` 在 QK-norm（autocast 下被提升为 fp32）之后把 Q/K/V 恢复为
-  autocast 计算 dtype（fp16/bf16）再进行 attention 与 KV cache 更新，避免半精度训练
-  实际以 fp32 做 attention。`codon.ops.attention.apply_attention` 对受支持的 CUDA
+- `MultiHeadAttention` 在 QK-norm（autocast 下被提升为 fp32）之后、RoPE 之前把
+  Q/K 恢复为 autocast 计算 dtype（fp16/bf16），V 在进 attention 前同样恢复，再进行
+  attention 与 KV cache 更新，避免半精度训练实际以 fp32 做 RoPE/attention。
+  `codon.ops.attention.apply_attention` 对受支持的 CUDA
   fp16/bf16 形状（`head_dim <= 128` 且为 8 的倍数、compute capability ≥ 8、
-  `dropout < 1`）显式尝试 `SDPBackend.CUDNN_ATTENTION` 融合内核，不支持时回退默认后端
-  顺序；可用 `CODON_DISABLE_CUDNN_ATTENTION=1` 关闭该 opt-in。
+  `dropout` 为 0 或 1/16 的整数倍——cuDNN dropout mask 只有 1/16 分辨率，0.1 这类
+  概率会被判定为不适用并回退默认后端，避免 `torch.compile` 下 fake-tensor 调用直接
+  报 `No available kernel`）显式尝试 `SDPBackend.CUDNN_ATTENTION` 融合内核，不支持时
+  回退默认后端顺序；可用 `CODON_DISABLE_CUDNN_ATTENTION=1` 关闭该 opt-in。
+- **融合 RoPE**（`codon.ops.rope`）：`RotaryEmbedding.forward` 在 CUDA + Triton 可用且
+  输入为 fp16/bf16/fp32、`cos/sin` 沿前导维广播（标量 `start_pos` 的 prefill/decode
+  路径）、最后一维连续时，用单个 Triton kernel 同时完成前向与反向
+  （替代 eager 的 `x*cos + rotate_half(x)*sin` 多次逐元素 kernel）。支持 3D/4D
+  输入、任意前导 stride（`reshape_q` 产生的非连续 q/k 布局无需 copy）和部分旋转
+  （`rope_dim > 0` 的最后一段 slice）。`positions=...` 逐 batch 路径、维度不匹配、
+  CPU 张量、ONNX/torch.compile tracing 时自动回退 eager 公式。可用
+  `CODON_DISABLE_FUSED_ROPE=1` 关闭（见 `codon.ops.rope.fused_rope_eligible`）。
+  `test/test_fused_rope.py` 校验前/反向与 eager 等价（fp32/bf16/fp16、非连续布局、
+  部分旋转、decode 位置一致、FourierRoPE 与 autocast attention）。MotifA1
+  8 层 D=768 bf16 训练步实测约 34ms（eager RoPE 约 35–36ms）。
 
 ### RL 管线（DPO / GRPO）
 
@@ -522,7 +565,9 @@ SFT 额外在每阶段 epoch 跑完时导出阶段权重。
   Engram 感知优化器、ref 编译、GRPO 批量 rollout 与 old-logprob 复用（不接梯度累积）、
   EP + ZeRO-1 与 rank 分片数据流；
   Pretrain/SFT 均支持 `prefetch_batches` 数据预取、异步
-  `save_checkpoint(wait=False)` 与 `stream_shards=True` 流式分片；
+  `save_checkpoint(wait=False)` 与 `stream_shards=True` 流式分片；数据侧支持
+  `CodonSFT(cache_bytes=)` / `TextFileDataset(token_cache_bytes=)` 的 LRU 缓存、
+  tokenizer 单消息编码缓存、`Session.to_tensors` 向量化和 SFT 惰性 rank 分片视图；
   `generate()` 在 CUDA 上可启用 `DecodeGraph`（静态 KV 窗口 + graph replay）加速解码。
 
 ## 注意事项

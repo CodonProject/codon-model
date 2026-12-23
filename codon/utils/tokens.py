@@ -2,7 +2,9 @@ import json
 import os
 import zipfile
 import copy
+import threading
 import unicodedata
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from tokenizers  import Tokenizer, pre_tokenizers, decoders, normalizers
 from tokenizers.models import BPE
@@ -225,12 +227,26 @@ class PackedTokenizer(RemoteResourceMixin):
             '[': '[{safe}',
             '|': '{safe}|{safe}'
         }
+        # Bounded cache of single pure-text message encodings. SFT datasets
+        # frequently repeat the same system prompt (and sometimes user turns)
+        # across thousands of samples; caching the rendered token ids avoids
+        # re-running the Jinja chat template and BPE encoding for each sample.
+        self._message_cache: 'OrderedDict[Any, Tuple[int, ...]]' = OrderedDict()
+        self._message_cache_limit = 1024
+        self._message_cache_lock = threading.Lock()
 
         if isinstance(tokenizer, str):
             self.load(tokenizer)
         elif isinstance(tokenizer, Tokenizer):
             self._tokenizer = tokenizer
             self._update_fast_tokenizer()
+
+    def _clear_message_cache(self) -> None:
+        cache = getattr(self, '_message_cache', None)
+        if cache is None:
+            return
+        with self._message_cache_lock:
+            cache.clear()
 
     def _update_fast_tokenizer(self) -> None:
         '''
@@ -249,6 +265,7 @@ class PackedTokenizer(RemoteResourceMixin):
             chat_template=self.template,
             clean_up_tokenization_spaces=False
         )
+        self._clear_message_cache()
     
     def set_chat_template(self, template: str) -> 'PackedTokenizer':
         if not isinstance(template, str):
@@ -314,7 +331,9 @@ class PackedTokenizer(RemoteResourceMixin):
             return self._apply_safe_rules(content)
         elif isinstance(content, list):
             return [
-                {**item, 'text': self._sanitize_content(item['text'])} if item.get('type') == 'text' else item 
+                {**item, 'text': self._sanitize_content(item['text'])}
+                if isinstance(item, dict) and item.get('type') == 'text' and 'text' in item
+                else item
                 for item in content
             ]
         return content
@@ -326,11 +345,35 @@ class PackedTokenizer(RemoteResourceMixin):
         **kwargs
     ) -> List[int]:
         escape_id = self.ensure_escape()
-        
-        safe_messages = copy.deepcopy(messages)
-        for msg in safe_messages:
-            if 'content' in msg:
-                msg['content'] = self._sanitize_content(msg['content'])
+        cache_key = self._message_cache_key(messages, add_generation_prompt, kwargs)
+        if cache_key is not None:
+            with self._message_cache_lock:
+                cached = self._message_cache.get(cache_key)
+                if cached is not None:
+                    self._message_cache.move_to_end(cache_key)
+                    return list(cached)
+
+        # Only shallow-copy the outer containers: sanitizing rebuilds content
+        # lists/dicts, so caller-owned message objects (and any multimodal
+        # tensors nested in non-text blocks) are never mutated or deep-copied.
+        safe_messages = []
+        for msg in messages:
+            if isinstance(msg, dict) and 'content' in msg:
+                content = msg['content']
+                if isinstance(content, str):
+                    safe_messages.append({**msg, 'content': self._sanitize_content(content)})
+                elif isinstance(content, list):
+                    changed = any(
+                        isinstance(item, dict) and item.get('type') == 'text' and 'text' in item
+                        for item in content
+                    )
+                    safe_messages.append(
+                        {**msg, 'content': self._sanitize_content(content)} if changed else msg
+                    )
+                else:
+                    safe_messages.append(msg)
+            else:
+                safe_messages.append(msg)
         
         kwargs.pop('tokenize', None)
         
@@ -346,7 +389,49 @@ class PackedTokenizer(RemoteResourceMixin):
         if raw and isinstance(raw[0], list):
             raw = raw[0]
         
-        return [tid for tid in raw if tid != escape_id]
+        if escape_id in raw:
+            result = [tid for tid in raw if tid != escape_id]
+        else:
+            result = raw if isinstance(raw, list) else list(raw)
+
+        if cache_key is not None:
+            with self._message_cache_lock:
+                self._message_cache[cache_key] = tuple(result)
+                self._message_cache.move_to_end(cache_key)
+                while len(self._message_cache) > self._message_cache_limit:
+                    self._message_cache.popitem(last=False)
+        return result
+
+    def _message_cache_key(
+        self,
+        messages: Any,
+        add_generation_prompt: bool,
+        kwargs: Dict[str, Any],
+    ) -> Optional[Tuple[Any, ...]]:
+        '''
+        Build a cache key for a single pure-text chat message.
+
+        Returns ``None`` when the request contains anything that cannot be
+        represented by a stable hashable key (e.g. multimodal content blocks,
+        tools schemas or other structured template kwargs). Such requests
+        simply go through the uncached path.
+        '''
+        if isinstance(messages, tuple) or not isinstance(messages, list):
+            return None
+        if len(messages) != 1 or not isinstance(messages[0], dict):
+            return None
+        msg = messages[0]
+        if not isinstance(msg.get('content'), str):
+            return None
+        try:
+            msg_key = tuple(sorted(msg.items()))
+            kw_key = tuple(sorted(kwargs.items()))
+            rules_key = tuple(sorted(self.safe_rules.items()))
+            key = (msg_key, add_generation_prompt, kw_key, rules_key, self.safe_escape)
+            hash(key)
+        except (TypeError, ValueError):
+            return None
+        return key
 
     def encode(self, text: str, add_special_tokens: bool = False, apply_safe_rule: bool = True, **kwargs) -> List[int]:
         escape_id = self.ensure_escape()
@@ -355,7 +440,9 @@ class PackedTokenizer(RemoteResourceMixin):
         
         raw_ids = self.fast_tokenizer.encode(safe_text, add_special_tokens=add_special_tokens, **kwargs)
         
-        return [tid for tid in raw_ids if tid != escape_id]
+        if escape_id in raw_ids:
+            return [tid for tid in raw_ids if tid != escape_id]
+        return raw_ids if isinstance(raw_ids, list) else list(raw_ids)
     
     def decode(self, token_ids: List[int], skip_special_tokens: bool = False) -> str:
         return self.fast_tokenizer.decode(token_ids, skip_special_tokens=skip_special_tokens)

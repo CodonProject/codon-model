@@ -62,6 +62,27 @@ class TestCudnnSdpaDispatch(unittest.TestCase):
             self.assertFalse(_cudnn_sdpa_eligible(
                 torch.randn(1, 2, 8, 12, dtype=torch.bfloat16, device='cuda'), 0.0))
             self.assertFalse(_cudnn_sdpa_eligible(q, 1.0))
+            # cuDNN dropout masks have 1/16 resolution; 0.1 is not supported
+            self.assertFalse(_cudnn_sdpa_eligible(q, 0.1))
+            self.assertFalse(_cudnn_sdpa_eligible(q, 0.3))
+            self.assertTrue(_cudnn_sdpa_eligible(q, 0.0625))
+            self.assertTrue(_cudnn_sdpa_eligible(q, 0.125))
+
+    @unittest.skipIf(_CUDA_SKIP, 'CUDA required')
+    def test_compiled_attention_with_unsupported_dropout_falls_back(self):
+        torch.manual_seed(0)
+        block = mha_mod.MultiHeadAttention(
+            hidden_size=64, num_heads=4, num_kv_heads=2, use_qk_norm=True,
+            use_gate=True, bias=False, is_causal=True, dropout=0.1,
+        ).cuda().eval()
+        x = torch.randn(2, 128, 64, device='cuda')
+        with torch.no_grad(), torch.autocast(device_type='cuda', dtype=torch.bfloat16):
+            eager_out = block(x).output
+            compiled = torch.compile(block, backend='eager')
+            compiled_out = compiled(x).output
+        self.assertEqual(compiled_out.dtype, torch.bfloat16)
+        self.assertTrue(torch.isfinite(compiled_out.float()).all())
+        torch.testing.assert_close(compiled_out.float(), eager_out.float(), atol=1e-2, rtol=1e-2)
 
     @unittest.skipIf(_CUDA_SKIP, 'CUDA required')
     def test_eligible_call_selects_cudnn_backend(self):

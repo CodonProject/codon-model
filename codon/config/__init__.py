@@ -62,6 +62,23 @@ def _copy_default(val: Any) -> Any:
     return val
 
 
+def _config_target(rule: Any) -> Optional[type]:
+    """Return the BasicConfig subclass targeted by a schema rule, if any.
+
+    Handles both ``SomeConfig`` and ``Optional[SomeConfig]`` / ``Union[SomeConfig, None]``.
+    """
+    if isinstance(rule, type) and issubclass(rule, BasicConfig):
+        return rule
+    if isinstance(rule, tuple):
+        candidates = [
+            r for r in rule
+            if isinstance(r, type) and issubclass(r, BasicConfig) and r is not type(None)
+        ]
+        if len(candidates) == 1:
+            return candidates[0]
+    return None
+
+
 # Field metadata (like dataclasses.field, for advanced cases)
 class _FieldSpec:
     __slots__ = ('default', 'default_factory', 'validator', 'description')
@@ -144,6 +161,10 @@ class BasicConfig:
                 return default
         return self.resolve_value(current)
 
+    def keys(self):
+        """Return the config keys (enables ``dict(cfg)`` / ``**cfg`` unpacking)."""
+        return self._data.keys()
+
     def set_by_path(self, path: str, value: Any) -> None:
         self._check_frozen()
         keys = path.split('.')
@@ -153,8 +174,8 @@ class BasicConfig:
                 raise TypeError(f"cannot descend into '{k}': parent is {type(current).__name__}, not a config node")
             if k not in current._data:
                 schema = getattr(current, '__schema__', {})
-                target_cls = schema.get(k)
-                if isinstance(target_cls, type) and issubclass(target_cls, BasicConfig):
+                target_cls = _config_target(schema.get(k))
+                if target_cls is not None:
                     current._data[k] = target_cls()
                 else:
                     current._data[k] = BasicConfig()
@@ -163,9 +184,9 @@ class BasicConfig:
         if not isinstance(current, BasicConfig):
             raise TypeError(f"cannot set '{final_key}': parent is {type(current).__name__}, not a config node")
         schema = getattr(current, '__schema__', {})
-        target_cls = schema.get(final_key)
+        target_cls = _config_target(schema.get(final_key))
         if isinstance(value, dict):
-            if isinstance(target_cls, type) and issubclass(target_cls, BasicConfig):
+            if target_cls is not None:
                 current._data[final_key] = target_cls(**value)
             else:
                 current._data[final_key] = BasicConfig(**value)
@@ -180,8 +201,8 @@ class BasicConfig:
         schema = getattr(self, '__schema__', {})
         for key, value in other.items():
             if isinstance(value, dict):
-                target_cls = schema.get(key)
-                if isinstance(target_cls, type) and issubclass(target_cls, BasicConfig):
+                target_cls = _config_target(schema.get(key))
+                if target_cls is not None:
                     if key in self._data and isinstance(self._data[key], target_cls):
                         self._data[key].update(value)
                     else:
@@ -424,9 +445,9 @@ class BasicConfig:
             return
         self._check_frozen()
         schema = getattr(self, '__schema__', {})
-        target_cls = schema.get(key)
+        target_cls = _config_target(schema.get(key))
         if isinstance(value, dict):
-            if isinstance(target_cls, type) and issubclass(target_cls, BasicConfig):
+            if target_cls is not None:
                 if key in self._data and isinstance(self._data[key], target_cls):
                     self._data[key].update(value)
                 else:
@@ -452,7 +473,13 @@ class BasicConfig:
     def __setitem__(self, key: str, value: Any) -> None:
         self._check_frozen()
         if isinstance(value, dict):
-            if key in self._data and isinstance(self._data[key], BasicConfig):
+            target_cls = _config_target(getattr(self, '__schema__', {}).get(key))
+            if target_cls is not None:
+                if key in self._data and isinstance(self._data[key], target_cls):
+                    self._data[key].update(value)
+                else:
+                    self._data[key] = target_cls(**value)
+            elif key in self._data and isinstance(self._data[key], BasicConfig):
                 self._data[key].update(value)
             else:
                 self._data[key] = BasicConfig(**value)
@@ -480,6 +507,12 @@ class BasicConfig:
 
     def __len__(self) -> int:
         return len(self._data)
+
+    def __eq__(self, other: Any) -> bool:
+        """Configs are equal when they have the same type and the same data."""
+        if not isinstance(other, BasicConfig):
+            return NotImplemented
+        return type(self) is type(other) and self.to_dict() == other.to_dict()
 
     def __repr__(self) -> str:
         return json.dumps(self.to_safe_dict(), indent=4, ensure_ascii=False)
@@ -622,3 +655,17 @@ def configclass(cls: type) -> type:
 
     new_cls = type(cls.__name__, (cls, BasicConfig), namespace)
     return new_cls
+
+
+from .transformer import (  # noqa: E402  (re-exported after the framework is defined)
+    DecoderLayerConfig,
+    attention_kwargs_from_legacy,
+)
+
+__all__ = [
+    'BasicConfig',
+    'field',
+    'configclass',
+    'DecoderLayerConfig',
+    'attention_kwargs_from_legacy',
+]

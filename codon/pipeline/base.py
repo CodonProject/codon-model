@@ -289,6 +289,51 @@ def resolve_ce_chunk_size(value, model=None, batch_size: int = 1,
     return int(max(1, _AUTO_CE_CHUNK_TARGET_BYTES // max(1, vocab * 2)))
 
 
+def supports_fused_linear_ce(model) -> bool:
+    '''Whether ``model`` can skip its LM projection and expose pre-projection hidden states.
+
+    Requires ``forward(..., return_last_hidden=True)`` and a ``proj_out`` linear
+    layer whose ``weight`` (and optional ``bias``) builds the LM logits.
+    '''
+    if model is None:
+        return False
+    proj = getattr(model, 'proj_out', None)
+    if proj is None or getattr(proj, 'weight', None) is None:
+        return False
+    try:
+        params = inspect.signature(model.forward).parameters
+    except (TypeError, ValueError):
+        return False
+    return 'return_last_hidden' in params
+
+
+def resolve_fused_linear_ce(value, model=None, device=None) -> bool:
+    '''Resolve ``fused_linear_ce``: explicit bool wins, ``None`` = auto.
+
+    Auto is on for CUDA training on a model that supports returning pre-projection
+    hidden states; CPU/eager tests keep the plain logits path unless explicitly
+    enabled.  Explicit ``True`` on an unsupported model raises ValueError.
+    '''
+    supported = supports_fused_linear_ce(model)
+    if value is not None:
+        enabled = bool(value)
+        if enabled and not supported:
+            raise ValueError(
+                'fused_linear_ce=True requires a model with proj_out and '
+                'forward(..., return_last_hidden=True)')
+        return enabled
+    if not supported:
+        return False
+    if device is None:
+        device = getattr(model, 'device', None)
+    if device is None:
+        return False
+    try:
+        return torch.device(device).type == 'cuda'
+    except (TypeError, RuntimeError):
+        return False
+
+
 def resolve_prefetch_batches(value, device=None) -> int:
     '''Resolve ``prefetch_batches``: explicit int wins, ``None`` = auto (2 on CUDA, else 0).'''
     if value is not None:

@@ -4,13 +4,13 @@ from codon.pipeline.base import (
     BasicPipeline, move_to_device, resolve_compile_mode, select_model_kwargs,
     slice_batch_value, split_chunk_slices, enable_auto_kda_compile,
     resolve_ce_chunk_size, resolve_gradient_checkpointing,
-    resolve_prefetch_batches,
+    resolve_prefetch_batches, resolve_fused_linear_ce,
 )
 from codon.pipeline.callback import Callback
 from codon.pipeline.callbacks import AutoCheckpoint, ProgressBar
 from codon.model.types.language import CausalLanguageModel, CausalLanguageModelOutput
 from codon.optim import RowSparseAdam, build_adamw
-from codon.loss.cross_entropy import chunked_cross_entropy
+from codon.loss.cross_entropy import chunked_cross_entropy, fused_linear_cross_entropy
 from codon.utils.tokens import PackedTokenizer
 from codon.utils.media import modal_config
 from codon.block.engram import Engram
@@ -20,6 +20,49 @@ from tqdm import tqdm
 
 
 _LoraTarget = Union[str, type, List[Union[str, type]]]
+
+
+class _LazyRankShard:
+    '''Lazy rank-local view over a map-style stage dataset (world > 1).
+
+    Materialising ``[dataset[i] for i in range(rank, n, world)]`` up front
+    forces every local batch (including CodonSFT session encoding) to be built
+    at setup()/epoch start, and it also computes batches that may never be
+    consumed (``steps_per_epoch`` cap, interruption).  This view builds each
+    batch on first access instead.  With ``pad=True`` the local indices are
+    cycled to ``ceil(len(dataset) / world)`` positions exactly like
+    :func:`codon.distributed.shard_by_rank`.
+    '''
+
+    def __init__(self, dataset: Any, rank: int, world: int, *, pad: bool = False):
+        self.dataset = dataset
+        self.rank = int(rank)
+        self.world = max(1, int(world))
+        self._indices = range(self.rank, len(dataset), self.world)
+        local = len(self._indices)
+        target = (len(dataset) + self.world - 1) // self.world if local else 0
+        self._length = max(local, target) if (pad and local) else local
+
+    def __len__(self) -> int:
+        return self._length
+
+    def _local_index(self, i: int) -> int:
+        n = len(self._indices)
+        if i >= n:
+            i = (i - n) % n
+        return self._indices[i]
+
+    def __getitem__(self, i: int):
+        if i < 0:
+            i += self._length
+        if i < 0 or i >= self._length:
+            raise IndexError(f'index {i} out of range for {self._length} local batches')
+        return self.dataset[self._local_index(i)]
+
+    def __iter__(self):
+        for i in range(self._length):
+            yield self[i]
+
 
 @configclass
 class LoRAConfig:
@@ -57,6 +100,9 @@ class SFTConfig:
     # None = auto: chunk when the full [tokens, vocab] logits are large (>32 MiB);
     # 0 = force off; >0 = fixed token chunk.
     ce_chunk_size: Optional[int] = field(default=None)
+    # Fused linear cross-entropy (skip LM-head projection; chunked linear + CE).
+    # None = auto (CUDA on supported models), False = off, True = force on.
+    fused_linear_ce: Optional[bool] = field(default=None)
     # Background batch prefetch depth for the training loop (0 = disabled).
     # None = auto: 2 on CUDA, 0 on CPU.
     prefetch_batches: Optional[int] = field(default=None)
@@ -332,6 +378,10 @@ class SFTPipeline(BasicPipeline):
             batch_size=getattr(config, 'batch_size', 1) or 1,
             seq_len=getattr(config, 'pad_length', None) or None,
         )
+        self._fused_linear_ce = resolve_fused_linear_ce(
+            getattr(config, 'fused_linear_ce', None),
+            model=self._model, device=self.device)
+        self._fused_ce_chunk_size = self._ce_chunk_size or 1024
         self._prefetch_batches = resolve_prefetch_batches(
             getattr(config, 'prefetch_batches', None), device=self.device)
         self._kda_auto_compile = {'compile_forward': 0, 'compile_train': 0}
@@ -601,15 +651,14 @@ class SFTPipeline(BasicPipeline):
         if isinstance(dataset, (list, tuple)):
             return shard_by_rank(dataset, rank, world, pad=pad)
         try:
-            n = len(dataset)
+            len(dataset)
         except TypeError:
             return dataset
-        local = [dataset[i] for i in range(rank, n, world)]
-        if pad and local:
-            target = (n + world - 1) // world
-            if len(local) < target:
-                local = local + [local[i % len(local)] for i in range(target - len(local))]
-        return local
+        # Map-style dataset: expose a lazy rank-local index view instead of
+        # eagerly building every local batch when setup() asks for its length
+        # or when an epoch starts.  list/tuple inputs keep their list return
+        # (callers and tests rely on that).
+        return _LazyRankShard(dataset, rank, world, pad=pad)
 
     @staticmethod
     def _epoch_to_stage_pos(epoch: int, stages: List[SFTStage]):
@@ -652,18 +701,31 @@ class SFTPipeline(BasicPipeline):
         the returned CE stays unscaled so logging can weight by token count.
         '''
         with torch.autocast(device_type=self.device.type, dtype=self._amp_dtype()):
-            output: CausalLanguageModelOutput = self.model(**model_kwargs)
             ce_chunk = int(getattr(self, '_ce_chunk_size', 0) or 0)
-            if ce_chunk > 0:
-                loss = chunked_cross_entropy(
-                    output.logits, labels, ignore_index=-100,
-                    chunk_size=ce_chunk, shift=True)
+            if getattr(self, '_fused_linear_ce', False):
+                output: CausalLanguageModelOutput = self.model(
+                    **model_kwargs, return_last_hidden=True)
+                if output.last_hidden_state is None:
+                    raise RuntimeError(
+                        'fused_linear_ce is enabled but the model returned no last_hidden_state')
+                proj = self._model.proj_out
+                loss = fused_linear_cross_entropy(
+                    output.last_hidden_state, proj.weight, labels,
+                    getattr(proj, 'bias', None), ignore_index=-100,
+                    chunk_size=getattr(self, '_fused_ce_chunk_size', 1024),
+                    shift=True)
             else:
-                # Same as the reference script: cross-entropy after shifting.
-                # Passing the transposed 3-D view lets cross_entropy run over
-                # (N, C, d1) without copy-reshaping the whole [B*T, V] tensor.
-                loss = F.cross_entropy(
-                    output.logits[:, :-1, :].transpose(1, 2), labels[:, 1:])
+                output = self.model(**model_kwargs)
+                if ce_chunk > 0:
+                    loss = chunked_cross_entropy(
+                        output.logits, labels, ignore_index=-100,
+                        chunk_size=ce_chunk, shift=True)
+                else:
+                    # Same as the reference script: cross-entropy after shifting.
+                    # Passing the transposed 3-D view lets cross_entropy run over
+                    # (N, C, d1) without copy-reshaping the whole [B*T, V] tensor.
+                    loss = F.cross_entropy(
+                        output.logits[:, :-1, :].transpose(1, 2), labels[:, 1:])
             if output.aux_loss is not None:
                 loss = loss + self._aux_weight * output.aux_loss
         (loss * loss_scale).backward()

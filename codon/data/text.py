@@ -1,6 +1,7 @@
 import os
 import random
 import bisect
+from collections import OrderedDict
 from typing import List, Optional, Dict, Any, Union
 
 import pyarrow.parquet as pq
@@ -31,6 +32,10 @@ class TextFileDataset(CodonDataset):
         cache_size (int): Number of row groups to keep in cache (for Parquet lazy mode only).
         lazy_mode (bool): If True (default), load data on demand.
             If False, preload all data at initialization (shows progress bar).
+        token_cache_bytes (int): Approximate byte budget for caching tokenized
+            segments per item (LRU). Avoids re-reading/re-tokenizing the same
+            text on repeated epochs. 0 disables the cache. Ignored when
+            ``tokenizer`` is None.
     """
 
     def __init__(
@@ -46,6 +51,7 @@ class TextFileDataset(CodonDataset):
         seed: Optional[int] = None,
         cache_size: int = 4,
         lazy_mode: bool = True,          # new parameter
+        token_cache_bytes: int = 64 * 1024 * 1024,
     ) -> None:
         self.root = os.path.abspath(root)
         self.recursive = recursive
@@ -58,6 +64,9 @@ class TextFileDataset(CodonDataset):
         self.seed = seed
         self.cache_size = cache_size
         self.lazy_mode = lazy_mode
+        self.token_cache_bytes = max(0, int(token_cache_bytes))
+        self._token_cache: 'OrderedDict[int, tuple]' = OrderedDict()
+        self._token_cache_used = 0
 
         if tokenizer is not None and seq_len is None:
             raise ValueError("seq_len must be provided when tokenizer is given.")
@@ -70,6 +79,9 @@ class TextFileDataset(CodonDataset):
         self.parquet_file = None
         self.row_group_cache = {}
         self.cache_order = []
+        if hasattr(self, '_token_cache'):
+            self._token_cache.clear()
+            self._token_cache_used = 0
 
         self.files = []          # list of file paths (or dummy for parquet)
         self.data = None         # preloaded data when lazy_mode=False
@@ -159,45 +171,79 @@ class TextFileDataset(CodonDataset):
             return self.total_rows
         return len(self.files)
 
+    # Rough per-object sizes for the token cache budget (list of token ints +
+    # per-segment list overhead), avoiding expensive recursive sys.getsizeof
+    # walks on every insertion.
+    _TOKEN_BYTES_ESTIMATE = 36
+    _SEGMENT_BYTES_ESTIMATE = 120
+
+    @classmethod
+    def _segments_nbytes(cls, segments: List[List[int]]) -> int:
+        return (
+            len(segments) * cls._SEGMENT_BYTES_ESTIMATE
+            + sum(len(seg) for seg in segments) * cls._TOKEN_BYTES_ESTIMATE
+        )
+
+    def _get_cached_tokens(self, idx: int):
+        entry = self._token_cache.get(idx)
+        if entry is None:
+            return None
+        self._token_cache.move_to_end(idx)
+        return entry[0]
+
+    def _put_cached_tokens(self, idx: int, segments: List[List[int]]) -> None:
+        budget = self.token_cache_bytes
+        size = self._segments_nbytes(segments)
+        if budget <= 0 or size > budget:
+            return
+        old = self._token_cache.pop(idx, None)
+        if old is not None:
+            self._token_cache_used -= old[1]
+        while self._token_cache and self._token_cache_used + size > budget:
+            _, evicted = self._token_cache.popitem(last=False)
+            self._token_cache_used -= evicted[1]
+        self._token_cache[idx] = (segments, size)
+        self._token_cache_used += size
+
+    def _load_content(self, idx: int) -> str:
+        if not self.lazy_mode:
+            return self.data[idx]
+        if self.is_parquet:
+            rg_idx = bisect.bisect_right(self.row_group_offsets, idx) - 1
+            offset = idx - self.row_group_offsets[rg_idx]
+            table = self._get_row_group_table(rg_idx)
+            content = table['content'][offset].as_py()
+            return "" if content is None else content
+        path = self.files[idx]
+        try:
+            with open(path, 'r', encoding=self.encoding) as f:
+                return f.read()
+        except Exception as e:
+            raise IOError(f"Failed to read '{path}': {e}")
+
     def __getitem__(self, idx: int) -> Union[str, List[List[int]], tuple]:
         if idx < 0 or idx >= len(self):
             raise IndexError(f"Index {idx} out of range (0-{len(self)-1})")
 
-        if not self.lazy_mode:
-            # Preloaded mode: content is already in self.data
-            content = self.data[idx]
-            if self.is_parquet:
-                path = f"parquet_row_{idx}"
-            else:
-                path = self.files[idx]
-        else:
-            # Lazy mode: load on demand
-            if self.is_parquet:
-                rg_idx = bisect.bisect_right(self.row_group_offsets, idx) - 1
-                offset = idx - self.row_group_offsets[rg_idx]
-                table = self._get_row_group_table(rg_idx)
-                content = table['content'][offset].as_py()
-                if content is None:
-                    content = ""
-                path = f"parquet_row_{idx}"
-            else:
-                path = self.files[idx]
-                try:
-                    with open(path, 'r', encoding=self.encoding) as f:
-                        content = f.read()
-                except Exception as e:
-                    raise IOError(f"Failed to read '{path}': {e}")
+        path = f"parquet_row_{idx}" if self.is_parquet else self.files[idx]
 
-        # Tokenize if requested
         if self.tokenizer is not None:
-            token_ids = self.tokenizer.encode(content, apply_safe_rule=False, add_special_tokens=False)
-            segments = []
-            for i in range(0, len(token_ids), self.seq_len):
-                seg = token_ids[i:i + self.seq_len]
-                if self.drop_last and len(seg) < self.seq_len:
-                    continue
-                segments.append(seg)
-            content = segments
+            cached = self._get_cached_tokens(idx)
+            if cached is not None:
+                content = cached
+            else:
+                raw = self._load_content(idx)
+                token_ids = self.tokenizer.encode(raw, apply_safe_rule=False, add_special_tokens=False)
+                segments = []
+                for i in range(0, len(token_ids), self.seq_len):
+                    seg = token_ids[i:i + self.seq_len]
+                    if self.drop_last and len(seg) < self.seq_len:
+                        continue
+                    segments.append(seg)
+                content = segments
+                self._put_cached_tokens(idx, content)
+        else:
+            content = self._load_content(idx)
 
         if self.return_path:
             return path, content
@@ -234,6 +280,7 @@ class TextFileDataset(CodonDataset):
             'cache_size': self.cache_size,
             'lazy_mode': self.lazy_mode,
             'is_parquet': self.is_parquet,
+            'token_cache_bytes': self.token_cache_bytes,
         }
         if self.is_parquet:
             state['parquet_path'] = self.parquet_path
@@ -253,6 +300,11 @@ class TextFileDataset(CodonDataset):
         self.seed = state.get('seed', self.seed)
         self.cache_size = state.get('cache_size', self.cache_size)
         self.lazy_mode = state.get('lazy_mode', self.lazy_mode)
+        token_cache_bytes = state.get('token_cache_bytes', self.token_cache_bytes)
+        if token_cache_bytes != self.token_cache_bytes:
+            self.token_cache_bytes = max(0, int(token_cache_bytes))
+            self._token_cache.clear()
+            self._token_cache_used = 0
 
         is_parquet = state.get('is_parquet', False)
         if is_parquet:

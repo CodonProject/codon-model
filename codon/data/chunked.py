@@ -1,3 +1,5 @@
+from array import array as _int_array
+
 import torch
 from typing import Any, Dict, Iterable, Iterator, List, Union, TYPE_CHECKING
 
@@ -76,7 +78,11 @@ class ChunkedTokenStream(CodonIterableDataset):
         self.eos_token_id = eos_token_id
         self.rank = rank
         self.world_size = world_size
-        self._token_buffer: List[int] = []
+        # A packed `array('q')` keeps the token buffer compact (8 bytes/token,
+        # no per-int object overhead) and lets `_drain_buffer` build tensors
+        # with zero-copy `torch.frombuffer` instead of converting a Python
+        # list element-by-element.
+        self._token_buffer = _int_array('q')
         self._upstream_offset: int = 0
 
     def state_dict(self) -> Dict[str, Any]:
@@ -100,11 +106,12 @@ class ChunkedTokenStream(CodonIterableDataset):
             state (Dict[str, Any]): State previously produced by
                 :meth:`state_dict`.
         '''
-        self._token_buffer = list(state.get('token_buffer', []))
+        self._token_buffer = _int_array('q')
+        self._extend_tokens(state.get('token_buffer', []))
         self._upstream_offset = int(state.get('upstream_offset', 0))
 
     @staticmethod
-    def _extract_ids(record: Any) -> List[int]:
+    def _extract_ids(record: Any) -> Any:
         '''
         Pull token ids out of a single upstream record.
 
@@ -113,14 +120,16 @@ class ChunkedTokenStream(CodonIterableDataset):
                 of ints.
 
         Returns:
-            List[int]: Token id list for the record.
+            Token ids for the record (list/array/tensor of ints).
         '''
         if isinstance(record, dict):
-            return list(record['input_ids'])
-        return list(record)
+            return record['input_ids']
+        if not isinstance(record, (list, tuple, _int_array, torch.Tensor)) and hasattr(record, 'tolist'):
+            return record.tolist()
+        return record
 
     @staticmethod
-    def _normalize_item(item: Any) -> Iterator[List[int]]:
+    def _normalize_item(item: Any) -> Iterator[Any]:
         '''
         Coerce one upstream item into one or more token-id lists.
 
@@ -129,20 +138,42 @@ class ChunkedTokenStream(CodonIterableDataset):
                 or record dicts).
 
         Returns:
-            Iterator[List[int]]: One token-id list per record in ``item``.
+            Iterator[Any]: One record's token ids per element in ``item``.
         '''
         if isinstance(item, dict):
-            yield list(item['input_ids'])
+            yield item['input_ids']
             return
-        if (
-            isinstance(item, (list, tuple))
-            and len(item) > 0
-            and isinstance(item[0], (list, tuple, dict))
-        ):
-            for record in item:
-                yield ChunkedTokenStream._extract_ids(record)
-            return
-        yield list(item)
+        if isinstance(item, (list, tuple)) and len(item) > 0:
+            first = item[0]
+            if isinstance(first, (list, tuple, dict, _int_array, torch.Tensor)) or (
+                hasattr(first, 'tolist') and not isinstance(first, (str, bytes))
+            ):
+                for record in item:
+                    yield ChunkedTokenStream._extract_ids(record)
+                return
+        yield item
+
+    def _extend_tokens(self, ids: Any) -> None:
+        '''
+        Append token ids to the compact buffer.
+
+        Accepts lists/tuples/arrays directly, converts tensors and numpy arrays
+        via ``tolist()``, and retries element-wise if an iterable yields
+        non-int-compatible values (e.g. numpy scalars).
+        '''
+        if not isinstance(ids, (list, tuple, _int_array)):
+            if hasattr(ids, 'tolist'):
+                ids = ids.tolist()
+            else:
+                ids = list(ids)
+        before = len(self._token_buffer)
+        try:
+            self._token_buffer.extend(ids)
+        except (TypeError, OverflowError):
+            # array.extend may have appended a prefix before failing; roll the
+            # buffer back so the retry cannot duplicate tokens.
+            del self._token_buffer[before:]
+            self._token_buffer.extend(int(x) for x in ids)
 
     def _drain_buffer(self) -> Iterator[Any]:
         '''
@@ -155,10 +186,11 @@ class ChunkedTokenStream(CodonIterableDataset):
         if n_chunks == 0:
             return
         consumed = n_chunks * self.chunk_len
-        # Build one tensor for the whole drained region instead of slicing a
-        # Python list once per chunk (O(n^2) copies when a single record yields
-        # a very large token buffer).
-        tensor = torch.tensor(self._token_buffer[:consumed], dtype=torch.long)
+        # Zero-copy view over the compact buffer, then clone so the yielded
+        # tensors stay valid after the buffer shrinks.
+        tensor = torch.frombuffer(
+            self._token_buffer, dtype=torch.int64, count=consumed
+        ).clone()
         del self._token_buffer[:consumed]
         tensor = tensor.view(n_chunks, self.batch_size, self.seq_len + 1)
         for i in range(n_chunks):
@@ -198,7 +230,7 @@ class ChunkedTokenStream(CodonIterableDataset):
                 # a single EOS per batch keeps resume offsets aligned.
                 if owned:
                     for ids in self._normalize_item(wrapper[i]):
-                        self._token_buffer.extend(ids)
+                        self._extend_tokens(ids)
                         self._token_buffer.append(self.eos_token_id)
                 self._upstream_offset = global_index + 1
                 if owned:
@@ -216,7 +248,7 @@ class ChunkedTokenStream(CodonIterableDataset):
             owned = index % self.world_size == self.rank
             if owned:
                 for ids in self._normalize_item(item):
-                    self._token_buffer.extend(ids)
+                    self._extend_tokens(ids)
                     self._token_buffer.append(self.eos_token_id)
             index += 1
             self._upstream_offset = index

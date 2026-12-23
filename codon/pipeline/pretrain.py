@@ -4,7 +4,7 @@ from codon.pipeline.base import (
     BasicPipeline, move_to_device, resolve_compile_mode,
     slice_batch_value, split_chunk_slices, enable_auto_kda_compile,
     resolve_ce_chunk_size, resolve_gradient_checkpointing,
-    resolve_prefetch_batches,
+    resolve_prefetch_batches, resolve_fused_linear_ce,
 )
 from codon.pipeline.callback import Callback
 from codon.pipeline.callbacks import AutoCheckpoint, ProgressBar
@@ -13,7 +13,7 @@ from codon.block.engram import Engram
 from codon.optim import (
     build_adamw, JointOptimizer, Muon, RowSparseAdam, ZeroRedundancyOptimizer,
 )
-from codon.loss.cross_entropy import chunked_cross_entropy
+from codon.loss.cross_entropy import chunked_cross_entropy, fused_linear_cross_entropy
 from codon.utils.plan import ContextTrainingPlanner, StatefulPlanRunner, Stage, TrainingPlan
 
 import math
@@ -52,6 +52,10 @@ class PretrainConfig:
     # None = auto: chunk when the full logits are large (>32 MiB); 0 = force off;
     # >0 = fixed token chunk.
     ce_chunk_size: Optional[int] = field(default=None)
+    # Fused linear cross-entropy: skip the LM-head projection in the model and
+    # compute linear + CE chunk by chunk (never materialises [tokens, vocab] logits).
+    # None = auto (CUDA on supported models), False = off, True = force on.
+    fused_linear_ce: Optional[bool] = field(default=None)
     # Background batch prefetch depth for the training loop (0 = disabled). CPU
     # tensors are pinned and copied with non_blocking=True when available.
     # None = auto: 2 on CUDA, 0 on CPU.
@@ -277,6 +281,10 @@ class PretrainPipeline(BasicPipeline):
         self._ce_chunk_size = resolve_ce_chunk_size(
             getattr(config, 'ce_chunk_size', None),
             model=self._model, seq_len=target_context)
+        self._fused_linear_ce = resolve_fused_linear_ce(
+            getattr(config, 'fused_linear_ce', None),
+            model=self._model, device=self.device)
+        self._fused_ce_chunk_size = self._ce_chunk_size or 1024
         self._prefetch_batches = resolve_prefetch_batches(
             getattr(config, 'prefetch_batches', None), device=self.device)
         self._kda_auto_compile = {'compile_forward': 0, 'compile_train': 0}
@@ -733,14 +741,26 @@ class PretrainPipeline(BasicPipeline):
         The returned loss stays unscaled so logging can weight by token count.
         '''
         with torch.autocast(device_type=self.device.type, dtype=self._amp_dtype()):
-            output: CausalLanguageModelOutput = self.model(**model_kwargs)
             ce_chunk = int(getattr(self, '_ce_chunk_size', 0) or 0)
-            if ce_chunk > 0:
-                loss = chunked_cross_entropy(
-                    output.logits, labels, ignore_index=-100, chunk_size=ce_chunk)
+            if getattr(self, '_fused_linear_ce', False):
+                output: CausalLanguageModelOutput = self.model(
+                    **model_kwargs, return_last_hidden=True)
+                if output.last_hidden_state is None:
+                    raise RuntimeError(
+                        'fused_linear_ce is enabled but the model returned no last_hidden_state')
+                proj = self._model.proj_out
+                loss = fused_linear_cross_entropy(
+                    output.last_hidden_state, proj.weight, labels,
+                    getattr(proj, 'bias', None), ignore_index=-100,
+                    chunk_size=getattr(self, '_fused_ce_chunk_size', 1024))
             else:
-                loss = F.cross_entropy(
-                    output.logits.view(-1, output.logits.size(-1)), labels.view(-1))
+                output = self.model(**model_kwargs)
+                if ce_chunk > 0:
+                    loss = chunked_cross_entropy(
+                        output.logits, labels, ignore_index=-100, chunk_size=ce_chunk)
+                else:
+                    loss = F.cross_entropy(
+                        output.logits.view(-1, output.logits.size(-1)), labels.view(-1))
             if output.aux_loss is not None:
                 loss = loss + output.aux_loss
         (loss * loss_scale).backward()
@@ -1226,6 +1246,7 @@ class PretrainPipeline(BasicPipeline):
         was_training = self._model.training
         self._model.eval()
         ce_chunk = int(getattr(self, '_ce_chunk_size', 0) or 0)
+        fused = getattr(self, '_fused_linear_ce', False)
         total = torch.zeros((), dtype=torch.float64, device=self.device)
         n = 0
         try:
@@ -1236,14 +1257,26 @@ class PretrainPipeline(BasicPipeline):
                     model_kwargs = self._add_document_ids(model_kwargs)
                     model_kwargs = {k: self._to_device(v, self.device) for k, v in model_kwargs.items()}
                     labels = labels.to(self.device)
-                    output: CausalLanguageModelOutput = self.model(**model_kwargs)
-                    if ce_chunk > 0:
-                        loss = chunked_cross_entropy(
-                            output.logits, labels,
-                            ignore_index=-100, chunk_size=ce_chunk)
+                    if fused:
+                        output: CausalLanguageModelOutput = self.model(
+                            **model_kwargs, return_last_hidden=True)
+                        if output.last_hidden_state is None:
+                            raise RuntimeError(
+                                'fused_linear_ce is enabled but the model returned no last_hidden_state')
+                        proj = self._model.proj_out
+                        loss = fused_linear_cross_entropy(
+                            output.last_hidden_state, proj.weight, labels,
+                            getattr(proj, 'bias', None), ignore_index=-100,
+                            chunk_size=getattr(self, '_fused_ce_chunk_size', 1024))
                     else:
-                        loss = F.cross_entropy(
-                            output.logits.view(-1, output.logits.size(-1)), labels.view(-1))
+                        output = self.model(**model_kwargs)
+                        if ce_chunk > 0:
+                            loss = chunked_cross_entropy(
+                                output.logits, labels,
+                                ignore_index=-100, chunk_size=ce_chunk)
+                        else:
+                            loss = F.cross_entropy(
+                                output.logits.view(-1, output.logits.size(-1)), labels.view(-1))
                     # accumulate on-device; one host sync at the end
                     total = total + loss.detach().to(torch.float64) * labels.numel()
                     n += labels.numel()

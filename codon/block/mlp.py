@@ -1,6 +1,6 @@
 from codon import *
 from codon.block.activation import SwiGLU, get_activation
-from codon.block.modulation import Affine
+from codon.block.modulation import ScaleShiftAffine
 
 
 class MLP(BasicModel):
@@ -79,10 +79,13 @@ class MLP(BasicModel):
         if isinstance(self.act, SwiGLU):
             x = self.gate_up_proj(x)
             x = self.act(x)
+            x = self.dropout(x)
             x = self.down_proj(x)
             return x
         elif self.use_gate:
-            return self.down_proj(self.act(self.gate_proj(x)) * self.up_proj(x))
+            x = self.act(self.gate_proj(x)) * self.up_proj(x)
+            x = self.dropout(x)
+            return self.down_proj(x)
         else:
             x = self.fc1(x)
             x = self.act(x)
@@ -204,14 +207,14 @@ class ResMLP(BasicModel):
         self.layers = nn.ModuleList()
         for i in range(depth):
             token_mix_block = nn.ModuleDict({
-                'affine': Affine(dim),
+                'affine': ScaleShiftAffine(dim),
                 'linear': nn.Linear(self.num_patches, self.num_patches, bias=False),
                 'scale': nn.Parameter(torch.zeros(1, 1, dim).fill_(0.1 if i < 18 else 1e-5)),
             })
             self.layers.append(token_mix_block)
 
             channel_mix_block = nn.ModuleDict({
-                'affine': Affine(dim),
+                'affine': ScaleShiftAffine(dim),
                 'mlp': MLP(
                     in_features=dim,
                     hidden_features=int(dim * expansion_factor),
@@ -224,7 +227,7 @@ class ResMLP(BasicModel):
             })
             self.layers.append(channel_mix_block)
 
-        self.final_affine = Affine(dim)
+        self.final_affine = ScaleShiftAffine(dim)
 
     def forward(self, x):
         B, C, H, W = x.shape

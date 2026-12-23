@@ -66,7 +66,8 @@ class MotifA2(CausalLanguageModel):
         mask: torch.Tensor = None,
         start_pos: Union[int, torch.Tensor] = 0,
         past_key_values: Optional[ModelCache] = None,
-        output_attentions: bool = False
+        output_attentions: bool = False,
+        return_last_hidden: bool = False,
     ) -> CausalLanguageModelOutput:
         x = self.token_emb(input_ids)
         x = self.dropout(x)
@@ -102,6 +103,14 @@ class MotifA2(CausalLanguageModel):
                     aux_loss += out.aux_loss
 
         x = self.norm(x)
+        if return_last_hidden:
+            return CausalLanguageModelOutput(
+                logits=None,
+                past_key_values=past_key_values,
+                aux_loss=aux_loss,
+                attentions=all_attentions,
+                last_hidden_state=x,
+            )
         logits = self.proj_out(x)
 
         return CausalLanguageModelOutput(
