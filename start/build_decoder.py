@@ -7,7 +7,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from codon import *
 
-from codon.block import DecoderLayerConfig, Engram, EngramConfig, build_decoder_stack
+from codon.block import (
+    DecoderLayerConfig,
+    Engram,
+    EngramConfig,
+    RotaryEmbedding,
+    build_decoder_stack,
+)
 from codon.model.types.language import CausalLanguageModel, CausalLanguageModelOutput
 
 
@@ -59,6 +65,12 @@ class ChipLM(CausalLanguageModel):
         self.token_emb = nn.Embedding(vocab_size, model_dim)
         self.engram_layers = tuple(engram_layers)
         self.fuse_qkv = bool(fuse_qkv)
+        # ChipLM previously passed no position_emb to the decoder, so attention
+        # ran without RoPE.  Keep a non-parameter rotary module on the model and
+        # feed it through the stack so RoPE (and the fused QK-Norm+RoPE kernel)
+        # actually applies.  8192 positions cover the 512..2048 contexts used
+        # here without allocating the default 131072-entry tables.
+        self.position_emb = RotaryEmbedding(model_dim // num_heads, max_len=8192)
 
         layer_config = DecoderLayerConfig(
             model_dim=model_dim,
@@ -151,6 +163,7 @@ class ChipLM(CausalLanguageModel):
             attention_mask=attention_mask,
             output_attentions=output_attentions,
             embedding_start=start_pos,
+            position_emb=self.position_emb,
             past_key_values=past_key_values,
             input_ids=input_ids,
             document_ids=document_ids,

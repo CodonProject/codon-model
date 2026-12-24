@@ -12,6 +12,7 @@ from codon.ops.activation import (
     _Softplus,
     _Tanh,
 )
+from codon.ops.swiglu import fused_swiglu, fused_swiglu_eligible
 
 
 def _safe_product(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -280,6 +281,8 @@ class SwiGLU(BasicModel):
         self.dim = dim
 
     def forward(self, x):
+        if not is_exporting() and fused_swiglu_eligible(x, self.dim):
+            return fused_swiglu(x, self.dim)
         out, gate = torch.split(x, x.size(self.dim) // 2, dim=self.dim)
         return _safe_product(out, F.silu(gate))
 

@@ -320,6 +320,19 @@ class RotaryEmbedding(BasicRotaryEmbedding):
         Returns:
             torch.Tensor: Tensor with positional information added.
         '''
+        cos, sin = self.cos_sin(x, positions=positions, start_pos=start_pos)
+
+        if fused_rope_eligible(x, cos, sin):
+            return fused_rope(x, cos, sin)
+        return (x * cos) + (self._rotate_half(x) * sin)
+
+    def cos_sin(self, x: torch.Tensor, positions: torch.Tensor = None, start_pos: Union[int, torch.Tensor] = 0):
+        '''Return the ``(cos, sin)`` tensors broadcast to ``x`` (no rotation applied).
+
+        This is the preparation half of :meth:`forward`; fused kernels such as
+        the QK-Norm + RoPE operator use it to obtain the exact same tables that
+        :meth:`forward` would use, without running RoPE separately.
+        '''
         ndim = x.ndim
         seq_len = x.shape[-2]
 
@@ -376,10 +389,7 @@ class RotaryEmbedding(BasicRotaryEmbedding):
         # `.to` here is a zero-copy no-op.
         cos = cos.to(x.dtype)
         sin = sin.to(x.dtype)
-
-        if fused_rope_eligible(x, cos, sin):
-            return fused_rope(x, cos, sin)
-        return (x * cos) + (self._rotate_half(x) * sin)
+        return cos, sin
 
 
 # FoPE heuristic sigma anchors from Hua et al. ICML 2025 (Table 3): the optimal

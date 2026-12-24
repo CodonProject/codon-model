@@ -1,10 +1,12 @@
 from codon import *
 from codon.block.norm import NativeRMSNorm
-from codon.block.embedding import BasicEmbedding
+from codon.block.embedding import BasicEmbedding, RotaryEmbedding
 from codon.ops import (
     AttentionOutput,
-    apply_attention
+    apply_attention,
+    is_exporting,
 )
+from codon.ops.qk_norm_rope import fused_qk_norm_rope, fused_qk_norm_rope_eligible
 from codon.ops.attn_cuda import (
     triton_gqa_forward,
     HAS_TRITON_GQA,
@@ -308,6 +310,33 @@ class MultiHeadAttention(BasicAttention):
         else:
             q = self.reshape_q(self.q_proj(hidden_states), q_len, batch_size)
 
+        # For full-head RoPE the per-head RMSNorm and rotation can run as one
+        # fused kernel. Prepare the RoPE tables once and share them between q and k.
+        qk_rope_tables = None
+        if (
+            self.use_qk_norm
+            and self.rope_dim == 0
+            and position_emb is not None
+            and isinstance(position_emb, RotaryEmbedding)
+            and not is_exporting()
+        ):
+            q_weight = getattr(self.q_norm, 'weight', None)
+            k_weight = getattr(self.k_norm, 'weight', None)
+            if q_weight is not None and k_weight is not None:
+                try:
+                    cos, sin = position_emb.cos_sin(
+                        q, positions=embedding_pos, start_pos=embedding_start
+                    )
+                except (AttributeError, TypeError):
+                    qk_rope_tables = None
+                else:
+                    if (
+                        cos.shape[-1] == self.head_dim
+                        and q.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                        and k_weight.shape[0] == self.head_dim
+                    ):
+                        qk_rope_tables = (cos, sin, q_weight, k_weight)
+
         if self.rope_dim > 0:
             # Partial rotary: normalize the non-rotary part, rotate the last rope_dim
             q_c, q_p = q.split([self.head_dim - self.rope_dim, self.rope_dim], dim=-1)
@@ -319,12 +348,28 @@ class MultiHeadAttention(BasicAttention):
                 q_p = position_emb(q_p, start_pos=embedding_start, positions=embedding_pos)
             q = torch.cat([q_c, q_p], dim=-1)
         else:
-            if self.use_qk_norm:
-                q = self.q_norm(q)
-            if compute_dtype in (torch.float16, torch.bfloat16) and q.dtype == torch.float32:
-                q = q.to(compute_dtype)
-            if position_emb is not None:
-                q = position_emb(q, start_pos=embedding_start, positions=embedding_pos)
+            fused_q = None
+            if qk_rope_tables is not None:
+                cos, sin, q_weight, _ = qk_rope_tables
+                if (
+                    (compute_dtype is None or q.dtype == compute_dtype)
+                    and fused_qk_norm_rope_eligible(q, q_weight, cos, sin)
+                ):
+                    eps = self.q_norm.eps if getattr(self.q_norm, 'eps', None) is not None else (
+                        torch.finfo(torch.float32).eps
+                        if compute_dtype in (torch.float16, torch.bfloat16)
+                        else torch.finfo(q.dtype).eps
+                    )
+                    fused_q = fused_qk_norm_rope(q, q_weight, eps, cos, sin)
+            if fused_q is not None:
+                q = fused_q
+            else:
+                if self.use_qk_norm:
+                    q = self.q_norm(q)
+                if compute_dtype in (torch.float16, torch.bfloat16) and q.dtype == torch.float32:
+                    q = q.to(compute_dtype)
+                if position_emb is not None:
+                    q = position_emb(q, start_pos=embedding_start, positions=embedding_pos)
 
         # Triton kernel eligibility (forward-only, inference only, fp16/bf16/fp32,
         # power-of-two head_dim, export/meta guarded). See attn_cuda._dispatch.
@@ -362,12 +407,28 @@ class MultiHeadAttention(BasicAttention):
                 k_p = position_emb(k_p, start_pos=embedding_start, positions=embedding_pos)
             k = torch.cat([k_c, k_p], dim=-1)
         else:
-            if self.use_qk_norm:
-                k = self.k_norm(k)
-            if compute_dtype in (torch.float16, torch.bfloat16) and k.dtype == torch.float32:
-                k = k.to(compute_dtype)
-            if position_emb is not None:
-                k = position_emb(k, start_pos=embedding_start, positions=embedding_pos)
+            fused_k = None
+            if qk_rope_tables is not None:
+                cos, sin, _, k_weight = qk_rope_tables
+                if (
+                    (compute_dtype is None or k.dtype == compute_dtype)
+                    and fused_qk_norm_rope_eligible(k, k_weight, cos, sin)
+                ):
+                    eps = self.k_norm.eps if getattr(self.k_norm, 'eps', None) is not None else (
+                        torch.finfo(torch.float32).eps
+                        if compute_dtype in (torch.float16, torch.bfloat16)
+                        else torch.finfo(k.dtype).eps
+                    )
+                    fused_k = fused_qk_norm_rope(k, k_weight, eps, cos, sin)
+            if fused_k is not None:
+                k = fused_k
+            else:
+                if self.use_qk_norm:
+                    k = self.k_norm(k)
+                if compute_dtype in (torch.float16, torch.bfloat16) and k.dtype == torch.float32:
+                    k = k.to(compute_dtype)
+                if position_emb is not None:
+                    k = position_emb(k, start_pos=embedding_start, positions=embedding_pos)
 
         # Safety net: if any branch above still produced fp32 Q/K/V (e.g. QK norm
         # without autocast compute dtype), restore the half-precision compute dtype

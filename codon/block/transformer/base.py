@@ -3,11 +3,13 @@ from codon import *
 from codon.utils import safecode
 
 from codon.block.embedding import BasicEmbedding
+from codon.block.norm import RMSNorm
 from codon.block.attention import MultiHeadAttention, AttentionOutput
 from codon.block.attention_residuals import AttnResMixer
 from codon.block.hyper_connections import HyperConnection
 from codon.block.moe import MoE, ParallelMoE
 from codon.ops.attention_residuals import AttnResState
+from codon.ops.residual_norm import fused_add_rmsnorm, fused_add_rmsnorm_eligible
 from codon.model.cache import BasicLayerCache
 
 from .config import (
@@ -428,6 +430,43 @@ class _TransformerDecoder(BasicModel):
         scale = self.residual_scale if scale is None else scale
         return self._residual_fn(residual, update, scale)
 
+    def _residual_norm_weight(self, module: Any):
+        '''Return ``(weight, eps)`` for a plain RMSNorm module, or ``None``.'''
+        if isinstance(module, RMSNorm) and not module.channel_first:
+            return module.gamma, module.eps
+        if isinstance(module, nn.RMSNorm):
+            eps = module.eps if module.eps is not None else torch.finfo(torch.float32).eps
+            return module.weight, eps
+        return None
+
+    def _fused_residual_norm(self, residual: torch.Tensor, update: torch.Tensor, norm: Any):
+        '''Fuse ``residual + update`` followed by a plain RMSNorm when eligible.
+
+        Returns ``(new_residual, normalized)`` or ``None`` to use the eager path.
+        Only the default add residual and stateless plain RMSNorm are fused;
+        custom normalizations, stateful residuals and compiled/replay paths keep
+        the eager path.
+        '''
+        if getattr(self, '_stateful_residual', False):
+            return None
+        if getattr(self, 'residual_mode', 'add') != 'add':
+            return None
+        if type(self)._norm is not _TransformerDecoder._norm:
+            return None
+        if type(self)._residual_add is not _TransformerDecoder._residual_add:
+            return None
+        if getattr(self, 'residual_scale', 1.0) != 1.0:
+            return None
+        if norm is None:
+            return None
+        params = self._residual_norm_weight(norm)
+        if params is None:
+            return None
+        weight, eps = params
+        if not fused_add_rmsnorm_eligible(residual, update, weight):
+            return None
+        return fused_add_rmsnorm(residual, update, weight, eps)
+
     def _forward_impl(
         self,
         hidden_states: Union[torch.Tensor, Any],
@@ -556,11 +595,13 @@ class _TransformerDecoder(BasicModel):
                 embedding_pos=embedding_pos,
                 past_key_value=past_key_value,
             )
-            hidden_states = self._residual_add(
-                hidden_states, self._attention_update(attention_output.output)
-            )
-
-            fn_in = self._norm(hidden_states, self.fn_norm)
+            update = self._attention_update(attention_output.output)
+            fused = self._fused_residual_norm(hidden_states, update, self.fn_norm)
+            if fused is not None:
+                hidden_states, fn_in = fused
+            else:
+                hidden_states = self._residual_add(hidden_states, update)
+                fn_in = self._norm(hidden_states, self.fn_norm)
             flow_output = self._feedforward_block(fn_in)
             hidden_states = self._residual_add(hidden_states, flow_output.output)
             aux_loss = flow_output.aux_loss
@@ -575,14 +616,21 @@ class _TransformerDecoder(BasicModel):
                 embedding_pos=embedding_pos,
                 past_key_value=past_key_value,
             )
-            hidden_states = self._residual_add(
-                hidden_states, self._attention_update(attention_output.output)
-            )
-            hidden_states = self._norm(hidden_states, self.attn_norm)
+            update = self._attention_update(attention_output.output)
+            fused = self._fused_residual_norm(hidden_states, update, self.attn_norm)
+            if fused is not None:
+                _, hidden_states = fused
+            else:
+                hidden_states = self._residual_add(hidden_states, update)
+                hidden_states = self._norm(hidden_states, self.attn_norm)
 
             flow_output = self._feedforward_block(hidden_states)
-            hidden_states = self._residual_add(hidden_states, flow_output.output)
-            hidden_states = self._norm(hidden_states, self.fn_norm)
+            fused = self._fused_residual_norm(hidden_states, flow_output.output, self.fn_norm)
+            if fused is not None:
+                _, hidden_states = fused
+            else:
+                hidden_states = self._residual_add(hidden_states, flow_output.output)
+                hidden_states = self._norm(hidden_states, self.fn_norm)
             aux_loss = flow_output.aux_loss
 
         return TransformerDecoderOutput(

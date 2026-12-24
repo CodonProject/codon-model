@@ -190,7 +190,7 @@ def main() -> None:
         save_every_steps=args.save_every,
         keep_last=2,
         sanity_every_steps=5000,
-        sanity_prompts=['The','这'],
+        sanity_prompts=['The','人工智能'],
         use_progress=True,
     )
     pipeline = PretrainPipeline(model, tokenizer=tokenizer, config=config,
