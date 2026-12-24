@@ -6,6 +6,39 @@ from codon.ops.attention_residuals import (
 )
 
 
+class AttnResMixer(BasicModel):
+    '''
+    Attention-residual mixer: a learned pseudo query attending over the residual
+    sources (completed blocks plus the optional partial block).
+
+    Holds its own normalization and zero-initialized pseudo query; the state
+    itself is managed by the caller (see ``DecoderLayerConfig.residual='attn_res'``).
+    '''
+    def __init__(self, d_model: int):
+        super().__init__()
+        self.attn_res_norm = nn.RMSNorm(d_model)
+        self.pseudo_query = nn.Parameter(torch.zeros(d_model))
+
+    def mix(
+        self,
+        blocks: List[torch.Tensor],
+        partial_block: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        return apply_block_attn_res(
+            blocks=blocks,
+            partial_block=partial_block,
+            weight=self.pseudo_query,
+            norm=self.attn_res_norm,
+        )
+
+    def forward(
+        self,
+        blocks: List[torch.Tensor],
+        partial_block: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        return self.mix(blocks, partial_block)
+
+
 class AttnResWrapper(BasicModel):
     def __init__(
         self, 

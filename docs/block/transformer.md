@@ -243,6 +243,36 @@ class TransformerDecoderOutput:
 
 ### Building a Transformer Decoder Stack
 
+Config-driven decoder stacks can be built in one call. The builder creates one
+`DecoderLayer` per config, applies the final norm, and can insert Engram blocks
+after chosen decoder layers:
+
+```python
+from codon.block import DecoderLayerConfig, EngramConfig, build_decoder_stack
+
+layer_cfg = DecoderLayerConfig(
+    model_dim=768, num_heads=8, num_kv_heads=4, dropout=0.0,
+    attn='mha', ffn='swiglu', ffn_kwargs={'hidden_features': 1408},
+)
+engram_cfg = EngramConfig(
+    vocab_size=16064, hidden_size=768, ngram_orders=(2, 3),
+    num_heads=8, head_dim=64, table_size=5851,
+)
+stack = build_decoder_stack(
+    layer_cfg, num_layers=6,
+    engram_config=engram_cfg, engram_layers=(2,),
+)
+out = stack(x, input_ids=token_ids, document_ids=document_ids)
+```
+
+`cfg.build_stack(6, ...)` is the same helper as a method on `DecoderLayerConfig`.
+Pass a list of per-layer configs instead of `num_layers` for heterogeneous stacks.
+`engram_layers` counts decoder layers, not Stack positions; the builder validates
+indices, duplicates, `hidden_size`, and refuses to split stateful residual layers
+(`hyper` / `attn_res`) with an Engram.
+
+For full manual control, the classic pattern is:
+
 ```python
 import torch
 import torch.nn as nn
@@ -325,14 +355,78 @@ layer = DecoderLayer(config=cfg)   # or DecoderLayer(**cfg.to_dict())
 Strings in `attn` / `ffn` / `norm_type` / `residual` resolve through registries in
 `codon.block.transformer.builders`:
 
+Built-in attention names:
+
+| `attn` | Module |
+|---|---|
+| `'mha'` / `'multihead'` | `MultiHeadAttention` |
+| `'fourier'` / `'mhf'` | `MultiHeadFourier` |
+| `'linear'` / `'basic_linear'` | `BasicLinearAttention` |
+| `'gdn'` / `'gated_delta'` | `GatedDeltaAttention` |
+| `'kda'` / `'kimi_delta'` | `KimiDeltaAttention` |
+| `'legacy'` / `'mha_legacy'` | `MultiHeadAttentionLegacy` (MLA/HCA/CSA via `attn_kwargs`, e.g. `{'q_lora_rank': ..., 'kv_lora_rank': ..., 'rope_dim': ...}`) |
+| `'kev'` / `'mha_kev'` | `MultiHeadAttentionKEV` |
+
+Extra module arguments are passed through `attn_kwargs`; for example
+`attn='kda', attn_kwargs={'head_k_dim': 16, 'expand_v': 1.0}`. Any other
+attention module can be registered:
+
 ```python
 from codon.block.transformer.builders import (
     register_attention, register_ffn, register_norm, register_residual,
 )
 
-register_attention('my_attn', lambda cfg, dim: MyAttention(dim, **cfg.attn_kwargs))
-register_ffn('my_ffn', lambda cfg, dim: MyFFN(dim, **cfg.ffn_kwargs))
+    register_attention('my_attn', lambda cfg: MyAttention(cfg.model_dim, **cfg.attn_kwargs))
+    register_ffn('my_ffn', lambda cfg: MyFFN(cfg.model_dim, **cfg.ffn_kwargs))
 ```
+
+## Stateful residual topologies (Hyper-Connections / AttnRes)
+
+`residual` also accepts stateful topologies that carry a cross-layer residual
+state. `TransformerEncoder` passes `out.residual_state` to the next layer
+automatically; `out.output` remains `[B, L, D]`.
+
+| `residual` | `residual_kwargs` | State type |
+|---|---|---|
+| `'hyper'` / `'hc'` | `num_streams` (default 4), `dynamic`, `tanh`, `alpha_scale`, `beta_scale`, `dropout` | `StreamResidualState` (`streams`: `[n, B, L, D]`) |
+| `'attn_res'` / `'attnres'` | `block_size` (default 1) | `AttnResState` (completed blocks + partial block) |
+
+```python
+from codon.block.transformer import DecoderLayerConfig, EncoderConfig
+from codon.block import DecoderLayer, TransformerEncoder
+
+layer_cfg = DecoderLayerConfig(
+    model_dim=256, num_heads=4, num_kv_heads=2,
+    attn='mha', ffn='swiglu',
+    residual='hyper',
+    residual_kwargs={'num_streams': 4, 'dynamic': True},
+)
+enc_cfg = EncoderConfig(
+    model_dim=256, num_heads=4, num_kv_heads=2, num_layers=6,
+    residual='attn_res', residual_kwargs={'block_size': 2},
+)
+
+x = torch.randn(2, 128, 256)
+encoder = TransformerEncoder(config=enc_cfg)
+out = encoder(x).output
+
+layer = DecoderLayer(config=layer_cfg)
+state = layer(x).residual_state
+out = layer(state).output
+```
+
+- Stateful topologies support `norm='pre'` only.
+- A layer accepts either a tensor `[B, L, D]` (starts a fresh state) or the
+  previous layer's `residual_state`.
+- `residual_scale` scales the attention / feed-forward updates before they are
+  mixed into the state.
+- Layer-index-dependent initialization (HC `layer_index`, AttnRes
+  `block_size` boundaries) uses `config.idx` (`0, 1, ...`); pass `idx=i` when
+  building layers manually.
+- KV cache / `past_key_value`, `forward_dc`, and gradient checkpointing are
+  not yet supported with stateful topologies (they raise clear errors).
+- `residual='hyper'` with `num_streams=1, dynamic=False` is equivalent to the
+  plain pre-norm residual add.
 
 ## Encoder
 

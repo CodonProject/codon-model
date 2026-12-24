@@ -223,6 +223,23 @@ def test_text_file_dataset_token_cache_hit_disable_and_state(tmp_path):
     assert ds.token_cache_bytes == 0 and len(ds._token_cache) == 0
 
 
+def test_text_file_dataset_reads_parquet_shards_dir(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    for name, values in (('a.parquet', ['alpha', 'beta']), ('b.parquet', ['gamma'])):
+        pq.write_table(pa.table({'content': values}), tmp_path / name)
+
+    ds = TextFileDataset(str(tmp_path))
+    assert len(ds) == 3
+    assert [ds[i] for i in range(3)] == ['alpha', 'beta', 'gamma']
+
+    reloaded = TextFileDataset(str(tmp_path))
+    reloaded.load_state_dict(ds.state_dict())
+    assert len(reloaded) == 3
+    assert reloaded[2] == 'gamma'
+
+
 def test_tokenizer_message_cache_consistency_and_invalidation():
     tok = build_tokenizer()
     msg = [{'role': 'user', 'content': 'hello world'}]

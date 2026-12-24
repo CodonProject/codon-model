@@ -5,7 +5,7 @@ from .attention import (
     MultiHeadAttention,
     MultiHeadAttentionKEV,
 )
-from .attention_residuals import AttnResState, AttnResOutput, AttnResWrapper
+from .attention_residuals import AttnResMixer, AttnResState, AttnResOutput, AttnResWrapper
 from .value_residual import ValueResidualGate, ValueResidualState
 from .hyper_connections import HyperConnection, HyperConnectionBlock, HyperConnectionOutput
 from .codebook import LookupFreeQuantization, LookupFreeQuantizationOutput
@@ -60,15 +60,24 @@ from .transformer import (
     TransformerEncoder,
     TransformerEncoderOutput,
     TransformerMoEDecoder,
+    ResidualTopology,
+    StreamResidualState,
+    HyperTopology,
+    AttnResTopology,
+    build_decoder_stack,
     build_attention,
     build_ffn,
     build_norm,
     build_residual,
+    build_residual_topology,
+    is_residual_topology,
     register_attention,
     register_ffn,
     register_norm,
     register_residual,
+    register_residual_topology,
 )
+from .stack import Stack, StackOutput
 from .manifold import (
     MainfoldLoss,
     BasicManifoldLinear, RiemannianManifoldLinear,
@@ -97,6 +106,7 @@ __all__ = [
     'AttnResState',
     'AttnResOutput',
     'AttnResWrapper',
+    'AttnResMixer',
     # value_residual
     'ValueResidualGate',
     'ValueResidualState',
@@ -170,16 +180,27 @@ __all__ = [
     'TransformerEncoder',
     'TransformerEncoderOutput',
     'TransformerMoEDecoder',
+    'ResidualTopology',
+    'StreamResidualState',
+    'HyperTopology',
+    'AttnResTopology',
+    'build_decoder_stack',
     'DecoderLayerConfig',
     'EncoderConfig',
     'build_attention',
     'build_ffn',
     'build_norm',
     'build_residual',
+    'build_residual_topology',
+    'is_residual_topology',
     'register_attention',
     'register_ffn',
     'register_norm',
     'register_residual',
+    'register_residual_topology',
+    # stack
+    'Stack',
+    'StackOutput',
     # manifold
     'MainfoldLoss',
     'BasicManifoldLinear',

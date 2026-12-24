@@ -79,7 +79,10 @@ Dataset for JSONL, CSV, Parquet files.
 FlatDataset(
     path: str,
     in_memory: bool = False,
-    shuffle: bool = False
+    shuffle: bool = False,
+    exclude: Optional[Dict[str, Any]] = None,
+    dataset_type: str = 'auto',
+    clean_kwargs: Optional[Dict[str, Any]] = None
 )
 ```
 
@@ -90,16 +93,22 @@ FlatDataset(
 | path | str | - | File path (.jsonl, .csv, .parquet) |
 | in_memory | bool | False | Load all into memory |
 | shuffle | bool | False | Shuffle access order |
+| exclude | dict | None | Drop rows whose field equals a given value (or any of a list of values), e.g. `{'source': 'books'}`. Applies to in-memory files and lazy JSONL/Parquet; lazy CSV requires `in_memory=True` |
+| dataset_type | str | `'auto'` | Text-cleaning recipe. `'auto'` detects TinyCorpus by path name or its `uid / content / lang / source` schema and cleans `content` on read; `'tiny_corpus'` forces it, `'none'` disables it |
+| clean_kwargs | dict | None | Overrides for `clean_tiny_corpus`: `unescape`, `detokenize`, `dash_scope` |
 
 #### Example Usage
 
 ```python
-from codon.utils.data import FlatDataset
+from codon.data import FlatDataset
 
 # JSONL dataset
 dataset = FlatDataset('data.jsonl', in_memory=True)
 row = dataset[0]  # Returns dict
 print(row.keys())
+
+# Skip rows by field value
+filtered = FlatDataset('data.parquet', exclude={'source': 'books'})
 
 # Access column
 text_column = dataset['text']  # Returns FlatColumnDataset
@@ -108,6 +117,35 @@ text_column = dataset['text']  # Returns FlatColumnDataset
 wrapper = dataset.compose(shuffle=True)
 loader = wrapper.loader(batch_size=32)
 ```
+
+---
+
+### TextFileDataset
+
+Tokenize plain-text files or Parquet shards into sequence segments for language-model training.
+
+```python
+from codon.data import TextFileDataset
+
+dataset = TextFileDataset(
+    'D:/Datasets/TinyCorpus',          # a .parquet file or a directory of shards / *.txt
+    tokenizer=tokenizer,               # PackedTokenizer-like
+    seq_len=512,
+)
+```
+
+`TextFileDataset` and `FlatDataset` detect TinyCorpus automatically (path name or the
+`uid / content / lang / source` columns) and clean text on read with
+`codon.data.clean_tiny_corpus`: HTML entity decoding, English detokenisation, CJK dash
+normalisation, removal of spaces between CJK characters and space-run collapsing. Pass
+`dataset_type='none'` to read the raw text, or `dataset_type='tiny_corpus'` to force
+cleaning for a renamed source; `clean_kwargs` exposes the knobs `unescape`, `detokenize`
+and `dash_scope`. Because WMT rows are cleaned in place, they no longer need to be excluded.
+
+`exclude` remains available for other row filters and is evaluated before tokenization:
+only the exclude columns are read up front in lazy mode, and excluded rows never consume
+tokenizer time or sequence slots. Similarly named fields that are not present in a shard
+raise `ValueError`. Both `exclude` and `dataset_type` are preserved in `state_dict()`.
 
 ---
 
@@ -434,9 +472,9 @@ ChunkedTokenStream(
 #### Example Usage
 
 ```python
-from codon.utils.data import ChunkedTokenStream, FlatDataset
+from codon.data import ChunkedTokenStream, FlatDataset
 
-source = FlatDataset('tokens.jsonl')
+source = FlatDataset('tokens.jsonl', exclude={'source': 'books'})
 stream = ChunkedTokenStream(
     data=source,
     chunk_len=8192,

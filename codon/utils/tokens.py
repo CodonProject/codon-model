@@ -206,6 +206,8 @@ def create_tokenizer_trainer(
 
 
 class PackedTokenizer(RemoteResourceMixin):
+    SAVE_EXTENSION = '.ctok'
+
     def __init__(
         self, 
         tokenizer: Optional[Union[Tokenizer, str]] = None,
@@ -600,8 +602,18 @@ class PackedTokenizer(RemoteResourceMixin):
         return self.extra_files.get(name)
 
     def save(self, path: str) -> 'PackedTokenizer':
+        '''
+        Save the packed tokenizer as a zip archive.
+
+        `.ctok` is the recommended suffix; `.zip` is still accepted for
+        compatibility. If `path` has no suffix, `.ctok` is appended.
+        '''
         if self._tokenizer is None:
             raise ValueError('No tokenizer to save.')
+
+        path = os.fspath(path)
+        if not os.path.splitext(path)[1]:
+            path = f'{path}{self.SAVE_EXTENSION}'
 
         reserved_files = {
             'tokenizer.json', 
@@ -634,6 +646,7 @@ class PackedTokenizer(RemoteResourceMixin):
         return self
     
     def load(self, path: str) -> 'PackedTokenizer':
+        '''Load a saved tokenizer from a `.ctok` (or legacy `.zip`) archive.'''
         if not os.path.exists(path):
             raise FileNotFoundError(f'File not found: {path}')
 

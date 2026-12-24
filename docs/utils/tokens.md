@@ -138,8 +138,8 @@ PackedTokenizer(tokenizer: Optional[Union[Tokenizer, str]] = None)
 | `apply_chat_template()` | Apply chat template to messages |
 | `encode()` | Encode text to token IDs |
 | `decode()` | Decode token IDs to text |
-| `save()` | Save tokenizer to file |
-| `load()` | Load tokenizer from file |
+| `save()` | Save tokenizer to a `.ctok` package (a zip archive) |
+| `load()` | Load tokenizer from a `.ctok` package (`.zip` still supported) |
 
 #### Example Usage
 
@@ -147,7 +147,7 @@ PackedTokenizer(tokenizer: Optional[Union[Tokenizer, str]] = None)
 from codon.utils.tokens import PackedTokenizer
 
 # Load tokenizer
-tokenizer = PackedTokenizer('path/to/tokenizer.zip')
+tokenizer = PackedTokenizer('path/to/tokenizer.ctok')
 
 # Encode text
 text = "Hello, world!"
@@ -234,7 +234,7 @@ trainer_result.train_from_iterator(get_training_data())
 
 # Save
 tokenizer = trainer_result.packed_tokenizer
-tokenizer.save('my_tokenizer.zip')
+tokenizer.save('my_tokenizer.ctok')
 ```
 
 ### Using Chain of Thought

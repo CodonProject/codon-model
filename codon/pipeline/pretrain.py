@@ -462,11 +462,14 @@ class PretrainPipeline(BasicPipeline):
         if cfg.progressive_context or len(staged.stages) <= 1:
             return staged
 
-            # Fixed context: keep the planner's total_tokens budget; recompute batch/chunk from
-            # target_context (seq_len+1 is the ChunkedTokenStream span).
+        # Fixed context: keep the planner's total_tokens budget; recompute batch/chunk from
+        # target_context (seq_len+1 is the ChunkedTokenStream span).
         seq_len = cfg.target_context
         effective_len = seq_len + 1
-        batch_size = max(1, cfg.global_batch_tokens // effective_len)
+        # Round to the nearest number of sequences: flooring wastes almost a
+        # whole sequence per step whenever the budget is just below a multiple
+        # of (seq_len + 1), e.g. 16384 // 2049 == 7 instead of 8.
+        batch_size = max(1, int(round(cfg.global_batch_tokens / effective_len)))
         chunk_len = batch_size * effective_len
         steps = math.ceil(staged.total_tokens / chunk_len)
         stage = Stage(

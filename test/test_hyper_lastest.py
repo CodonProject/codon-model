@@ -20,6 +20,7 @@ from codon.exp.block.hyper_lastest import (
     Prelude,
 )
 from codon.ops import ValueResidualState
+from codon.model.cache import ModelCache
 
 
 def _small(**kwargs):
@@ -194,14 +195,33 @@ class TestHyperStack(unittest.TestCase):
     def test_alloc_cache_and_seq_length(self):
         stack = HyperStack(num_blocks=2, **_small(num_kda=1))
         caches = stack.alloc_cache()
-        self.assertEqual(len(caches), 2)
-        self.assertEqual([len(c) for c in caches], [2, 2])
+        self.assertIsInstance(caches, ModelCache)
+        self.assertEqual(len(caches), 4)
+        self.assertEqual(
+            set(caches.keys()),
+            {(0, 0), (0, 1), (1, 0), (1, 1)},
+        )
         out = stack(hidden_states=torch.randn(2, 7, 32), past_key_values=caches)
         self.assertEqual(tuple(out.output.shape), (2, 7, 32))
-        for block_caches in caches:
-            for cache in block_caches:
-                self.assertEqual(cache.seq_length, 7)
-        self.assertEqual([len(c) for c in out.past_key_values], [2, 2])
+        self.assertIs(out.past_key_values, caches)
+        for cache in caches.values():
+            self.assertEqual(cache.seq_length, 7)
+
+    def test_empty_model_cache_is_filled_in_place_and_legacy_list_is_converted(self):
+        stack = HyperStack(num_blocks=2, **_small(num_kda=1))
+        x = torch.randn(2, 4, 32)
+        caches = ModelCache()
+        out = stack(hidden_states=x, past_key_values=caches)
+        self.assertIs(out.past_key_values, caches)
+        self.assertEqual(len(caches), 4)
+        self.assertEqual(caches.seq_length, 4)
+
+        fresh = stack.alloc_cache()
+        legacy = [[fresh[(i, j)] for j in range(2)] for i in range(2)]
+        out = stack(hidden_states=x, past_key_values=legacy)
+        self.assertIsInstance(out.past_key_values, ModelCache)
+        self.assertEqual(len(out.past_key_values), 4)
+        self.assertEqual(out.past_key_values.seq_length, 4)
 
     def test_prefill_matches_token_by_token(self):
         torch.manual_seed(0)

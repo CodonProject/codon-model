@@ -136,16 +136,18 @@ class _SparseTableGather(torch.autograd.Function):
         values.index_add_(0, inverse, grad_out)
         table_idx = torch.div(unique, ctx.rows, rounding_mode='floor')
         row_idx = unique - table_idx * ctx.rows
-        head_idx = torch.arange(ctx.head_dim, device=unique.device)
-        table_idx = table_idx.unsqueeze(1).expand(-1, ctx.head_dim).reshape(-1)
-        row_idx = row_idx.unsqueeze(1).expand(-1, ctx.head_dim).reshape(-1)
-        head_idx = head_idx.unsqueeze(0).expand(unique.numel(), -1).reshape(-1)
-        coords = torch.stack([table_idx, row_idx, head_idx], dim=0)
+        # Hybrid sparse COO: sparse dims (table, row) and one dense dim
+        # (head_dim). Values are stored as ``[nnz_rows, head_dim]`` so the
+        # gradient has nnz_rows entries instead of nnz_rows * head_dim,
+        # which keeps coalesce/sort work proportional to touched rows.
+        # unique() is sorted, so the coordinates are already canonical.
+        coords = torch.stack([table_idx, row_idx], dim=0)
         grad = torch.sparse_coo_tensor(
-            coords, values.reshape(-1), ctx.table_shape,
+            coords, values, ctx.table_shape,
             dtype=grad_out.dtype, device=grad_out.device,
             check_invariants=False,
-        ).coalesce()
+            is_coalesced=True,
+        )
         return grad, None
 
 
@@ -431,6 +433,11 @@ class EngramOutput:
     hidden_states: torch.Tensor
     gate: torch.Tensor
     indices: torch.Tensor
+
+    @property
+    def output(self) -> torch.Tensor:
+        '''Alias for ``hidden_states`` so :class:`codon.block.Stack` can consume Engram directly.'''
+        return self.hidden_states
 
 
 class Engram(BasicModel):

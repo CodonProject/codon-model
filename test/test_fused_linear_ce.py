@@ -128,6 +128,85 @@ def test_chunked_and_fused_loss_agree_on_sft_shift():
     torch.testing.assert_close(fused, chunked, atol=1e-5, rtol=1e-5)
 
 
+def test_fused_loss_mixed_dtype_without_autocast():
+    torch.manual_seed(2)
+    hidden = torch.randn(3, 4, 8, dtype=torch.bfloat16, requires_grad=True)
+    weight = torch.randn(13, 8, dtype=torch.float32, requires_grad=True)
+    bias = torch.randn(13, dtype=torch.float32, requires_grad=True)
+    labels = torch.randint(0, 13, (3, 4))
+    got = fused_linear_cross_entropy(
+        hidden, weight, labels, bias, chunk_size=5)
+    ref_hidden = hidden.detach().float().requires_grad_()
+    ref_weight = weight.detach().clone().requires_grad_()
+    ref_bias = bias.detach().clone().requires_grad_()
+    logits = F.linear(
+        ref_hidden.to(torch.bfloat16), ref_weight.to(torch.bfloat16),
+        ref_bias.to(torch.bfloat16))
+    want = F.cross_entropy(logits.float().reshape(-1, 13), labels.reshape(-1))
+    got.backward()
+    want.backward()
+    torch.testing.assert_close(got, want, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(
+        hidden.grad.float(), ref_hidden.grad, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(
+        weight.grad, ref_weight.grad, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(
+        bias.grad, ref_bias.grad, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason='Triton fused kernel requires CUDA',
+)
+@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
+def test_fused_loss_triton_kernel_matches_reference(dtype, monkeypatch):
+    import codon.loss.cross_entropy as ce
+
+    if not ce._HAS_TRITON:
+        pytest.skip('Triton is not installed')
+
+    torch.manual_seed(0)
+    n_rows, dim, vocab = 37, 32, 97
+    hidden = torch.randn(
+        n_rows, dim, device='cuda', dtype=dtype, requires_grad=True)
+    weight = torch.randn(
+        vocab, dim, device='cuda', dtype=torch.float32, requires_grad=True)
+    bias = torch.randn(
+        vocab, device='cuda', dtype=torch.float32, requires_grad=True)
+    labels = torch.randint(0, vocab, (n_rows,), device='cuda')
+    labels[::5] = -100
+
+    calls = {'count': 0}
+    original = ce._linear_ce_triton
+
+    def wrapped(*args, **kwargs):
+        calls['count'] += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(ce, '_linear_ce_triton', wrapped)
+    with torch.autocast('cuda', dtype=dtype):
+        got = ce.fused_linear_cross_entropy(
+            hidden, weight, labels, bias, chunk_size=8)
+    assert calls['count'] == 1
+    got.backward()
+
+    ref_hidden = hidden.detach().clone().requires_grad_()
+    ref_weight = weight.detach().clone().requires_grad_()
+    ref_bias = bias.detach().clone().requires_grad_()
+    ref_logits = F.linear(
+        ref_hidden, ref_weight.to(dtype), ref_bias.to(dtype))
+    want = F.cross_entropy(ref_logits.float(), labels)
+    want.backward()
+
+    torch.testing.assert_close(got, want, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(
+        hidden.grad, ref_hidden.grad, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(
+        weight.grad, ref_weight.grad, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(
+        bias.grad, ref_bias.grad, atol=2e-2, rtol=2e-2)
+
+
 # ---------------------------------------------------------------------------
 # model hooks
 # ---------------------------------------------------------------------------

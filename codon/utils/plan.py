@@ -203,7 +203,10 @@ class ContextTrainingPlanner:
     def _create_stage(self, name: str, seq_len: int, target_tokens: int) -> Stage:
         effective_len = seq_len + 1
         
-        batch_size = max(1, self.global_batch_tokens // effective_len)
+        # Keep the step's token count closest to the budget instead of always
+        # flooring: flooring loses almost one full sequence when the budget is
+        # just under a multiple of (seq_len + 1).
+        batch_size = max(1, int(round(self.global_batch_tokens / effective_len)))
         chunk_len = batch_size * effective_len
         
         steps = math.ceil(target_tokens / chunk_len)

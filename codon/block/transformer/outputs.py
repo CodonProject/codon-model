@@ -33,6 +33,10 @@ class TransformerDecoderOutput:
         use_emb (Optional[torch.Tensor], optional): Positional embedding module used. Defaults to None.
         emb_start (Optional[int], optional): Start position for embedding. Defaults to 0.
         emb_pos (Optional[torch.Tensor], optional): Explicit positions for embedding. Defaults to None.
+        residual_state (Optional[Any], optional): State of a stateful residual topology
+            (``StreamResidualState`` for ``residual='hyper'``, ``AttnResState`` for
+            ``residual='attn_res'``). ``output`` is the reduced ``[B, L, D]`` view; stacks
+            pass this state to the next layer. Defaults to None.
     '''
     idx: str
     output: torch.Tensor
@@ -43,6 +47,7 @@ class TransformerDecoderOutput:
     use_emb: Optional[BasicEmbedding] = None
     emb_start: Optional[int] = 0
     emb_pos: Optional[torch.Tensor] = None
+    residual_state: Optional[Any] = None
 
 
 @dataclass

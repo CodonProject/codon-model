@@ -45,6 +45,11 @@ def muon_kernel_step(
         
     X = g.to(torch.float32)
     X = X / (X.norm() + 1e-7)
+    # Newton-Schulz only needs a few digits of orthogonalization accuracy; on CUDA
+    # tensor cores the bf16 matmuls are ~2x faster than fp32/TF32 ones.  The
+    # normalization stays in fp32 so the iteration scale is unaffected.
+    if g.is_cuda and g.dtype in (torch.float32, torch.bfloat16, torch.float16):
+        X = X.to(torch.bfloat16)
     
     a, b, c = 3.4445, -4.7750, 2.0315
     
@@ -113,6 +118,73 @@ class Muon(BasicOptimizer):
         self._lr_cache = {}
         self._scale_cache = {}
 
+    def _batched_step(self, group, entries):
+        '''Orthogonalize same-shape matrices with batched Newton-Schulz matmuls.
+
+        A 50M decoder has ~38 Muon matrices; calling the single-matrix kernel
+        per parameter launches ~570 small GEMMs per step.  Grouping matrices by
+        their (possibly transposed) shape turns each Newton-Schulz iteration
+        into three ``bmm``/``baddbmm`` calls while keeping the per-parameter
+        momentum buffers and checkpoint layout unchanged.  Only used on CUDA for
+        dense parameters; CPU / sparse / single-matrix cases keep the original
+        per-parameter path.
+        '''
+        lr = group['lr']
+        momentum = group['momentum']
+        nesterov = group['nesterov']
+        ns_steps = group['ns_steps']
+        weight_decay = group.get('weight_decay', 0.0)
+
+        p_datas, grads, bufs, shapes = [], [], [], []
+        for p, grad, buf in entries:
+            shape = grad.shape
+            flat = grad.view(shape[0], -1) if len(shape) > 2 else grad
+            grads.append(flat)
+            bufs.append(buf)
+            p_datas.append(p.data)
+            shapes.append(shape)
+
+        if weight_decay != 0.0:
+            torch._foreach_mul_(p_datas, 1.0 - lr * weight_decay)
+        if momentum != 0.0:
+            torch._foreach_mul_(bufs, momentum)
+        torch._foreach_add_(bufs, grads)
+        gs = (torch._foreach_add(grads, bufs, alpha=momentum)
+              if nesterov else bufs)
+
+        buckets = {}
+        for index, g in enumerate(gs):
+            rows, cols = g.shape
+            transpose = rows > cols
+            oriented = g.T if transpose else g
+            key = (tuple(oriented.shape), g.dtype, g.device)
+            buckets.setdefault(key, []).append((index, transpose))
+
+        a, b, c = 3.4445, -4.7750, 2.0315
+        for (oriented_shape, dtype, device), items in buckets.items():
+            X = torch.stack(
+                [gs[i].T if transpose else gs[i] for i, transpose in items]
+            ).to(torch.float32)
+            norms = X.flatten(1).norm(dim=1).clamp(min=1e-7)
+            X = (X / norms.view(-1, 1, 1)).to(torch.bfloat16)
+            for _ in range(ns_steps):
+                XXT = torch.bmm(X, X.transpose(1, 2))
+                XXT2 = torch.bmm(XXT, XXT)
+                X = torch.baddbmm(X, b * XXT + c * XXT2, X,
+                                  beta=a, alpha=1.0)
+            # Cast the whole bucket once and apply all parameter updates with a
+            # single foreach launch (same shape bucket -> same Muon scale).
+            X = X.to(dtype)
+            updates, bucket_params = [], []
+            for offset, (index, transpose) in enumerate(items):
+                g_orth = X[offset].T if transpose else X[offset]
+                if g_orth.shape != shapes[index]:
+                    g_orth = g_orth.reshape(shapes[index])
+                updates.append(g_orth)
+                bucket_params.append(p_datas[index])
+            scale = max(oriented_shape[0], oriented_shape[1]) ** 0.5
+            torch._foreach_add_(bucket_params, updates, alpha=-lr * scale)
+
     def _lr_tensor(self, lr, dtype, device):
         key = (dtype, device)
         cached = self._lr_cache.get(key)
@@ -159,6 +231,7 @@ class Muon(BasicOptimizer):
             ns_steps = group['ns_steps']
             weight_decay = group.get('weight_decay', 0.0)
 
+            entries = []
             for p in group['params']:
                 if p.grad is None:
                     continue
@@ -172,9 +245,16 @@ class Muon(BasicOptimizer):
                 if 'momentum_buffer' not in state:
                     flat_shape = (grad.shape[0], -1) if len(grad.shape) > 2 else grad.shape
                     state['momentum_buffer'] = torch.zeros(flat_shape, dtype=grad.dtype, device=grad.device)
-                
-                buf = state['momentum_buffer']
 
+                buf = state['momentum_buffer']
+                entries.append((p, grad, buf))
+
+            if (len(entries) > 1 and entries[0][1].is_cuda
+                    and all(not g.is_sparse for _, g, _ in entries)):
+                self._batched_step(group, entries)
+                continue
+
+            for p, grad, buf in entries:
                 scale = max(grad.shape[0], grad.shape[1] if len(grad.shape) > 1 else 1) ** 0.5
                 lr_tensor = self._lr_tensor(lr, grad.dtype, grad.device)
                 scale_tensor = self._scale_tensor(scale, grad.dtype, grad.device)

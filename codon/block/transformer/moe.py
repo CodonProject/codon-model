@@ -49,6 +49,7 @@ class TransformerMoEDecoder(_TransformerDecoder):
         residual_scale: float = 1.0,
         attn_dropout: bool = True,
         ffn_dropout: bool = False,
+        residual_kwargs: Optional[dict] = None,
     ):
         '''
         Initializes the TransformerMoEDecoder.
@@ -90,6 +91,8 @@ class TransformerMoEDecoder(_TransformerDecoder):
             residual_scale (float, optional): Multiplier applied to the residual update. Defaults to 1.0.
             attn_dropout (bool, optional): Apply dropout to the attention output. Defaults to True.
             ffn_dropout (bool, optional): Apply dropout to the feed-forward output. Defaults to False.
+            residual_kwargs (Optional[dict], optional): Keyword arguments for a stateful residual
+                topology (``residual='hyper'``/``'attn_res'``). Defaults to None.
         '''
         if config is None and (isinstance(attn, nn.Module) or isinstance(ffn, nn.Module)):
             super().__init__(
@@ -100,7 +103,7 @@ class TransformerMoEDecoder(_TransformerDecoder):
                 ffn=ffn, attn=attn, attn_kwargs=attn_kwargs, ffn_kwargs=ffn_kwargs,
                 norm=norm, norm_type=norm_type, residual=residual,
                 residual_scale=residual_scale, attn_dropout=attn_dropout,
-                ffn_dropout=ffn_dropout,
+                ffn_dropout=ffn_dropout, residual_kwargs=residual_kwargs,
             )
             return
         if config is None:
@@ -151,6 +154,7 @@ class TransformerMoEDecoder(_TransformerDecoder):
                 norm_type=norm_type,
                 residual=residual,
                 residual_scale=residual_scale,
+                residual_kwargs=dict(residual_kwargs or {}),
                 attn_dropout=attn_dropout,
                 ffn_dropout=ffn_dropout,
                 idx=idx,

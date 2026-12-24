@@ -10,11 +10,13 @@ from .traversal import TraversalMixin
 from .remote import RemoteResourceMixin
 from .build import BuildMixin
 from .safecode import SafecodeMixin
+from .initialization import InitializationMixin
 
 __all__ = [
     'DiagnosticsMixin', 'ModelIssues', 'MemoryFootprint',
     'ParameterMixin', 'ExecutionContextMixin', 'TrainingUtilsMixin',
     'SerializationMixin', 'FreezeMixin', 'DeviceDtypeMixin',
     'SnapshotMixin', 'TraversalMixin',
-    'RemoteResourceMixin', 'BuildMixin', 'SafecodeMixin'
+    'RemoteResourceMixin', 'BuildMixin', 'SafecodeMixin',
+    'InitializationMixin'
 ]

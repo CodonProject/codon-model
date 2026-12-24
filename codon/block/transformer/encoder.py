@@ -76,6 +76,8 @@ class TransformerEncoder(BasicModel):
         norm (str, optional): ``'pre'`` or ``'post'`` normalization placement. Defaults to ``'pre'``.
         norm_type (str, optional): Normalization type for layers and the final norm. Defaults to ``'rmsnorm'``.
         residual (str, optional): Residual function or ``'parallel'``. Defaults to ``'add'``.
+        residual_kwargs (dict, optional): Keyword arguments for a stateful residual topology
+            (``residual='hyper'``/``'attn_res'``). Defaults to None.
         final_norm (bool, optional): Append a final norm after the last layer. Defaults to True.
         layers (Sequence[nn.Module], optional): Externally built encoder layers. When
             provided, ``model_dim``/``num_heads``/``num_kv_heads``/``num_layers``/``dropout``/
@@ -98,6 +100,7 @@ class TransformerEncoder(BasicModel):
         norm: str = 'pre',
         norm_type: str = 'rmsnorm',
         residual: str = 'add',
+        residual_kwargs: Optional[dict] = None,
         final_norm: bool = True,
         layers: Optional[Sequence[nn.Module]] = None,
         gradient_checkpointing: bool = False,
@@ -145,6 +148,7 @@ class TransformerEncoder(BasicModel):
                     norm=norm,
                     norm_type=norm_type,
                     residual=residual,
+                    residual_kwargs=dict(residual_kwargs) if residual_kwargs else None,
                     idx=i,
                 )
                 for i in range(num_layers)
@@ -184,12 +188,13 @@ class TransformerEncoder(BasicModel):
             TransformerEncoderOutput: Final hidden states plus optional per-layer outputs.
         '''
         x = hidden_states
+        layer_in = x
         all_attentions = [] if output_attentions else None
         all_hidden_states = [x] if output_hidden_states else None
         aux_loss = None
         for layer in self.layers:
             out = layer(
-                hidden_states=x,
+                hidden_states=layer_in,
                 attention_mask=attention_mask,
                 output_attentions=output_attentions,
                 position_emb=position_emb,
@@ -197,6 +202,7 @@ class TransformerEncoder(BasicModel):
                 embedding_pos=embedding_pos,
             )
             x = out.output
+            layer_in = out.residual_state if out.residual_state is not None else x
             if all_hidden_states is not None:
                 all_hidden_states.append(x)
             if all_attentions is not None and out.attention_weights is not None:

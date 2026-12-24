@@ -5,7 +5,7 @@ from codon.mixins import (
     DiagnosticsMixin, ParameterMixin, ExecutionContextMixin, 
     TrainingUtilsMixin, SerializationMixin, FreezeMixin, 
     DeviceDtypeMixin, SnapshotMixin, TraversalMixin,
-    RemoteResourceMixin, BuildMixin, SafecodeMixin
+    RemoteResourceMixin, BuildMixin, SafecodeMixin, InitializationMixin
 )
 
 TBasicModel = TypeVar('TBasicModel', bound='BasicModel')
@@ -24,7 +24,8 @@ class BasicModel(
     TraversalMixin,
     BuildMixin,
     RemoteResourceMixin,
-    SafecodeMixin
+    SafecodeMixin,
+    InitializationMixin
 ):
     '''
     Base class for all models. 

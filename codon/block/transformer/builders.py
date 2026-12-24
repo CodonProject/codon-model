@@ -16,17 +16,26 @@ normalization and ``factory(config)`` for residual (returning a function).
 from codon import *
 
 from .config import DecoderLayerConfig
-from codon.block.attention import MultiHeadAttention
+from codon.block.attention import (
+    BasicLinearAttention,
+    GatedDeltaAttention,
+    KimiDeltaAttention,
+    MultiHeadAttention,
+    MultiHeadAttentionKEV,
+    MultiHeadAttentionLegacy,
+)
 from codon.block.fourier import MultiHeadFourier
 from codon.block.mlp import MLP
 from codon.block.moe import MoE, ParallelMoE
 from codon.block.norm import RMSNorm, LayerNorm
+from .residuals import AttnResTopology, HyperTopology
 
 
 _ATTENTION_REGISTRY: Dict[str, Callable] = {}
 _FFN_REGISTRY: Dict[str, Callable] = {}
 _NORM_REGISTRY: Dict[str, Callable] = {}
 _RESIDUAL_REGISTRY: Dict[str, Callable] = {}
+_RESIDUAL_TOPOLOGY_REGISTRY: Dict[str, Callable] = {}
 
 
 def _register(registry: Dict[str, Callable], name: str, factory: Optional[Callable]):
@@ -73,6 +82,36 @@ def register_residual(name: str, factory: Optional[Callable] = None):
     attention and feed-forward updates).
     '''
     return _register(_RESIDUAL_REGISTRY, name, factory)
+
+
+def register_residual_topology(name: str, factory: Optional[Callable] = None):
+    '''
+    Register a stateful residual topology ``factory(config) -> ResidualTopology``.
+
+    A topology manages a cross-layer residual state (for example Hyper-Connections
+    streams or Attention-Residuals blocks) while the per-layer parameters live on
+    the layer modules built by the decoder.
+    '''
+    return _register(_RESIDUAL_TOPOLOGY_REGISTRY, name, factory)
+
+
+def is_residual_topology(name: str) -> bool:
+    '''Whether ``name`` is a registered stateful residual topology.'''
+    return str(name).lower() in _RESIDUAL_TOPOLOGY_REGISTRY
+
+
+def build_residual_topology(config: DecoderLayerConfig):
+    '''
+    Build the residual topology for ``config.residual``.
+
+    Returns ``None`` when the residual is a local residual function (``'add'``,
+    a custom residual, or ``'parallel'``) instead of a stateful topology.
+    '''
+    key = str(config.residual).lower()
+    factory = _RESIDUAL_TOPOLOGY_REGISTRY.get(key)
+    if factory is None:
+        return None
+    return factory(config)
 
 
 def build_attention(config: DecoderLayerConfig) -> nn.Module:
@@ -147,6 +186,71 @@ def _build_fourier(config: DecoderLayerConfig) -> nn.Module:
     return MultiHeadFourier(**kwargs)
 
 
+def _build_linear(config: DecoderLayerConfig) -> nn.Module:
+    kwargs = {
+        'hidden_size': config.model_dim,
+        'num_heads': config.num_heads,
+        'num_kv_heads': config.num_kv_heads,
+        'dropout': config.dropout,
+        'bias': False,
+    }
+    kwargs.update(_plain_kwargs(config.attn_kwargs))
+    return BasicLinearAttention(**kwargs)
+
+
+def _build_gdn(config: DecoderLayerConfig) -> nn.Module:
+    kwargs = {
+        'hidden_size': config.model_dim,
+        'num_heads': config.num_heads,
+        'dropout': config.dropout,
+        'bias': False,
+    }
+    kwargs.update(_plain_kwargs(config.attn_kwargs))
+    return GatedDeltaAttention(**kwargs)
+
+
+def _build_kda(config: DecoderLayerConfig) -> nn.Module:
+    kwargs = {
+        'hidden_size': config.model_dim,
+        'num_heads': config.num_heads,
+        'dropout': config.dropout,
+        'bias': False,
+    }
+    kwargs.update(_plain_kwargs(config.attn_kwargs))
+    return KimiDeltaAttention(**kwargs)
+
+
+def _build_mha_legacy(config: DecoderLayerConfig) -> nn.Module:
+    kwargs = {
+        'hidden_size': config.model_dim,
+        'num_heads': config.num_heads,
+        'num_kv_heads': config.num_kv_heads,
+        'use_qk_norm': True,
+        'use_gate': False,
+        'dropout': config.dropout,
+        'bias': False,
+        'is_causal': True,
+        'use_triton': False,
+    }
+    kwargs.update(_plain_kwargs(config.attn_kwargs))
+    return MultiHeadAttentionLegacy(**kwargs)
+
+
+def _build_kev(config: DecoderLayerConfig) -> nn.Module:
+    kwargs = {
+        'hidden_size': config.model_dim,
+        'num_heads': config.num_heads,
+        'num_kv_heads': config.num_kv_heads,
+        'use_qk_norm': True,
+        'use_gate': False,
+        'dropout': config.dropout,
+        'bias': False,
+        'is_causal': True,
+    }
+    kwargs.update(_plain_kwargs(config.attn_kwargs))
+    return MultiHeadAttentionKEV(**kwargs)
+
+
 def _mlp_builder(use_gate_default: bool):
     def _factory(config: DecoderLayerConfig) -> nn.Module:
         kwargs = _plain_kwargs(config.ffn_kwargs)
@@ -210,10 +314,44 @@ def _residual_add(config: Optional[DecoderLayerConfig]):
     return _add
 
 
+def _build_hyper_topology(config: DecoderLayerConfig):
+    kwargs = _plain_kwargs(config.residual_kwargs)
+    allowed = {'num_streams', 'dynamic', 'tanh', 'alpha_scale', 'beta_scale', 'dropout'}
+    unknown = sorted(set(kwargs) - allowed)
+    if unknown:
+        raise ValueError(
+            f"Unsupported residual_kwargs for {config.residual!r}: {', '.join(unknown)}. "
+            f"Supported: {', '.join(sorted(allowed))}."
+        )
+    return HyperTopology(num_streams=kwargs.get('num_streams', 4))
+
+
+def _build_attn_res_topology(config: DecoderLayerConfig):
+    kwargs = _plain_kwargs(config.residual_kwargs)
+    allowed = {'block_size'}
+    unknown = sorted(set(kwargs) - allowed)
+    if unknown:
+        raise ValueError(
+            f"Unsupported residual_kwargs for {config.residual!r}: {', '.join(unknown)}. "
+            f"Supported: {', '.join(sorted(allowed))}."
+        )
+    return AttnResTopology(block_size=kwargs.get('block_size', 1))
+
+
 register_attention('mha', _build_mha)
 register_attention('multihead', _build_mha)
 register_attention('fourier', _build_fourier)
 register_attention('mhf', _build_fourier)
+register_attention('linear', _build_linear)
+register_attention('basic_linear', _build_linear)
+register_attention('gdn', _build_gdn)
+register_attention('gated_delta', _build_gdn)
+register_attention('kda', _build_kda)
+register_attention('kimi_delta', _build_kda)
+register_attention('legacy', _build_mha_legacy)
+register_attention('mha_legacy', _build_mha_legacy)
+register_attention('kev', _build_kev)
+register_attention('mha_kev', _build_kev)
 register_ffn('mlp', _mlp_builder(use_gate_default=False))
 register_ffn('gated', _mlp_builder(use_gate_default=True))
 register_ffn('swiglu', _build_swiglu)
@@ -223,6 +361,10 @@ register_norm('layernorm', LayerNorm)
 register_norm('nonorm', lambda dim: nn.Identity())
 register_norm('none', lambda dim: nn.Identity())
 register_residual('add', _residual_add)
+register_residual_topology('hyper', _build_hyper_topology)
+register_residual_topology('hc', _build_hyper_topology)
+register_residual_topology('attn_res', _build_attn_res_topology)
+register_residual_topology('attnres', _build_attn_res_topology)
 
 
 __all__ = [
@@ -230,8 +372,11 @@ __all__ = [
     'register_ffn',
     'register_norm',
     'register_residual',
+    'register_residual_topology',
     'build_attention',
     'build_ffn',
     'build_norm',
     'build_residual',
+    'build_residual_topology',
+    'is_residual_topology',
 ]

@@ -571,36 +571,65 @@ class CSALayerCache(BasicLayerCache):
 
 
 class ModelCache:
+    '''
+    Model-level container for per-layer caches.
+
+    Keys are model-defined: flat stacks use integer layer indices, while grouped
+    models (for example :class:`codon.exp.block.hyper_lastest.HyperStack`) use
+    tuples such as ``(block_index, sublayer_index)``.  A model accepts a
+    ``ModelCache`` that is empty or only partially filled, creates missing
+    entries in place, and returns the same object from ``forward``.  Passing
+    ``None`` as ``past_key_values`` disables caching; ``alloc_cache()`` on a
+    model returns a ready-to-use ``ModelCache``.
+    '''
+
     def __init__(self):
-        self.layer_caches: Dict[int, BasicLayerCache] = {}
+        self.layer_caches: Dict[Any, Any] = {}
         self.device: Optional[torch.device] = None
-    
+
     @property
     def seq_length(self) -> int:
-        if len(self.layer_caches) > 0:
-            first_cache = next(iter(self.layer_caches.values()))
-            return first_cache.seq_length
+        for cache in self.layer_caches.values():
+            if cache is not None:
+                return cache.seq_length
         return 0
 
     def __len__(self) -> int:
         return len(self.layer_caches)
-    
-    def __getitem__(self, layer_idx: int) -> Optional[BasicLayerCache]:
+
+    def __contains__(self, layer_idx: Any) -> bool:
+        return layer_idx in self.layer_caches
+
+    def keys(self):
+        return self.layer_caches.keys()
+
+    def values(self):
+        return self.layer_caches.values()
+
+    def items(self):
+        return self.layer_caches.items()
+
+    def __getitem__(self, layer_idx: Any) -> Optional[Any]:
         return self.layer_caches.get(layer_idx, None)
-    
-    def __setitem__(self, layer_idx: int, cache: BasicLayerCache):
+
+    def __setitem__(self, layer_idx: Any, cache: Any):
+        if cache is None:
+            self.layer_caches.pop(layer_idx, None)
+            return
         if self.device is not None:
             cache.to(self.device)
         self.layer_caches[layer_idx] = cache
-    
+
     def reset(self):
-        for c in self.layer_caches.values(): 
-            c.reset()
+        for c in self.layer_caches.values():
+            if c is not None:
+                c.reset()
 
     def to(self, device: torch.device, dtype: Optional[torch.dtype] = None) -> 'ModelCache':
         self.device = device
         for k, v in self.layer_caches.items():
-            self.layer_caches[k] = v.to(device, dtype)
+            if v is not None:
+                self.layer_caches[k] = v.to(device, dtype)
         return self
 
 
@@ -658,3 +687,30 @@ def build_cache(layer: object) -> BasicLayerCache:
         return KVLayerCache()
 
     raise TypeError(f'Unsupported layer type for cache creation: {type(layer).__name__}')
+
+
+def build_layer_cache(layer: object) -> Optional[Any]:
+    '''
+    Allocate the cache owned by one stack layer.
+
+    A layer may provide its own ``alloc_cache()``; otherwise its ``attn`` module
+    is routed through :func:`build_cache`.  Returns ``None`` for layers that do
+    not expose either hook.
+    '''
+    alloc = getattr(layer, 'alloc_cache', None)
+    if callable(alloc):
+        return alloc()
+    attn = getattr(layer, 'attn', None)
+    if attn is None:
+        return None
+    return build_cache(attn)
+
+
+def ensure_cache_entry(cache: ModelCache, key: Any, layer: object) -> Optional[Any]:
+    '''Return ``cache[key]``, allocating and storing it in place if it is missing.'''
+    entry = cache[key]
+    if entry is None:
+        entry = build_layer_cache(layer)
+        if entry is not None:
+            cache[key] = entry
+    return entry

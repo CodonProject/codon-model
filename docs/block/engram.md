@@ -90,6 +90,25 @@ print(out.indices.shape)   # [2, 16, 16 tables]
 print(engram.sparse_parameter_count, engram.dense_parameter_count)
 ```
 
+`Engram` can be placed directly in a [`Stack`](stack.md): its output exposes an
+`.output` alias for `hidden_states`, so no adapter module is needed. The stack
+builder can insert Engram after selected decoder layers:
+
+```python
+from codon.block import DecoderLayerConfig, EngramConfig, build_decoder_stack
+
+stack = build_decoder_stack(
+    DecoderLayerConfig(model_dim=768, num_heads=8, num_kv_heads=4, dropout=0.0),
+    num_layers=6,
+    engram_config=EngramConfig(
+        vocab_size=16064, hidden_size=768, ngram_orders=(2, 3),
+        num_heads=8, head_dim=64, table_size=5851,
+    ),
+    engram_layers=(2,),
+)
+out = stack(x, input_ids=ids, document_ids=document_ids)  # ids forwarded only to Engram
+```
+
 With `zero_init_output=True`, `W_V` and the conv kernel are zero, so the block
 is exactly the identity at initialization. This is extra-strict; the paper only
 zero-initializes the conv. The default (`zero_init_output=False`,

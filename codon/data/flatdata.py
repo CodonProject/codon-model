@@ -9,6 +9,14 @@ import pyarrow.parquet as pq
 from typing import Any, Dict, Optional, Union, Callable
 
 from .base import CodonDataset
+from .rowfilter import (
+    normalize_exclude, parquet_keep_indices,
+    row_is_excluded, validate_exclude_fields,
+)
+from .tinycorpus import (
+    TEXT_COLUMNS, clean_tiny_corpus, normalize_clean_kwargs,
+    normalize_dataset_type, resolve_dataset_type,
+)
 
 
 class FlatColumnDataset(CodonDataset):
@@ -140,7 +148,10 @@ class FlatDataset(CodonDataset):
         self,
         path: str,
         in_memory: bool = False,
-        shuffle: bool = False
+        shuffle: bool = False,
+        exclude: Optional[Dict[str, Any]] = None,
+        dataset_type: str = 'auto',
+        clean_kwargs: Optional[Dict[str, Any]] = None,
     ):
         '''
         Initializes the FlatDataset.
@@ -151,10 +162,24 @@ class FlatDataset(CodonDataset):
                 uses lazy loading (offsets for text files, row groups for Parquet).
                 Defaults to False.
             shuffle (bool): If True, shuffles the access indices. Defaults to False.
+            exclude (Optional[Dict[str, Any]]): Row-level exclusion rules, e.g.
+                ``{'source': 'wmt'}`` or ``{'source': ['wmt', 'zh2en']}``.
+                Rows matching any rule are hidden from the dataset view.
+            dataset_type (str): Text-cleaning recipe. ``'auto'`` (default)
+                detects TinyCorpus by path name or its
+                ``uid / content / lang / source`` schema and cleans the
+                ``content`` column on read. ``'tiny_corpus'`` forces cleaning;
+                ``'none'`` disables it.
+            clean_kwargs (Optional[Dict[str, Any]]): Overrides forwarded to
+                :func:`codon.data.clean_tiny_corpus`.
         '''
         self.path = path
         self.in_memory = in_memory
         self.shuffle = shuffle
+        self.exclude = normalize_exclude(exclude)
+        requested_dataset_type = normalize_dataset_type(dataset_type)
+        self.clean_kwargs = normalize_clean_kwargs(clean_kwargs)
+        self.dataset_type = 'none'
         self._data = []
         self._offsets = []
         self._indices = []
@@ -168,10 +193,21 @@ class FlatDataset(CodonDataset):
         self._rg_offsets = []
         self._rg_cache = OrderedDict()
         self._rg_cache_size = 4
+        # Parquet row exclusion: per-row-group kept physical row indices and
+        # their cumulative offsets over the filtered view.
+        self._filter_kept = None
+        self._filter_offsets = None
         # Reused file handle for lazy JSONL / CSV reads
 
         if self.in_memory:
             self._load_all()
+            if self.exclude:
+                validate_exclude_fields(self._columns, self.exclude)
+                self._data = [
+                    row for row in self._data
+                    if not row_is_excluded(row, self.exclude)
+                ]
+                self._length = len(self._data)
         else:
             self._setup_lazy_loading()
         
@@ -180,6 +216,8 @@ class FlatDataset(CodonDataset):
             random.shuffle(self._indices)
         else:
             self._indices = range(self._length)
+        self.dataset_type = resolve_dataset_type(
+            requested_dataset_type, self.path, self._columns or None)
 
     def _detect_file_type(self, path: str) -> str:
         '''
@@ -227,6 +265,11 @@ class FlatDataset(CodonDataset):
         '''
         Sets up lazy loading by calculating file offsets or metadata.
         '''
+        if self._file_type == 'csv' and self.exclude:
+            raise ValueError(
+                "Row exclusion for lazy CSV is not supported; pass "
+                "in_memory=True or convert the file to Parquet/JSONL"
+            )
         if self._file_type == 'jsonl':
             with open(self.path, 'rb') as f:
                 offset = 0
@@ -238,6 +281,17 @@ class FlatDataset(CodonDataset):
             if self._length > 0:
                 with open(self.path, 'r', encoding='utf-8') as f:
                     self._columns = list(json.loads(f.readline()).keys())
+            if self.exclude:
+                validate_exclude_fields(self._columns, self.exclude)
+                kept_offsets = []
+                with open(self.path, 'rb') as f:
+                    for line_offset in self._offsets:
+                        f.seek(line_offset)
+                        row = json.loads(f.readline())
+                        if not row_is_excluded(row, self.exclude):
+                            kept_offsets.append(line_offset)
+                self._offsets = kept_offsets
+                self._length = len(kept_offsets)
                     
         elif self._file_type == 'csv':
             with open(self.path, 'rb') as f:
@@ -264,6 +318,19 @@ class FlatDataset(CodonDataset):
                 offsets.append(acc)
                 acc += self._pq_meta.row_group(i).num_rows
             self._rg_offsets = offsets
+            if self.exclude:
+                validate_exclude_fields(self._columns, self.exclude)
+                kept_per_group = []
+                filtered_offsets = [0]
+                for rg_idx in range(self._pq_file.num_row_groups):
+                    table = self._pq_file.read_row_group(
+                        rg_idx, columns=list(self.exclude))
+                    keep = parquet_keep_indices(table, self.exclude)
+                    kept_per_group.append(keep)
+                    filtered_offsets.append(filtered_offsets[-1] + len(keep))
+                self._filter_kept = kept_per_group
+                self._filter_offsets = filtered_offsets
+                self._length = filtered_offsets[-1]
 
     def _read_row_group(self, rg_idx: int, columns):
         '''Small LRU cache over row-group tables for lazy Parquet access.'''
@@ -344,8 +411,8 @@ class FlatDataset(CodonDataset):
         if self.in_memory:
             row = self._data[idx]
             if column:
-                return row[column]
-            return row
+                return self._clean_value(row[column], column)
+            return self._clean_row(row)
 
         # Handle lazy loading
         if self._file_type == 'jsonl':
@@ -355,8 +422,8 @@ class FlatDataset(CodonDataset):
                 f.seek(self._offsets[idx])
                 row = json.loads(f.readline())
             if column:
-                return row[column]
-            return row
+                return self._clean_value(row[column], column)
+            return self._clean_row(row)
                 
         elif self._file_type == 'csv':
             with open(self.path, 'r', encoding='utf-8', newline='') as f:
@@ -365,10 +432,15 @@ class FlatDataset(CodonDataset):
                 values = next(reader)
             row = dict(zip(self._columns, values))
             if column:
-                return row[column]
-            return row
+                return self._clean_value(row[column], column)
+            return self._clean_row(row)
                 
         elif self._file_type == 'parquet':
+            if self.exclude:
+                rg_idx = bisect.bisect_right(self._filter_offsets, idx) - 1
+                local_kept = idx - self._filter_offsets[rg_idx]
+                idx = self._rg_offsets[rg_idx] + int(
+                    self._filter_kept[rg_idx][local_kept])
             # Map idx to row group via precomputed offsets (O(log G))
             row_group_index = bisect.bisect_right(self._rg_offsets, idx) - 1
             row_in_group = idx - self._rg_offsets[row_group_index]
@@ -381,16 +453,36 @@ class FlatDataset(CodonDataset):
             
             if column:
                 # If single column requested, return the value directly
-                return table.column(column)[row_in_group].as_py()
+                value = table.column(column)[row_in_group].as_py()
+                return self._clean_value(value, column)
             else:
                 # Return full row dict
                 row_data = {}
                 for col_name in self._columns:
                     val = table.column(col_name)[row_in_group].as_py()
                     row_data[col_name] = val
-                return row_data
+                return self._clean_row(row_data)
         
         raise RuntimeError("Should not reach here")
+
+    def _clean_value(self, value: Any, column: str) -> Any:
+        '''Clean a text value when TinyCorpus cleaning is active.'''
+        if (self.dataset_type == 'tiny_corpus' and column in TEXT_COLUMNS
+                and isinstance(value, str)):
+            return clean_tiny_corpus(value, **self.clean_kwargs)
+        return value
+
+    def _clean_row(self, row: Dict[str, Any]) -> Dict[str, Any]:
+        '''Return a row with active text-cleaning recipes applied to content.'''
+        if self.dataset_type != 'tiny_corpus':
+            return row
+        cleaned = dict(row)
+        for column in TEXT_COLUMNS:
+            value = cleaned.get(column)
+            if isinstance(value, str):
+                cleaned[column] = clean_tiny_corpus(
+                    value, **self.clean_kwargs)
+        return cleaned
 
 
 class MappedFlatDataset(FlatDataset):

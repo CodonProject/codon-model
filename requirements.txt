@@ -3,6 +3,7 @@ torch
 torchvision
 transformers
 tokenizers
+numba
 
 # dataset
 pandas

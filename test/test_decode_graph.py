@@ -122,11 +122,10 @@ class TestDecodeGraph(unittest.TestCase):
             _ = model(prompt, past_key_values=caches)
             ref(prompt, past_key_values=ref_caches)
 
-        for block in caches:
-            for cache in block:
-                enabler = getattr(cache, 'enable_static_window', None)
-                if enabler is not None:
-                    enabler(capacity=4 + 4)
+        for cache in caches.values():
+            enabler = getattr(cache, 'enable_static_window', None)
+            if enabler is not None:
+                enabler(capacity=4 + 4)
 
         graph = DecodeGraph(model, caches, warmup=1)
         for t in range(4):
@@ -163,11 +162,10 @@ class TestDecodeGraph(unittest.TestCase):
             model(prompt, past_key_values=caches)
             ref(prompt, past_key_values=ref_caches)
 
-        for block in caches:
-            for cache in block:
-                enabler = getattr(cache, 'enable_static_window', None)
-                if enabler is not None:
-                    enabler(capacity=8)
+        for cache in caches.values():
+            enabler = getattr(cache, 'enable_static_window', None)
+            if enabler is not None:
+                enabler(capacity=8)
 
         graph = DecodeGraph(model, caches, warmup=1)
         for t in range(3):

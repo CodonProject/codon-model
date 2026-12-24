@@ -1,4 +1,9 @@
 from .flatdata import FlatDataset, FlatColumnDataset, MappedFlatDataset
+from .text import TextFileDataset
+from .tinycorpus import (
+    clean_content, clean_tiny_corpus, detokenize_english,
+    detect_dataset_type, resolve_dataset_type,
+)
 from .image    import (
     ImageDataset, ParquetImageDataset,
     ImageDatasetItem, ImageRecord, load_image,
@@ -25,6 +30,12 @@ __all__ = [
     'FlatDataset',
     'FlatColumnDataset',
     'MappedFlatDataset',
+    'TextFileDataset',
+    'clean_content',
+    'clean_tiny_corpus',
+    'detokenize_english',
+    'detect_dataset_type',
+    'resolve_dataset_type',
     'ImageDataset',
     'ParquetImageDataset',
     'ImageDatasetItem',

@@ -4,15 +4,26 @@ from codon.utils import safecode
 
 from codon.block.embedding import BasicEmbedding
 from codon.block.attention import MultiHeadAttention, AttentionOutput
+from codon.block.attention_residuals import AttnResMixer
+from codon.block.hyper_connections import HyperConnection
 from codon.block.moe import MoE, ParallelMoE
+from codon.ops.attention_residuals import AttnResState
 from codon.model.cache import BasicLayerCache
 
 from .config import (
     DecoderLayerConfig,
     attention_kwargs_from_legacy,
 )
-from .builders import build_attention, build_ffn, build_norm, build_residual, _plain_kwargs
+from .builders import (
+    build_attention,
+    build_ffn,
+    build_norm,
+    build_residual,
+    build_residual_topology,
+    _plain_kwargs,
+)
 from .outputs import FlowOutput, TransformerDecoderOutput
+from .residuals import StreamResidualState
 
 
 class _TransformerDecoder(BasicModel):
@@ -66,6 +77,7 @@ class _TransformerDecoder(BasicModel):
         attn_dropout: bool = True,
         ffn_dropout: bool = False,
         is_causal: Optional[bool] = None,
+        residual_kwargs: Optional[dict] = None,
     ):
         '''
         Initializes the Transformer Decoder layer.
@@ -108,6 +120,10 @@ class _TransformerDecoder(BasicModel):
                 attention type (``True`` causal / ``False`` bidirectional). ``None`` keeps the
                 attention type's default (causal for ``mha``/``multihead``). Ignored for an
                 attention module instance or when ``config`` is given. Defaults to None.
+            residual_kwargs (Optional[dict], optional): Keyword arguments for a stateful residual
+                topology (e.g. ``{'num_streams': 4}`` for ``residual='hyper'`` or
+                ``{'block_size': 2}`` for ``residual='attn_res'``). Merged over the config's
+                ``residual_kwargs`` when ``config`` is given. Defaults to None.
         '''
         super().__init__()
 
@@ -169,6 +185,7 @@ class _TransformerDecoder(BasicModel):
                 norm=norm,
                 norm_type=norm_type,
                 residual=residual,
+                residual_kwargs=dict(residual_kwargs or {}),
                 residual_scale=residual_scale,
                 attn_dropout=attn_dropout,
                 ffn_dropout=ffn_dropout,
@@ -189,10 +206,20 @@ class _TransformerDecoder(BasicModel):
                 if cfg_causal is not None:
                     effective_kwargs['is_causal'] = bool(cfg_causal)
             effective_idx = idx if idx is not None else getattr(config, 'idx', None)
-            if effective_kwargs != current_kwargs or effective_idx != getattr(config, 'idx', None):
+            current_residual_kwargs = (
+                _plain_kwargs(config.residual_kwargs)
+                if config.residual_kwargs is not None else {}
+            )
+            effective_residual_kwargs = dict(current_residual_kwargs)
+            if residual_kwargs is not None:
+                effective_residual_kwargs.update(residual_kwargs)
+            if (effective_kwargs != current_kwargs
+                    or effective_idx != getattr(config, 'idx', None)
+                    or effective_residual_kwargs != current_residual_kwargs):
                 rebuilt = type(config)(**config.to_dict())
                 rebuilt.attn_kwargs = effective_kwargs
                 rebuilt.idx = effective_idx
+                rebuilt.residual_kwargs = effective_residual_kwargs
                 config = rebuilt
 
         self.config = config
@@ -238,12 +265,58 @@ class _TransformerDecoder(BasicModel):
                 self.mlp = module
                 self._ffn_attr = 'mlp'
 
-        residual_name = 'add' if self.residual_mode == 'parallel' else self.residual_mode
-        self._residual_fn = build_residual(residual_name, config)
+        self._residual_kwargs = (
+            _plain_kwargs(config.residual_kwargs)
+            if config.residual_kwargs is not None else {}
+        )
+        idx_value = config.idx
+        if isinstance(idx_value, int):
+            self._layer_index = idx_value
+        elif isinstance(idx_value, str) and idx_value.lstrip('-').isdigit():
+            self._layer_index = int(idx_value)
+        else:
+            self._layer_index = 0
+
+        self._residual_topology = build_residual_topology(config)
+        self._stateful_residual = self._residual_topology is not None
+        if self._stateful_residual:
+            if config.norm != 'pre':
+                raise ValueError(
+                    f"Residual topology {config.residual!r} only supports norm='pre'."
+                )
+            kind = getattr(self._residual_topology, 'kind', None)
+            if kind == 'hyper':
+                hc_kwargs = {
+                    'num_streams': int(self._residual_kwargs.get(
+                        'num_streams', getattr(self._residual_topology, 'num_streams', 4)
+                    )),
+                    'layer_index': 2 * self._layer_index,
+                    'dynamic': bool(self._residual_kwargs.get('dynamic', True)),
+                    'tanh': bool(self._residual_kwargs.get('tanh', True)),
+                    'alpha_scale': float(self._residual_kwargs.get('alpha_scale', 1e-2)),
+                    'beta_scale': float(self._residual_kwargs.get('beta_scale', 1e-2)),
+                    'dropout': float(self._residual_kwargs.get('dropout', 0.0)),
+                }
+                self.hc_attn = HyperConnection(config.model_dim, **hc_kwargs)
+                hc_kwargs['layer_index'] = 2 * self._layer_index + 1
+                self.hc_ffn = HyperConnection(config.model_dim, **hc_kwargs)
+            elif kind == 'attn_res':
+                self.attn_res_attn = AttnResMixer(config.model_dim)
+                self.attn_res_ffn = AttnResMixer(config.model_dim)
+            else:
+                raise NotImplementedError(
+                    f"Residual topology {config.residual!r} is not supported by DecoderLayer. "
+                    "Subclass DecoderLayer and override _forward_impl, or register a topology "
+                    "whose factory returns HyperTopology/AttnResTopology."
+                )
+            self._residual_fn = None
+        else:
+            residual_name = 'add' if self.residual_mode == 'parallel' else self.residual_mode
+            self._residual_fn = build_residual(residual_name, config)
 
     def forward(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: Union[torch.Tensor, Any],
         attention_mask: torch.Tensor = None,
         output_attentions: bool = False,
         position_emb: BasicEmbedding = None,
@@ -255,7 +328,10 @@ class _TransformerDecoder(BasicModel):
         Forward pass of the Transformer Decoder layer.
 
         Args:
-            hidden_states (torch.Tensor): Input hidden states.
+            hidden_states (torch.Tensor or ResidualState): Input hidden states ``[B, L, D]`` or the
+                residual state returned by the previous layer for stateful residual topologies
+                (``residual='hyper'`` / ``'attn_res'``). A tensor passed to a stateful layer
+                starts a fresh residual state.
             attention_mask (torch.Tensor, optional): Attention mask. Defaults to None.
             output_attentions (bool, optional): Whether to return attention weights. Defaults to False.
             position_emb (BasicEmbedding, optional): Positional embedding module. Defaults to None.
@@ -266,6 +342,18 @@ class _TransformerDecoder(BasicModel):
         Returns:
             TransformerDecoderOutput: Output object containing hidden states and other information.
         '''
+        if getattr(self, '_stateful_residual', False):
+            if past_key_value is not None:
+                raise NotImplementedError(
+                    f"Residual topology {self.residual_mode!r} does not support KV cache / "
+                    "incremental decoding yet."
+                )
+            if (getattr(self, 'gradient_checkpointing', False)
+                    and torch.is_grad_enabled()):
+                raise RuntimeError(
+                    f"gradient_checkpointing is not supported with stateful residual topology "
+                    f"{self.residual_mode!r} yet."
+                )
         if (getattr(self, 'gradient_checkpointing', False)
                 and torch.is_grad_enabled() and past_key_value is None):
             return self.checkpoint(
@@ -342,7 +430,7 @@ class _TransformerDecoder(BasicModel):
 
     def _forward_impl(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: Union[torch.Tensor, Any],
         attention_mask: torch.Tensor = None,
         output_attentions: bool = False,
         position_emb: BasicEmbedding = None,
@@ -350,6 +438,95 @@ class _TransformerDecoder(BasicModel):
         embedding_pos: torch.Tensor = None,
         past_key_value: Optional[BasicLayerCache] = None,
     ) -> TransformerDecoderOutput:
+        if getattr(self, '_stateful_residual', False):
+            topology = self._residual_topology
+            if torch.is_tensor(hidden_states):
+                state = topology.init_state(hidden_states)
+            else:
+                state = hidden_states
+            kind = getattr(topology, 'kind', None)
+            if kind == 'hyper' and not isinstance(state, StreamResidualState):
+                raise TypeError(
+                    "residual='hyper' expects a torch.Tensor or StreamResidualState, "
+                    f"got {type(state).__name__}."
+                )
+            if kind == 'attn_res' and not isinstance(state, AttnResState):
+                raise TypeError(
+                    "residual='attn_res' expects a torch.Tensor or AttnResState, "
+                    f"got {type(state).__name__}."
+                )
+            state = topology.begin_layer(state, self._layer_index)
+            aux_box: Dict[str, Any] = {}
+
+            def attention_step(x: torch.Tensor) -> torch.Tensor:
+                attn_in = self._norm(x, self.attn_norm)
+                out = self._attention_block(
+                    attn_in,
+                    attention_mask=attention_mask,
+                    output_attentions=output_attentions,
+                    position_emb=position_emb,
+                    embedding_start=embedding_start,
+                    embedding_pos=embedding_pos,
+                    past_key_value=past_key_value,
+                )
+                aux_box['attention'] = out
+                return self._attention_update(out.output)
+
+            def feedforward_step(x: torch.Tensor) -> torch.Tensor:
+                fn_in = self._norm(x, self.fn_norm)
+                flow = self._feedforward_block(fn_in)
+                aux_box['flow'] = flow
+                return flow.output
+
+            scale = self.residual_scale
+            if kind == 'hyper':
+                streams = state.streams
+
+                def attn_branch(x: torch.Tensor) -> torch.Tensor:
+                    update = attention_step(x)
+                    return update * scale if scale != 1.0 else update
+
+                def ffn_branch(x: torch.Tensor) -> torch.Tensor:
+                    update = feedforward_step(x)
+                    return update * scale if scale != 1.0 else update
+
+                streams = self.hc_attn(streams, attn_branch)
+                streams = self.hc_ffn(streams, ffn_branch)
+                next_state = StreamResidualState(streams=streams)
+            elif kind == 'attn_res':
+                h = self.attn_res_attn.mix(state.blocks, state.partial_block)
+                update = attention_step(h)
+                if scale != 1.0:
+                    update = update * scale
+                partial = update if state.partial_block is None else state.partial_block + update
+                state = AttnResState(blocks=list(state.blocks), partial_block=partial)
+                h = self.attn_res_ffn.mix(state.blocks, state.partial_block)
+                update = feedforward_step(h)
+                if scale != 1.0:
+                    update = update * scale
+                partial = update if state.partial_block is None else state.partial_block + update
+                next_state = AttnResState(blocks=list(state.blocks), partial_block=partial)
+            else:
+                raise NotImplementedError(
+                    f"Residual topology {self.residual_mode!r} is not supported by DecoderLayer. "
+                    "Subclass DecoderLayer and override _forward_impl."
+                )
+
+            attention_output: AttentionOutput = aux_box['attention']
+            flow_output: FlowOutput = aux_box['flow']
+            return TransformerDecoderOutput(
+                idx=self.idx,
+                output=topology.finalize(next_state),
+                attention_weights=attention_output.attention_weights,
+                attention_mask=attention_mask,
+                aux_loss=flow_output.aux_loss,
+                past_key_value=attention_output.past_key_value,
+                use_emb=position_emb,
+                emb_start=embedding_start,
+                emb_pos=embedding_pos,
+                residual_state=next_state,
+            )
+
         if self.residual_mode == 'parallel':
             # Attention and feed-forward both read the same input; updates are summed
             # before a single residual add.
@@ -435,6 +612,11 @@ class _TransformerDecoder(BasicModel):
         Returns:
             TransformerDecoderOutput: Output object for the next layer.
         '''
+        if getattr(self, '_stateful_residual', False):
+            raise NotImplementedError(
+                f"forward_dc is not supported with stateful residual topology "
+                f"{self.residual_mode!r} yet."
+            )
         need_attn_weight = data.attention_weights is not None
         return self.forward(
             hidden_states=data.output,

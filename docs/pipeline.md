@@ -58,7 +58,10 @@ cfg = PretrainConfig(
 pipe = PretrainPipeline(model, tokenizer=tokenizer, config=cfg)
 ```
 
-数据侧：`ChunkedTokenStream` 只产出纯文本 `(inputs, labels)`，多模态需要自带 stream
+数据侧：`ChunkedTokenStream` 只产出纯文本 `(inputs, labels)`，多模态需要自带 stream。
+TinyCorpus 会被 `TextFileDataset` / `FlatDataset` 自动检测并在读取时清洗（HTML 实体、英文去分词、中文空格与破折号），因此 WMT 子集无需再排除。通用的按字段排除（`exclude={'source': 'books'}`）同样在进入 stream 前生效，`PretrainPipeline.train(dataset, ...)` 的
+`dataset` 已经完成过滤，stream 与管线无需额外分支；`start/pretrain.py` 可通过 repeatable
+`--exclude FIELD=VALUE` 传入额外的过滤规则。
 （自定义 stream 并组装进 `PretrainPipeline`；pipeline 本身不假设输入形态）。
 
 ### 上下文计划（默认固定上下文）
@@ -215,9 +218,15 @@ cfg = PretrainConfig(global_batch_tokens=32768, grad_accum_steps=4)  # 4 个微�
   `SFTConfig.fused_linear_ce`（`None` = 自动：CUDA 且模型支持时开启；`True/False` 强制）。
   开启后模型 forward 传 `return_last_hidden=True`，跳过 LM-head 投影并返回
   `CausalLanguageModelOutput.last_hidden_state`，管线用
-  `fused_linear_cross_entropy(hidden, proj_out.weight, labels, bias, chunk_size, shift)`
-  逐 token 块做 linear+CE，不物化 `[tokens, vocab]` logits（`MotifA1` / `MotifA2` /
-  `MotifChord` 均已支持；`MotifA2` 的 MoE 路由 dropout 仍在训练模式生效）。
+  `fused_linear_cross_entropy(hidden, proj_out.weight, labels, bias, chunk_size, shift)`。
+  CUDA 上半精度 hidden（或 autocast 下 fp32 head 权重）且安装了 Triton 时，forward 走
+  流式 Triton kernel：按 `[BLOCK_M, BLOCK_V]` tile 遍历词表并在线累加 log-sum-exp，
+  全程不物化 `[tokens, vocab]` logits，`ignore_index=-100` 行不计入分母；
+  backward 按 `chunk_size` 重算 logits 并分块累加 fp32 的权重梯度。CPU、fp32 或无 Triton
+  时回退到逐 token 块 linear+CE。`MotifA1` / `MotifA2` / `MotifChord` 均已支持；
+  `MotifA2` 的 MoE 路由 dropout 仍在训练模式生效。实测 head `dim=768 / vocab=16064`：
+  Triton 前向不落 logits 显存；backward `chunk_size=512` 约快于 2048（8 GB GPU），
+  峰值显存约为非 fused 分块路径的 60%。
   `PretrainPipeline.evaluate()` 同样走 fused 路径或按 `self._ce_chunk_size`
   分块（`None` 时按 logits 大小自动解析），多卡评估按 rank 切分样本列表，并在设备上
   累加总损失、末尾只同步一次。

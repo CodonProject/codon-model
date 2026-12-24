@@ -297,6 +297,70 @@ def test_custom_attention_works_with_kv_cache():
     assert step.past_key_value is cache
 
 
+def test_builtin_attention_registry_covers_all_blocks():
+    from codon.block.attention import (
+        BasicLinearAttention,
+        GatedDeltaAttention,
+        KimiDeltaAttention,
+        MultiHeadAttentionKEV,
+        MultiHeadAttentionLegacy,
+    )
+    from codon.block.fourier import MultiHeadFourier
+
+    cases = {
+        'mha': MultiHeadAttention,
+        'multihead': MultiHeadAttention,
+        'fourier': MultiHeadFourier,
+        'mhf': MultiHeadFourier,
+        'linear': BasicLinearAttention,
+        'basic_linear': BasicLinearAttention,
+        'gdn': GatedDeltaAttention,
+        'gated_delta': GatedDeltaAttention,
+        'kda': KimiDeltaAttention,
+        'kimi_delta': KimiDeltaAttention,
+        'legacy': MultiHeadAttentionLegacy,
+        'mha_legacy': MultiHeadAttentionLegacy,
+        'kev': MultiHeadAttentionKEV,
+        'mha_kev': MultiHeadAttentionKEV,
+    }
+    for name, cls in cases.items():
+        cfg = DecoderLayerConfig(
+            model_dim=64, num_heads=4, num_kv_heads=2, dropout=0.0, attn=name,
+        )
+        module = build_attention(cfg)
+        assert isinstance(module, cls), name
+
+
+@pytest.mark.parametrize('attn_name', ['linear', 'gdn', 'kda', 'legacy', 'kev'])
+def test_config_attention_blocks_forward(attn_name):
+    torch.manual_seed(0)
+    layer = DecoderLayer(
+        model_dim=64, num_heads=4, num_kv_heads=2, dropout=0.0,
+        attn=attn_name, ffn='swiglu',
+        ffn_kwargs={'hidden_features': 64, 'dropout': 0.0},
+    )
+    layer.eval()
+    x = torch.randn(2, 5, 64)
+    out = layer(x)
+    assert out.output.shape == (2, 5, 64)
+    assert torch.isfinite(out.output).all()
+
+
+def test_legacy_attention_block_supports_mla_kwargs():
+    from codon.block.attention import MultiHeadAttentionLegacy
+    cfg = DecoderLayerConfig(
+        model_dim=64, num_heads=4, num_kv_heads=2, dropout=0.0,
+        attn='legacy',
+        attn_kwargs={'q_lora_rank': 16, 'kv_lora_rank': 16, 'rope_dim': 8},
+    )
+    module = build_attention(cfg)
+    assert isinstance(module, MultiHeadAttentionLegacy)
+    assert module.use_mla is True
+    layer = _eval_layer(DecoderLayer(config=cfg))
+    out = layer(torch.randn(1, 4, 64))
+    assert out.output.shape == (1, 4, 64)
+
+
 # ---------------------------------------------------------------------------
 # Topology: pre/post norm, parallel residual, scales, dropouts.
 # ---------------------------------------------------------------------------

@@ -39,6 +39,7 @@ codon/
 ├── block/          # Neural network building blocks
 │   ├── attention.py     # MultiHeadAttention / MultiHeadFourier
 │   ├── transformer.py   # Transformer Dense & MoE Decoder
+│   ├── stack.py         # Generic sequential layer stack
 │   ├── mlp.py           # MLP (with SwiGLU)
 │   ├── conv.py          # CausalConv1d, DepthwiseSeparableConv
 │   ├── embedding.py     # Sinusoidal / Rotary
@@ -93,6 +94,7 @@ codon/
   - [Attention](block/attention.md) - MultiHeadAttention / MultiHeadAttentionKEV / MultiHeadFourier
   - [KDA / GDN](block/kda.md) - KimiDeltaAttention / GatedDeltaAttention chunk 与 recurrent 算子
   - [Transformer](block/transformer.md) - TransformerDenseDecoder / TransformerMoEDecoder
+  - [Stack](block/stack.md) - Generic sequential layer stack with heterogeneous layers, KV caches and stateful residuals
   - [Engram](block/engram.md) - Conditional memory via N-gram lookup: tokenizer compression, gated depthwise conv, sharded tables, host offload, streaming decode
   - [MLP](block/mlp.md) - MLP and SwiGLU
   - [Convolution](block/conv.md) - CausalConv1d, ConvBlock, DepthwiseSeparableConv

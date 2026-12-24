@@ -77,8 +77,8 @@ class DecodeGraph:
     Args:
         model: a model with a KV cache (`HyperStack` etc.); its signature must accept
             `hidden_states` / `past_key_values` / `embedding_start`.
-        caches: cache list of the same shape as `model.alloc_cache()`; `KVLayerCache`
-            needs `enable_static_window()` first.
+        caches: the `ModelCache` returned by `model.alloc_cache()` (a legacy nested cache
+            list is also accepted); `KVLayerCache` needs `enable_static_window()` first.
         warmup: number of warm-up runs before capture (lets the allocator prepare its blocks).
 
     Notes:

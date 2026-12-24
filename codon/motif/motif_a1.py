@@ -74,7 +74,7 @@ class MotifA1(CausalLanguageModel):
         if tie_weights:
             self.proj_out.weight = self.token_emb.weight
 
-        self.apply(self._init_weights)
+        self.init_weights()
 
         # Engram is created after the backbone is initialised: this avoids self.apply(_init_weights)
         # overwriting its zero initialisation (W_V/conv) and its custom table initialisation.
@@ -91,17 +91,6 @@ class MotifA1(CausalLanguageModel):
             )
             self.engrams[str(index)] = Engram(config)
     
-    def _init_weights(self, module):
-        std = 0.02
-        if isinstance(module, nn.Linear):
-            torch.nn.init.normal_(module.weight, mean=0.0, std=std)
-            if module.bias is not None:
-                torch.nn.init.zeros_(module.bias)
-        elif isinstance(module, nn.Embedding):
-            torch.nn.init.normal_(module.weight, mean=0.0, std=std)
-            if module.padding_idx is not None:
-                torch.nn.init.zeros_(module.weight[module.padding_idx])
-
     def load(self, path, strict=False):
         if isinstance(path, str) and path.endswith('.safetensors'):
             try:

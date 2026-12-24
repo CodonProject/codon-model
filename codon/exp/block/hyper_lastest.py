@@ -1,10 +1,12 @@
 from codon import *
 
+import warnings
+
 from codon.block.attention import KimiDeltaAttention, MultiHeadAttention
 from codon.block.hyper_connections import HyperConnectionBlock, HyperConnectionOutput
 from codon.qat import QATPolicy, apply_qat_by_name, qat_summary
 from codon.block.ffn import DenseFFN, MoEFFN
-from codon.model.cache import build_cache
+from codon.model.cache import ModelCache, build_layer_cache, ensure_cache_entry
 from codon.ops import ValueResidualState
 from codon.ops.hyper_connections import expand_streams, reduce_streams
 
@@ -18,12 +20,13 @@ class BlockOutput:
         output (torch.Tensor): hyper hidden matrix [n, B, L, d] (the stack exit has already reduced it to [B, L, d]).
         aux_loss (torch.Tensor, optional): sum of the load-balancing losses of all MoE sub-layers; non-None during training.
         attention_weights (List[torch.Tensor], optional): attention weights of every sub-layer.
-        past_key_values (List[BasicLayerCache], optional): cache of every sub-layer.
+        past_key_values: per-sub-layer cache list on a block, or the shared ``ModelCache``
+            on ``HyperStack``.
     '''
     output: torch.Tensor
     aux_loss: Optional[torch.Tensor] = None
     attention_weights: Optional[List[torch.Tensor]] = None
-    past_key_values: Optional[List[Any]] = None
+    past_key_values: Optional[Any] = None
 
 
 def _build_ffn(
@@ -487,15 +490,19 @@ class HyperStack(BasicModel):
        during prefill it has L dims and during token-by-token decode only 1, the two aligning position by position,
        so a new state is needed on every decode step (calling `forward()` through `generate()` satisfies that naturally).
        Reusing one state across decode steps freezes V_1 at the first step and disagrees with prefill;
-    3. managing caches in sub-layer order (`alloc_cache()` builds them once, decode reuses them token by token).
+    3. managing caches in sub-layer order: `alloc_cache()` returns one `ModelCache` keyed by
+       `(block_index, sublayer_index)`, and token-by-token decode reuses that same cache.
 
     On caches and gradients: this repo's `KVLayerCache.update` / `GatedDeltaAttentionLayerCache.update`
     `detach()` on write, i.e. they are inference-only; a forward that passes a cache cannot backprop into k/v (or the delta-rule state).
     Hence `use_cache` defaults to False - do not pass a cache in training; at inference call `alloc_cache()` explicitly and
     pass the result as `past_key_values=`.
 
-    It does not plug into `ModelCache` / `MotifChord`: this class only relies on the thinnest "cache list" convention,
-    which keeps ablations self-contained.
+    The cache follows the model-level convention used by `Stack` and the language models:
+    pass a `ModelCache` (empty or partially filled) and it is filled in place and returned;
+    `None` disables caching. Legacy nested block lists are accepted and converted, and
+    `use_cache=True` auto-allocation without a passed cache remains for compatibility but is
+    deprecated.
 
     `qat` (quantisation-aware training): `'none'` all bf16; `'ffn'` quantise FFN projections only (recommended);
     `'all'` adds attention projections. Router / norm / HC / value-residual always stay bf16.
@@ -548,12 +555,21 @@ class HyperStack(BasicModel):
         self.blocks = nn.ModuleList(blocks)
         self.dim = dim
 
-    def alloc_cache(self) -> List[List[Any]]:
-        '''Build one cache per sub-layer of every block, shaped like `forward`'s `past_key_values`.'''
-        return [
-            [build_cache(layer.attn) for layer in block.layers]
-            for block in self.blocks
-        ]
+    def alloc_cache(self) -> ModelCache:
+        '''Build a `ModelCache` with one entry per sub-layer, keyed by `(block, sublayer)`.'''
+        cache = ModelCache()
+        for block_index, block in enumerate(self.blocks):
+            for sublayer_index, layer in enumerate(block.layers):
+                try:
+                    entry = build_layer_cache(layer)
+                except Exception as e:
+                    raise RuntimeError(
+                        f'HyperStack block {block_index} sub-layer {sublayer_index} '
+                        f'({type(layer).__name__}) failed to allocate a cache: {e}'
+                    ) from e
+                if entry is not None:
+                    cache[(block_index, sublayer_index)] = entry
+        return cache
 
     def qat_summary(self) -> dict:
         '''int8 coverage of the whole stack (layer count / parameter share / first few layer paths).'''
@@ -567,14 +583,17 @@ class HyperStack(BasicModel):
         position_emb: Any = None,
         embedding_start: Union[int, torch.Tensor] = 0,
         embedding_pos: torch.Tensor = None,
-        past_key_values: Optional[List[List[Any]]] = None,
+        past_key_values: Optional[ModelCache] = None,
         value_residual_state: Optional[ValueResidualState] = None,
     ) -> BlockOutput:
         '''
         Args:
             hidden_states: [B, L, d].
-            past_key_values: same shape as `alloc_cache()`; when None and `use_cache=True` a cache is built inside this forward
-                             (a serving path should hold it in the caller and reuse it step by step).
+            past_key_values: a `ModelCache` keyed by `(block_index, sublayer_index)`; it may be
+                             empty or partially filled and is filled in place. A legacy nested
+                             list in `alloc_cache()`'s old shape is also accepted and converted.
+                             When None and `use_cache=True`, a cache is allocated internally for
+                             compatibility (deprecated; prefer passing `stack.alloc_cache()`).
 
         Returns:
             BlockOutput: `output` is [B, L, d] (already reduced).
@@ -584,19 +603,65 @@ class HyperStack(BasicModel):
         if value_residual_state is None and self.value_residual != 'none':
             value_residual_state = ValueResidualState()
 
+        if past_key_values is not None and not isinstance(past_key_values, ModelCache):
+            if not isinstance(past_key_values, (list, tuple)):
+                raise TypeError(
+                    '`past_key_values` must be a ModelCache or a legacy nested list of per-block '
+                    f'cache lists, got {type(past_key_values).__name__}.'
+                )
+            if len(past_key_values) != len(self.blocks):
+                raise ValueError(
+                    f'expected {len(self.blocks)} per-block cache lists, got {len(past_key_values)}'
+                )
+            converted = ModelCache()
+            for block_index, block_caches in enumerate(past_key_values):
+                if len(block_caches) != len(self.blocks[block_index].layers):
+                    raise ValueError(
+                        f'block {block_index}: expected {len(self.blocks[block_index].layers)} '
+                        f'sublayer caches, got {len(block_caches)}'
+                    )
+                for sublayer_index, entry in enumerate(block_caches):
+                    if entry is not None:
+                        converted[(block_index, sublayer_index)] = entry
+            past_key_values = converted
+
+        if past_key_values is not None:
+            expected = {
+                (block_index, sublayer_index)
+                for block_index, block in enumerate(self.blocks)
+                for sublayer_index in range(len(block.layers))
+            }
+            invalid = [key for key in past_key_values.keys() if key not in expected]
+            if invalid:
+                raise ValueError(
+                    '`past_key_values` contains keys that do not belong to this HyperStack: '
+                    f'{invalid!r}; expected (block_index, sublayer_index) pairs.'
+                )
+
         if past_key_values is None and self.use_cache:
-            past_key_values = self.alloc_cache()
-        if past_key_values is not None and len(past_key_values) != len(self.blocks):
-            raise ValueError(
-                f'expected {len(self.blocks)} per-block cache lists, got {len(past_key_values)}'
+            warnings.warn(
+                'HyperStack(use_cache=True) auto-allocating a cache inside forward is deprecated; '
+                'pass past_key_values=stack.alloc_cache() instead.',
+                DeprecationWarning,
+                stacklevel=2,
             )
+            past_key_values = self.alloc_cache()
 
         aux_loss = None
         weights = [] if output_attentions else None
-        new_caches = []
-
         for i, block in enumerate(self.blocks):
-            block_past = None if past_key_values is None else past_key_values[i]
+            block_past = None
+            if past_key_values is not None:
+                block_past = []
+                for j, layer in enumerate(block.layers):
+                    try:
+                        entry = ensure_cache_entry(past_key_values, (i, j), layer)
+                    except Exception as e:
+                        raise RuntimeError(
+                            f'HyperStack block {i} sub-layer {j} ({type(layer).__name__}) '
+                            f'failed to allocate a cache: {e}'
+                        ) from e
+                    block_past.append(entry)
             out: BlockOutput = block(
                 hidden_states=streams,
                 attention_mask=attention_mask,
@@ -612,11 +677,14 @@ class HyperStack(BasicModel):
                 aux_loss = out.aux_loss if aux_loss is None else aux_loss + out.aux_loss
             if weights is not None and out.attention_weights is not None:
                 weights.extend(out.attention_weights)
-            new_caches.append(out.past_key_values)
+            if past_key_values is not None and out.past_key_values is not None:
+                for j, entry in enumerate(out.past_key_values):
+                    if entry is not None:
+                        past_key_values[(i, j)] = entry
 
         return BlockOutput(
             output=reduce_streams(streams),
             aux_loss=aux_loss,
             attention_weights=weights,
-            past_key_values=new_caches,
+            past_key_values=past_key_values,
         )
