@@ -21,10 +21,10 @@ from codon import BasicModel
 from codon.block.activation import get_activation
 from codon.block.attention.mha import MultiHeadAttention
 from codon.block.conv import (
-    CausalConv1d,
-    CausalConv1dState,
-    CausalConvTranspose1d,
-    CausalConvTranspose1dState,
+    CausalConv,
+    CausalConvState,
+    CausalConvTranspose,
+    CausalConvTransposeState,
 )
 from codon.block.mlp import MLP
 from codon.block.norm import LayerNorm
@@ -51,8 +51,8 @@ class ChannelLayerNorm(BasicModel):
 class CausalUpsampleState:
     """Streaming state for one :class:`CausalUpsampleBlock`."""
 
-    up: CausalConvTranspose1dState
-    res: List[CausalConv1dState] = field(default_factory=list)
+    up: CausalConvTransposeState
+    res: List[CausalConvState] = field(default_factory=list)
 
     def reset(self) -> "CausalUpsampleState":
         self.up.reset()
@@ -80,7 +80,7 @@ class CausalAudioEncoderState:
     sliding-window KV cache).
     """
 
-    stem: List[CausalConv1dState] = field(default_factory=list)
+    stem: List[CausalConvState] = field(default_factory=list)
     attention: List[KVLayerCache] = field(default_factory=list)
 
     def reset(self) -> "CausalAudioEncoderState":
@@ -107,7 +107,7 @@ class CausalAudioDecoderState:
     """Streaming state for :class:`CausalAudioVAEDecoder`."""
 
     upsample: List[CausalUpsampleState] = field(default_factory=list)
-    final: Optional[CausalConv1dState] = None
+    final: Optional[CausalConvState] = None
 
     def reset(self) -> "CausalAudioDecoderState":
         for state in self.upsample:
@@ -159,8 +159,19 @@ class _StemBlock(BasicModel):
         stride: int,
     ) -> None:
         super().__init__()
-        self.conv = CausalConv1d(
-            in_channels, out_channels, kernel_size=kernel_size, stride=stride
+        self.conv = CausalConv(
+            in_channels,
+            out_channels,
+            kernel_size=kernel_size,
+            stride=stride,
+            dilation=1,
+            norm=None,
+            activation=None,
+            leaky_relu=0.1,
+            use_res=False,
+            dropout=0.0,
+            bias=True,
+            weight_norm=False,
         )
         self.norm = ChannelLayerNorm(out_channels)
         self.act = get_activation('silu')
@@ -168,7 +179,7 @@ class _StemBlock(BasicModel):
     def forward(
         self,
         x: torch.Tensor,
-        state: Optional[CausalConv1dState] = None,
+        state: Optional[CausalConvState] = None,
     ) -> torch.Tensor:
         return self.act(self.norm(self.conv(x, state=state)))
 
@@ -304,17 +315,62 @@ class CausalAudioVAEEncoder(BasicModel):
         self.latent_proj = nn.Linear(model_dim, latent_dim, bias=True)
         self.latent_norm = LayerNorm(latent_dim)
 
-    def forward(self, audio: torch.Tensor) -> torch.Tensor:
+    def init_state(
+        self,
+        batch_size: int,
+        device: Optional[torch.device] = None,
+        dtype: Optional[torch.dtype] = None,
+    ) -> CausalAudioEncoderState:
+        if device is None or dtype is None:
+            parameter = next(self.parameters())
+            if device is None:
+                device = parameter.device
+            if dtype is None:
+                dtype = parameter.dtype
+        return CausalAudioEncoderState(
+            stem=[
+                layer.conv.init_state(
+                    batch_size, device=device, dtype=dtype
+                )
+                for layer in self.stem
+            ],
+            attention=[KVLayerCache() for _ in self.blocks],
+        )
+
+    def forward(
+        self,
+        audio: torch.Tensor,
+        state: Optional[CausalAudioEncoderState] = None,
+    ) -> torch.Tensor:
         if audio.ndim != 3 or audio.shape[1] != self.input_channels:
             raise ValueError(
                 f"expected audio [B, {self.input_channels}, T], got {tuple(audio.shape)}"
             )
+        if state is not None:
+            if not isinstance(state, CausalAudioEncoderState):
+                raise TypeError(
+                    f"state must be CausalAudioEncoderState, got {type(state).__name__}"
+                )
+            if len(state.stem) != len(self.stem) or len(state.attention) != len(self.blocks):
+                raise ValueError("encoder stream state does not match this encoder")
+        if audio.shape[-1] == 0:
+            return audio.new_empty(
+                (audio.shape[0], self.latent_dim, 0)
+            )
         x = audio
-        for layer in self.stem:
-            x = layer(x)
+        for index, layer in enumerate(self.stem):
+            x = layer(
+                x,
+                state=None if state is None else state.stem[index],
+            )
         x = x.transpose(1, 2)
-        for block in self.blocks:
-            x = block(x)
+        for index, block in enumerate(self.blocks):
+            x = block(
+                x,
+                past_key_value=(
+                    None if state is None else state.attention[index]
+                ),
+            )
         x = self.final_norm(x)
         x = self.latent_proj(x)
         x = self.latent_norm(x)
@@ -324,18 +380,29 @@ class CausalAudioVAEEncoder(BasicModel):
 class CausalResidualBlock(BasicModel):
     def __init__(self, channels: int, kernel_size: int = 3) -> None:
         super().__init__()
-        self.conv = CausalConv1d(
+        self.conv = CausalConv(
             channels,
             channels,
             kernel_size=kernel_size,
             stride=1,
+            dilation=1,
+            norm=None,
+            activation=None,
+            leaky_relu=0.1,
+            use_res=False,
+            dropout=0.0,
             bias=True,
+            weight_norm=False,
         )
         self.norm = ChannelLayerNorm(channels)
         self.act = get_activation('silu')
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        y = self.act(self.norm(self.conv(x)))
+    def forward(
+        self,
+        x: torch.Tensor,
+        state: Optional[CausalConvState] = None,
+    ) -> torch.Tensor:
+        y = self.act(self.norm(self.conv(x, state=state)))
         return x + y
 
 
@@ -350,13 +417,15 @@ class CausalUpsampleBlock(BasicModel):
     ) -> None:
         super().__init__()
         self.stride = stride
-        self.up = nn.ConvTranspose1d(
+        self.up = CausalConvTranspose(
             in_channels,
             out_channels,
-            kernel_size=2 * stride,
             stride=stride,
-            padding=0,
+            kernel_size=2 * stride,
+            dilation=1,
+            groups=1,
             bias=True,
+            weight_norm=False,
         )
         self.norm = ChannelLayerNorm(out_channels)
         self.act = get_activation('silu')
@@ -367,14 +436,44 @@ class CausalUpsampleBlock(BasicModel):
             ]
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        length = x.shape[-1]
-        # ConvTranspose1d with k=2s, stride=s, padding=0 is causal; its last
-        # s samples are the tail beyond the wanted output and are cropped.
-        x = self.up(x)[..., : length * self.stride]
+    def init_state(
+        self,
+        batch_size: int,
+        device: Optional[torch.device] = None,
+        dtype: Optional[torch.dtype] = None,
+    ) -> CausalUpsampleState:
+        if device is None or dtype is None:
+            parameter = next(self.parameters())
+            if device is None:
+                device = parameter.device
+            if dtype is None:
+                dtype = parameter.dtype
+        return CausalUpsampleState(
+            up=self.up.init_state(batch_size, device=device, dtype=dtype),
+            res=[
+                block.conv.init_state(
+                    batch_size, device=device, dtype=dtype
+                )
+                for block in self.res_blocks
+            ],
+        )
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        state: Optional[CausalUpsampleState] = None,
+    ) -> torch.Tensor:
+        if state is not None and not isinstance(state, CausalUpsampleState):
+            raise TypeError(
+                f"state must be CausalUpsampleState, got {type(state).__name__}"
+            )
+        x = self.up(x, state=None if state is None else state.up)
         x = self.act(self.norm(x))
-        for block in self.res_blocks:
-            x = block(x)
+        for index, block in enumerate(self.res_blocks):
+            x = block(
+                x,
+                state=None if state is None else state.res[index],
+            )
         return x
 
 
@@ -404,6 +503,7 @@ class CausalAudioVAEDecoder(BasicModel):
                 "see research/README.md"
             )
         self.latent_dim = latent_dim
+        self.output_channels = output_channels
         self.hop_length = 1
         for stride in strides:
             self.hop_length *= int(stride)
@@ -426,24 +526,75 @@ class CausalAudioVAEDecoder(BasicModel):
             )
             in_channels = out_channels
         self.up_blocks = nn.ModuleList(blocks)
-        self.final_conv = CausalConv1d(
+        self.final_conv = CausalConv(
             in_channels,
             output_channels,
             kernel_size=final_kernel_size,
             stride=1,
+            dilation=1,
+            norm=None,
+            activation=None,
+            leaky_relu=0.1,
+            use_res=False,
+            dropout=0.0,
             bias=False,
+            weight_norm=False,
         )
 
-    def forward(self, latent: torch.Tensor) -> torch.Tensor:
+    def init_state(
+        self,
+        batch_size: int,
+        device: Optional[torch.device] = None,
+        dtype: Optional[torch.dtype] = None,
+    ) -> CausalAudioDecoderState:
+        if device is None or dtype is None:
+            parameter = next(self.parameters())
+            if device is None:
+                device = parameter.device
+            if dtype is None:
+                dtype = parameter.dtype
+        return CausalAudioDecoderState(
+            upsample=[
+                block.init_state(
+                    batch_size, device=device, dtype=dtype
+                )
+                for block in self.up_blocks
+            ],
+            final=self.final_conv.init_state(
+                batch_size, device=device, dtype=dtype
+            ),
+        )
+
+    def forward(
+        self,
+        latent: torch.Tensor,
+        state: Optional[CausalAudioDecoderState] = None,
+    ) -> torch.Tensor:
         if latent.ndim != 3 or latent.shape[1] != self.latent_dim:
             raise ValueError(
                 f"expected latent [B, {self.latent_dim}, T], got {tuple(latent.shape)}"
             )
+        if state is not None:
+            if not isinstance(state, CausalAudioDecoderState):
+                raise TypeError(
+                    f"state must be CausalAudioDecoderState, got {type(state).__name__}"
+                )
+            if len(state.upsample) != len(self.up_blocks) or state.final is None:
+                raise ValueError("decoder stream state does not match this decoder")
+        if latent.shape[-1] == 0:
+            return latent.new_empty(
+                (latent.shape[0], self.output_channels, 0)
+            )
         x = self.latent_proj(latent.transpose(1, 2))
         x = self.latent_norm(x).transpose(1, 2)
-        for block in self.up_blocks:
-            x = block(x)
-        return self.final_conv(x)
+        for index, block in enumerate(self.up_blocks):
+            x = block(
+                x,
+                state=None if state is None else state.upsample[index],
+            )
+        return self.final_conv(
+            x, state=None if state is None else state.final
+        )
 
 
 class CausalAudioVAE(BasicModel):
@@ -468,16 +619,64 @@ class CausalAudioVAE(BasicModel):
         self.hop_length = self.encoder.hop_length
         self.latent_dim = self.encoder.latent_dim
 
-    def encode(self, audio: torch.Tensor) -> torch.Tensor:
-        return self.encoder(audio)
+    def init_state(
+        self,
+        batch_size: int,
+        device: Optional[torch.device] = None,
+        dtype: Optional[torch.dtype] = None,
+    ) -> CausalAudioVAEState:
+        return CausalAudioVAEState(
+            encoder=self.encoder.init_state(
+                batch_size, device=device, dtype=dtype
+            ),
+            decoder=self.decoder.init_state(
+                batch_size, device=device, dtype=dtype
+            ),
+        )
+
+    def encode(
+        self,
+        audio: torch.Tensor,
+        state: Optional[CausalAudioEncoderState] = None,
+    ) -> torch.Tensor:
+        return self.encoder(audio, state=state)
 
     def decode(
-        self, latent: torch.Tensor, target_length: Optional[int] = None
+        self,
+        latent: torch.Tensor,
+        target_length: Optional[int] = None,
+        state: Optional[CausalAudioDecoderState] = None,
     ) -> torch.Tensor:
-        waveform = self.decoder(latent)
+        waveform = self.decoder(latent, state=state)
         if target_length is not None:
             waveform = waveform[..., :target_length]
         return waveform
+
+    def encode_chunk(
+        self,
+        audio: torch.Tensor,
+        state: CausalAudioEncoderState,
+    ) -> torch.Tensor:
+        return self.encode(audio, state=state)
+
+    def decode_chunk(
+        self,
+        latent: torch.Tensor,
+        state: CausalAudioDecoderState,
+    ) -> torch.Tensor:
+        return self.decode(latent, state=state)
+
+    def forward_chunk(
+        self,
+        audio: torch.Tensor,
+        state: CausalAudioVAEState,
+    ) -> torch.Tensor:
+        if not isinstance(state, CausalAudioVAEState):
+            raise TypeError(
+                f"state must be CausalAudioVAEState, got {type(state).__name__}"
+            )
+        latent = self.encode_chunk(audio, state.encoder)
+        return self.decode_chunk(latent, state.decoder)
 
     def forward(self, audio: torch.Tensor) -> torch.Tensor:
         return self.decode(self.encode(audio), target_length=audio.shape[-1])

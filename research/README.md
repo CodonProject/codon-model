@@ -55,13 +55,58 @@
 | 研究原型组件 | 使用的 codon 组件 |
 |---|---|
 | `ChannelLayerNorm` | `codon.block.norm.LayerNorm(channel_first=True)` |
-| `CausalConv1d` | `codon.block.conv.block.ConvBlock`（`dim=1, norm=None, activation=None`）+ 左侧 causal padding |
+| 编码器因果卷积 / 解码器残差卷积 / 最终输出卷积 | `codon.block.conv.CausalConv`（`dim=1, norm=None, activation=None, use_res=False, weight_norm=False`） |
+| decoder 上采样 `ConvTranspose1d` | `codon.block.conv.CausalConvTranspose`（`kernel_size=2*stride`，自动裁剪尾部样本） |
 | `CausalSelfAttention` | `codon.block.attention.mha.MultiHeadAttention`（`use_qk_norm=False, use_gate=False, bias=False, is_causal=True`） |
 | `SwiGLUFFN` | `codon.block.mlp.MLP.SwiGLU`（`bias=False`） |
 | Transformer/投影/输出层 | `codon.block.norm.LayerNorm`；激活函数来自 `codon.block.activation.get_activation('silu')` |
 | 模型基类 | `codon.base.BasicModel` |
 
-说明：`codon` 当前没有 1D 转置卷积（`ConvTranspose1d`）封装，因此 decoder 的上采样投影仍直接使用 PyTorch `nn.ConvTranspose1d`；其后的归一化与残差块继续使用 codon 组件。上述替换不改变默认配置的 42,000,000 精确参数量（`verify_params.py` 会同时断言参数量与组件类型）。
+说明：正式库 `codon.block.conv` 已补充 `CausalConv` 的 stride/状态化 chunk 支持、`CausalConvTranspose` 以及配套的 `CausalConvState` / `CausalConvTransposeState`；研究的 encoder/decoder 全部使用这些官方组件，参数中不引入 weight norm 参数化（`weight_norm=False`），默认配置仍精确为 42,000,000 参数（`verify_params.py` 会同时断言参数量与组件类型）。
+
+## 流式（chunk）推理
+
+`CausalAudioVAE` 的 encoder / decoder 都支持携带状态直接按 chunk 运行，
+也可以用 `CausalAudioVAE.init_state()` 管理整条流：
+
+```python
+import torch
+from research import CausalAudioVAE
+
+model = CausalAudioVAE().eval()
+state = model.init_state(batch_size=1)
+
+audio = torch.randn(1, 1, 16000)       # 16 kHz waveform
+latent_parts = []
+for start in range(0, audio.shape[-1], 1000):
+    chunk = audio[..., start:start + 1000]
+    latent_parts.append(model.encode_chunk(chunk, state.encoder))
+latent = torch.cat(latent_parts, dim=-1)   # [1, 96, ceil(T / 320)]
+
+wave_parts = []
+for start in range(0, latent.shape[-1], 4):
+    chunk = latent[..., start:start + 4]
+    wave_parts.append(model.decode_chunk(chunk, state.decoder))
+waveform = torch.cat(wave_parts, dim=-1)   # [1, 1, latent_T * 320]
+
+# 或直接对音频 chunk 做 encode+decode（按总输出长度自行裁剪）
+state.reset()
+recon = model.forward_chunk(audio[..., :1000], state)
+```
+
+说明：
+
+- 编码器使用 `codon.block.conv.CausalConvState` 保存卷积 history 与 stride
+  相位，并使用 `codon.model.cache.KVLayerCache` 作为局部因果注意力的窗口化
+  KV cache；解码器使用 `CausalConvTransposeState` 保存上采样 overlap 以及
+  残差卷积 history。
+- 任意输入切分（包括不按 hop=320 对齐的音频 chunk 或 1 帧的 latent chunk）
+  拼接后的输出与整段 `encode` / `decode` / `forward` 数值等价（浮点误差内）。
+  有些很小的音频 chunk 可能得到 0 个新 latent 帧，这是正常的。
+- 流式等价性要求确定性层，请在 `eval()` 模式下使用；`state.reset()` 可重置
+  到下一条序列，`state.to(device, dtype)` 可整体搬运状态。
+- `forward_chunk` 输出长度为 `ceil(T/320) * 320`，显式截断到原长可用
+  `recon[..., :T]` 或非流式接口的 `decode(..., target_length=T)`。
 
 ## 运行
 

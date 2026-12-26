@@ -1,9 +1,13 @@
 """Parameter-budget research prototypes for causal audio models."""
 
 from .model import (
+    CausalAudioDecoderState,
+    CausalAudioEncoderState,
     CausalAudioVAEDecoder,
     CausalAudioVAEEncoder,
     CausalAudioVAE,
+    CausalAudioVAEState,
+    CausalUpsampleState,
     count_parameters,
 )
 from .params import (
@@ -15,8 +19,12 @@ from .params import (
 
 __all__ = [
     "CausalAudioVAE",
+    "CausalAudioVAEState",
     "CausalAudioVAEDecoder",
+    "CausalAudioDecoderState",
     "CausalAudioVAEEncoder",
+    "CausalAudioEncoderState",
+    "CausalUpsampleState",
     "DEFAULT_DECODER_CONFIG",
     "DEFAULT_ENCODER_CONFIG",
     "count_parameters",

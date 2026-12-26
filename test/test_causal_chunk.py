@@ -457,3 +457,139 @@ class TestCausalConvTransposeND(unittest.TestCase):
         self.assertFalse(hasattr(conv_pkg, 'CausalConvTranspose1dState'))
 
 
+class TestResearchAudioVAEStreaming(unittest.TestCase):
+    ENCODER_CONFIG = dict(
+        input_channels=1, stem_channels=(8, 12), model_dim=16,
+        num_layers=2, num_heads=2, swiglu_hidden=24, latent_dim=8,
+        kernel_size=3, strides=(2, 4, 5), window_size=4,
+    )
+    DECODER_CONFIG = dict(
+        latent_dim=8, model_dim=12, up_channels=(12, 8, 6),
+        num_res_blocks=(1, 1, 1), strides=(5, 4, 2), kernel_size=3,
+        final_kernel_size=3, output_channels=1, final_bias=False,
+    )
+
+    def test_parameter_formulas_match_modules(self):
+        encoder = CausalAudioVAEEncoder(**self.ENCODER_CONFIG)
+        decoder = CausalAudioVAEDecoder(**self.DECODER_CONFIG)
+        self.assertEqual(
+            count_parameters(encoder),
+            encoder_param_count(
+                **{**self.ENCODER_CONFIG, 'latent_dim': 8}
+            ),
+        )
+        self.assertEqual(
+            count_parameters(decoder),
+            decoder_param_count(**self.DECODER_CONFIG),
+        )
+
+    def test_full_vs_streaming_encode_decode_forward(self):
+        torch.manual_seed(5)
+        model = CausalAudioVAE(
+            self.ENCODER_CONFIG, self.DECODER_CONFIG
+        ).eval()
+        audio = torch.randn(2, 1, 320 * 3 + 37)
+        with torch.no_grad():
+            full_latent = model.encode(audio)
+            state = model.init_state(2)
+            chunks = [1, 7, 50, 100, 200, 300, 450, 600]
+            position = 0
+            index = 0
+            latent_parts = []
+            while position < audio.shape[-1]:
+                end = min(
+                    audio.shape[-1], position + chunks[index % len(chunks)]
+                )
+                index += 1
+                latent_parts.append(
+                    model.encode_chunk(audio[..., position:end], state.encoder)
+                )
+                position = end
+            streamed_latent = torch.cat(latent_parts, dim=-1)
+            self.assertEqual(streamed_latent.shape, full_latent.shape)
+            self.assertLess(
+                (streamed_latent - full_latent).abs().max().item(), 1e-5
+            )
+
+            latent = torch.randn(2, 8, 17)
+            full_wave = model.decode(latent)
+            positions = [1, 4, 2, 7, 3, 50]
+            position = 0
+            index = 0
+            wave_parts = []
+            while position < latent.shape[-1]:
+                end = min(
+                    latent.shape[-1], position + positions[index % len(positions)]
+                )
+                index += 1
+                wave_parts.append(
+                    model.decode_chunk(latent[..., position:end], state.decoder)
+                )
+                position = end
+            streamed_wave = torch.cat(wave_parts, dim=-1)
+            self.assertEqual(streamed_wave.shape, full_wave.shape)
+            self.assertLess(
+                (streamed_wave - full_wave).abs().max().item(), 1e-5
+            )
+
+            audio2 = torch.randn(2, 1, 320 * 2)
+            full_recon = model(audio2)
+            state = model.init_state(2)
+            parts = []
+            raw_chunks = [100, 37, 213, 290, 200]
+            position = 0
+            index = 0
+            while position < audio2.shape[-1]:
+                end = min(
+                    audio2.shape[-1], position + raw_chunks[index % len(raw_chunks)]
+                )
+                index += 1
+                parts.append(
+                    model.forward_chunk(audio2[..., position:end], state)
+                )
+                position = end
+            streamed_recon = torch.cat(parts, dim=-1)
+            self.assertEqual(streamed_recon.shape, full_recon.shape)
+            self.assertLess(
+                (streamed_recon - full_recon).abs().max().item(), 1e-5
+            )
+
+    def test_state_reset_and_mismatch_errors(self):
+        torch.manual_seed(6)
+        model = CausalAudioVAE(
+            self.ENCODER_CONFIG, self.DECODER_CONFIG
+        ).eval()
+        state = model.init_state(2)
+        self.assertIsInstance(state.encoder, CausalAudioEncoderState)
+        self.assertIs(state.reset(), state)
+        x = torch.randn(2, 1, 160)
+        with torch.no_grad():
+            first = model.forward_chunk(x, state)
+            state.reset()
+            second = model.forward_chunk(x, state)
+        self.assertTrue(torch.allclose(first, second, atol=1e-6))
+        with self.assertRaises(TypeError):
+            model.encode_chunk(x, object())
+        with self.assertRaises(TypeError):
+            model.forward_chunk(x, object())
+        small_state = CausalAudioVAEEncoder(
+            **{**self.ENCODER_CONFIG, 'num_layers': 1}
+        ).init_state(2)
+        with self.assertRaises(ValueError):
+            model.encode_chunk(x, small_state)
+        wrong_batch_state = model.encoder.init_state(1)
+        with self.assertRaises(ValueError):
+            model.encode(x, state=wrong_batch_state)
+        with torch.no_grad():
+            reference = model.encode(x)
+            state.encoder.to(dtype=torch.float64)
+            state.reset()
+            self.assertTrue(
+                torch.allclose(model.encode(x), reference, atol=1e-6)
+            )
+        self.assertIs(state.encoder.to(device='cpu'), state.encoder)
+        self.assertIs(state.decoder.to(device='cpu'), state.decoder)
+
+
+if __name__ == '__main__':
+    unittest.main()

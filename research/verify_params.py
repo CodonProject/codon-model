@@ -13,6 +13,10 @@ import torch  # noqa: E402
 
 from codon import BasicModel  # noqa: E402
 from codon.block.attention.mha import MultiHeadAttention  # noqa: E402
+from codon.block.conv import (  # noqa: E402
+    CausalConv,
+    CausalConvTranspose,
+)
 from codon.block.conv.block import ConvBlock  # noqa: E402
 from codon.block.mlp import MLP  # noqa: E402
 from codon.block.norm import LayerNorm  # noqa: E402
@@ -43,13 +47,18 @@ def main() -> None:
     assert counts["decoder"] == analytic_dec == DECODER_TARGET
     assert counts["total"] == TOTAL_TARGET == 42_000_000
     assert isinstance(model, BasicModel)
+    assert isinstance(model.encoder.stem[0].conv, CausalConv)
     assert isinstance(model.encoder.stem[0].conv.block, ConvBlock)
     assert isinstance(model.encoder.blocks[0].attn.attn, MultiHeadAttention)
     assert isinstance(model.encoder.blocks[0].ffn.mlp, MLP)
     assert isinstance(model.encoder.final_norm, LayerNorm)
+    assert isinstance(model.decoder.up_blocks[0].up, CausalConvTranspose)
     assert isinstance(model.decoder.up_blocks[0].norm.norm, LayerNorm)
     assert model.encoder.blocks[0].attn.attn.window_size == 63
-    print("codon components: ConvBlock, LayerNorm, MultiHeadAttention, MLP.SwiGLU, BasicModel")
+    print(
+        "codon components: CausalConv, CausalConvTranspose, ConvBlock, "
+        "LayerNorm, MultiHeadAttention, MLP.SwiGLU, BasicModel"
+    )
 
     # Shape / causality smoke check: a multiple-of-320 input round-trips
     # exactly; a non-multiple is padded up by the encoder.
