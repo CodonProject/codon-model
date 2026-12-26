@@ -33,17 +33,20 @@ def triton_attention_eligible(
     use_triton: bool,
     output_attentions: bool = False,
     dropout: float = 0.0,
+    allow_single_query: bool = False,
 ) -> bool:
     """Preconditions shared by every Triton attention fast path.
 
-    - opt-in (``use_triton``) and CUDA prefill (``q_len > 1``);
+    - opt-in (``use_triton``) and CUDA; requires ``q_len > 1`` (prefill) unless
+      the caller passes ``allow_single_query=True`` for a decode kernel;
     - never when attention weights are requested or dropout is active;
     - only fp16 / bf16 / fp32 (the kernel dtypes);
     - never when autograd is needed: the kernels are forward-only and would
       silently detach from the inputs, so training keeps the PyTorch path;
     - never during export / tracing: Triton cannot launch on meta/FakeTensors.
     """
-    if not use_triton or not q.is_cuda or q.size(-2) <= 1:
+    min_q_len = 1 if allow_single_query else 2
+    if not use_triton or not q.is_cuda or q.size(-2) < min_q_len:
         return False
     if output_attentions or dropout:
         return False

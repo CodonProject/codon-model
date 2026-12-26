@@ -157,7 +157,7 @@ for m in moe.modules():
   这是 QAT 的固有成本；
 - `save_int8_activations=True` 让反向只保存 int8 输入（1 B/元素，而非 bf16 的 2 B），
   省一半「该层输入激活」，代价是梯度经过一次量化噪声（单测覆盖）；
-- 与 `codon/block/codebook.py` 的 LFQ 无关——那是表示学习的离散化，不是推理量化。
+- 与 `codon/block/codebook/` 的 LFQ 无关——那是表示学习的离散化，不是推理量化。
 
 ## 在 HyperStack 上开选择性 QAT：只量化 FFN，重要的留住 bf16
 

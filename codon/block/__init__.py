@@ -8,15 +8,25 @@ from .attention import (
 from .attention_residuals import AttnResMixer, AttnResState, AttnResOutput, AttnResWrapper
 from .value_residual import ValueResidualGate, ValueResidualState
 from .hyper_connections import HyperConnection, HyperConnectionBlock, HyperConnectionOutput
-from .codebook import LookupFreeQuantization, LookupFreeQuantizationOutput
+from .codebook import (
+    LookupFreeQuantization,
+    LookupFreeQuantizationOutput,
+    VectorQuantize,
+)
 from .conv import (
     CausalConv1d,
+    CausalConv1dState,
+    CausalConvTranspose1d,
+    CausalConvTranspose1dState,
     ConvBlock,
     DepthwiseSeparableConv,
     ResBasicBlock,
     SEBlock,
+    SERes2Block,
+    SERes2NetBlock,
     calculate_causal_layer,
 )
+from .pooling import AttentiveStatisticsPooling
 from .embedding import (
     BasicEmbedding,
     BasicRotaryEmbedding,
@@ -24,6 +34,9 @@ from .embedding import (
     InterleavedRotaryEmbedding,
     RotaryEmbedding,
     SinusoidalEmbedding,
+    TimestepEmbedding,
+    TimestepMLPEmbedding,
+    TimestepSinusoidalEmbedding,
     fope_sigma,
 )
 from .film import FiLM, FiLMOutput
@@ -86,6 +99,13 @@ from .manifold import (
 from .fourier import MultiHeadFourier
 from .adanorm import AdaLayerNorm
 from .ffn import DenseFFN, MoEFFN
+from .diffusion import (
+    ConditionEmbedder,
+    DiTBlock,
+    FinalLayer,
+    MMDiTBlock,
+    MMDiTList,
+)
 from .engram import (
     Engram,
     EngramConfig,
@@ -117,13 +137,21 @@ __all__ = [
     # codebook
     'LookupFreeQuantization',
     'LookupFreeQuantizationOutput',
+    'VectorQuantize',
     # conv
     'CausalConv1d',
+    'CausalConv1dState',
+    'CausalConvTranspose1d',
+    'CausalConvTranspose1dState',
     'ConvBlock',
     'DepthwiseSeparableConv',
     'ResBasicBlock',
     'SEBlock',
+    'SERes2Block',
+    'SERes2NetBlock',
     'calculate_causal_layer',
+    # pooling
+    'AttentiveStatisticsPooling',
     # embedding
     'BasicEmbedding',
     'BasicRotaryEmbedding',
@@ -131,6 +159,9 @@ __all__ = [
     'InterleavedRotaryEmbedding',
     'RotaryEmbedding',
     'SinusoidalEmbedding',
+    'TimestepEmbedding',
+    'TimestepMLPEmbedding',
+    'TimestepSinusoidalEmbedding',
     # embedding helper
     'fope_sigma',
     # film
@@ -214,6 +245,12 @@ __all__ = [
     # FFN
     'DenseFFN',
     'MoEFFN',
+    # diffusion
+    'ConditionEmbedder',
+    'DiTBlock',
+    'FinalLayer',
+    'MMDiTBlock',
+    'MMDiTList',
     # Engram conditional memory
     'Engram',
     'EngramConfig',

@@ -201,6 +201,29 @@ class TestJointOptimizer(unittest.TestCase):
             self.assertEqual(
                 joint.child_optimizers['muon'].param_groups[0]['lr'], lrs[2])
 
+    def test_scheduler_resume_keeps_new_schedule_horizon(self):
+        '''Resuming with a new plan (e.g. overfit) must use the new total_steps.'''
+        p = nn.Parameter(torch.randn(3))
+        opt = torch.optim.SGD([p], lr=1.0)
+        old = WarmupCosineSchedule(opt, warmup_steps=2, total_steps=10, min_lr_ratio=0.1)
+        for _ in range(3):
+            old.step()
+        state = old.state_dict()
+
+        new_opt = torch.optim.SGD([p], lr=1.0)
+        new = WarmupCosineSchedule(new_opt, warmup_steps=2, total_steps=20, min_lr_ratio=0.1)
+        new.load_state_dict(state)
+        self.assertEqual(new.total_steps, 20)
+        self.assertEqual(new.warmup_steps, 2)
+        self.assertEqual(new.last_epoch, 3)
+
+        new.step()  # last_epoch -> 4
+        ref = WarmupCosineSchedule(
+            torch.optim.SGD([p], lr=1.0), warmup_steps=2, total_steps=20, min_lr_ratio=0.1)
+        for _ in range(4):
+            ref.step()
+        self.assertAlmostEqual(new.get_last_lr()[0], ref.get_last_lr()[0], places=8)
+
     def test_state_dict_roundtrip_and_validation(self):
         torch.manual_seed(2)
         p1 = nn.Parameter(torch.randn(5, 5))

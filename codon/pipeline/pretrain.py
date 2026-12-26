@@ -142,6 +142,25 @@ class WarmupCosineSchedule(torch.optim.lr_scheduler.LRScheduler):
             scale = self.min_lr_ratio + (1.0 - self.min_lr_ratio) * cos
         return [base * scale for base in self.base_lrs]
 
+    def load_state_dict(self, state_dict):
+        '''Restore progress while keeping the current schedule horizon.
+
+        The checkpoint stores the scheduler's ``total_steps`` / ``warmup_steps`` /
+        ``min_lr_ratio`` as part of its state.  When a run is resumed with a
+        different plan (for example switching ``step_mode`` from
+        'recommended' to 'overfit'), those old values would otherwise replace
+        the new plan's horizon and the LR would keep decaying toward the old
+        total.  Progress (``last_epoch`` / ``_last_lr`` / ``base_lrs``) is still
+        restored from the checkpoint.
+        '''
+        total_steps = self.total_steps
+        warmup_steps = self.warmup_steps
+        min_lr_ratio = self.min_lr_ratio
+        super().load_state_dict(state_dict)
+        self.total_steps = total_steps
+        self.warmup_steps = warmup_steps
+        self.min_lr_ratio = min_lr_ratio
+
 
 # =========================================================================
 # 3. Built-in callbacks: progress bar / auto checkpoint / sanity check
@@ -908,6 +927,295 @@ class PretrainPipeline(BasicPipeline):
             if id(p) in ids and p.grad is not None:
                 p.grad.mul_(inv)
 
+    # ------------------------------------------------------------ resume conversion
+    @staticmethod
+    def _plan_stage_fields(stage):
+        '''Return (seq_len, chunk_len, steps) for a new or serialized stage.'''
+        if isinstance(stage, dict):
+            return (
+                int(stage.get('seq_len', 0)),
+                int(stage.get('chunk_len', 0)),
+                int(stage.get('steps', 0)),
+            )
+        return (
+            int(getattr(stage, 'seq_len', 0)),
+            int(getattr(stage, 'chunk_len', 0)),
+            int(getattr(stage, 'steps', 0)),
+        )
+
+    def _plan_metadata(self, plan=None):
+        '''Serializable description of the current plan, stored in checkpoints.'''
+        plan = self._plan if plan is None else plan
+        if plan is None:
+            return None
+        stages = []
+        for stage in plan.stages:
+            seq_len, chunk_len, steps = self._plan_stage_fields(stage)
+            stages.append({
+                'name': str(getattr(stage, 'name', '')),
+                'seq_len': seq_len,
+                'batch_size': int(getattr(stage, 'batch_size', 0)),
+                'chunk_len': chunk_len,
+                'tokens': int(getattr(stage, 'tokens', 0)),
+                'steps': steps,
+            })
+        return {
+            'step_mode': getattr(plan, 'step_mode', None),
+            'total_tokens': int(getattr(plan, 'total_tokens', 0)),
+            'total_steps': int(getattr(plan, 'total_steps', 0)),
+            'global_batch_tokens': int(getattr(self._config, 'global_batch_tokens', 0)),
+            'stages': stages,
+        }
+
+    def _plan_signature(self, plan):
+        if not isinstance(plan, dict):
+            return None
+        stages = plan.get('stages') or []
+        return (
+            int(plan.get('total_tokens', 0) or 0),
+            int(plan.get('total_steps', 0) or 0),
+            tuple(self._plan_stage_fields(stage) for stage in stages),
+        )
+
+    @classmethod
+    def _tokens_for_step(cls, step, stages):
+        '''Token progress after ``step`` completed training steps of a plan.'''
+        step = max(0, int(step))
+        tokens = 0
+        for stage in stages:
+            _, chunk_len, stage_steps = cls._plan_stage_fields(stage)
+            take = min(step, max(0, stage_steps))
+            tokens += take * chunk_len
+            step -= take
+            if step <= 0:
+                return tokens
+        if stages and step > 0:
+            tokens += step * cls._plan_stage_fields(stages[-1])[1]
+        return tokens
+
+    @classmethod
+    def _locate_step_by_tokens(cls, tokens, stages):
+        '''Map token progress to (plan_step, stage_index, step_within_stage).'''
+        tokens = max(0, int(tokens))
+        done_steps = 0
+        for index, stage in enumerate(stages):
+            _, chunk_len, stage_steps = cls._plan_stage_fields(stage)
+            capacity = chunk_len * max(0, stage_steps)
+            if tokens < capacity:
+                within = tokens // max(1, chunk_len)
+                return done_steps + within, index, within
+            tokens -= capacity
+            done_steps += stage_steps
+        return done_steps, len(stages), 0
+
+    def _convert_step(self, step, old_stages, new_stages):
+        '''Preserve token progress when the step size / plan stages change.'''
+        old_steps = sum(self._plan_stage_fields(s)[2] for s in old_stages)
+        new_steps = sum(self._plan_stage_fields(s)[2] for s in new_stages)
+        if old_steps <= 0 or new_steps <= 0:
+            return int(step), 0, 0
+        old_plan_tokens = sum(
+            self._plan_stage_fields(s)[1] * self._plan_stage_fields(s)[2]
+            for s in old_stages
+        )
+        new_plan_tokens = sum(
+            self._plan_stage_fields(s)[1] * self._plan_stage_fields(s)[2]
+            for s in new_stages
+        )
+        if old_plan_tokens <= 0 or new_plan_tokens <= 0:
+            return int(step), 0, 0
+        step = max(0, int(step))
+        old_cycles, within = divmod(step, old_steps)
+        tokens = old_cycles * old_plan_tokens + self._tokens_for_step(within, old_stages)
+        new_cycles, remaining_tokens = divmod(tokens, new_plan_tokens)
+        remaining_step, stage_index, step_within = self._locate_step_by_tokens(
+            remaining_tokens, new_stages)
+        return new_cycles * new_steps + remaining_step, stage_index, step_within
+
+    @staticmethod
+    def _checkpoint_total_steps(payload):
+        '''Best-effort old scheduler horizon for checkpoints written before plan metadata.'''
+        schedulers = payload.get('schedulers')
+        if isinstance(schedulers, dict):
+            for state in schedulers.values():
+                if isinstance(state, dict) and state.get('total_steps') is not None:
+                    try:
+                        return int(state['total_steps'])
+                    except (TypeError, ValueError):
+                        continue
+        scheduler = payload.get('scheduler')
+        if isinstance(scheduler, dict) and scheduler.get('total_steps') is not None:
+            try:
+                return int(scheduler['total_steps'])
+            except (TypeError, ValueError):
+                pass
+        return None
+
+    def _infer_legacy_tokens_per_step(self, old_total_steps, new_plan):
+        '''Recover the old chunk length from the budget family and old step count.
+
+        The planner computes ``steps = ceil(tokens_per_step_mode / chunk_len)``.
+        For a legacy checkpoint only the old ``total_steps`` is stored; trying the
+        token budgets produced by the same planner recovers the unique chunk length
+        that could have produced it (returns None when ambiguous).
+        '''
+        if self._plan is None or not self._plan.stages:
+            return None
+        if old_total_steps <= 1:
+            return None
+        model = self._model
+        if isinstance(model, BasicModel):
+            param_count = model.count_params(active_only=True)
+        else:
+            param_count = sum(p.numel() for p in model.parameters())
+        seq_len = int(new_plan['stages'][0]['seq_len'])
+        effective_len = seq_len + 1
+        budgets = [int(self._plan.total_tokens)]
+        budgets.extend(int(param_count * tpp) for tpp in (80.0, 200.0, 20.0))
+        candidates = set()
+        seen_budgets = set()
+        for budget in budgets:
+            if budget <= 0 or budget in seen_budgets:
+                continue
+            seen_budgets.add(budget)
+            # ceil(budget / chunk) == old_total_steps
+            low = math.ceil(budget / old_total_steps)
+            high = (budget - 1) // (old_total_steps - 1)
+            if low > high:
+                continue
+            k_min = max(1, math.ceil(low / effective_len))
+            k_max = high // effective_len
+            for k in range(k_min, k_max + 1):
+                candidates.add(k * effective_len)
+        if len(candidates) == 1:
+            return next(iter(candidates))
+        return None
+
+    def _resume_conversion(self, payload):
+        '''Return conversion context when a checkpoint is resumed with a different plan.'''
+        if self._plan is None or not isinstance(payload, dict):
+            return None
+        new_plan = self._plan_metadata()
+        old_plan = payload.get('plan')
+        if isinstance(old_plan, dict) and old_plan.get('stages'):
+            old_stages = list(old_plan['stages'])
+            if self._plan_signature(old_plan) == self._plan_signature(new_plan):
+                return None
+        else:
+            old_total_steps = self._checkpoint_total_steps(payload)
+            if old_total_steps is None or old_total_steps == int(new_plan['total_steps']):
+                return None
+            old_chunk_len = self._infer_legacy_tokens_per_step(
+                old_total_steps, new_plan)
+            if old_chunk_len is None:
+                raise ValueError(
+                    'Cannot resume a checkpoint with a different training plan: '
+                    f'old total_steps={old_total_steps:,}, new total_steps='
+                    f'{new_plan["total_steps"]:,}, and the old tokens per step could '
+                    'not be inferred. Resume once with the original --batch-tokens, '
+                    'or start a new checkpoint.')
+            seq_len = int(new_plan['stages'][0]['seq_len'])
+            old_stages = [{
+                'name': 'legacy',
+                'seq_len': seq_len,
+                'chunk_len': old_chunk_len,
+                'steps': old_total_steps,
+            }]
+            print(f'[*] Legacy checkpoint without plan metadata: inferred old '
+                  f'tokens/step = {old_chunk_len:,} from {old_total_steps:,} steps.')
+        old_step = int(self.state.global_step)
+        new_step, new_stage_idx, new_within = self._convert_step(
+            old_step, old_stages, new_plan['stages'])
+        old_plan_steps = sum(self._plan_stage_fields(s)[2] for s in old_stages)
+        new_plan_steps = sum(self._plan_stage_fields(s)[2]
+                             for s in new_plan['stages'])
+        new_epoch = 0
+        if old_plan_steps > 0 and new_plan_steps > 0:
+            old_cycles, within = divmod(max(0, old_step), old_plan_steps)
+            old_plan_tokens = sum(
+                self._plan_stage_fields(s)[1] * self._plan_stage_fields(s)[2]
+                for s in old_stages
+            )
+            new_plan_tokens = sum(
+                self._plan_stage_fields(s)[1] * self._plan_stage_fields(s)[2]
+                for s in new_plan['stages']
+            )
+            if old_plan_tokens > 0 and new_plan_tokens > 0:
+                tokens = (old_cycles * old_plan_tokens
+                          + self._tokens_for_step(within, old_stages))
+                new_epoch = tokens // new_plan_tokens
+        return {
+            'old_stages': old_stages,
+            'new_stages': new_plan['stages'],
+            'old_step': old_step,
+            'new_step': new_step,
+            'new_epoch': new_epoch,
+            'new_stage_idx': new_stage_idx,
+            'new_within': new_within,
+        }
+
+    @staticmethod
+    def _sync_scheduler_lr(sched):
+        '''Write the scheduler's LR at its restored progress back to the optimizer.'''
+        if sched is None or not hasattr(sched, 'get_lr'):
+            return
+        try:
+            lrs = list(sched.get_lr())
+        except Exception:
+            return
+        sched._last_lr = lrs
+        optimizer = getattr(sched, 'optimizer', None)
+        if optimizer is not None:
+            for group, lr in zip(optimizer.param_groups, lrs):
+                group['lr'] = lr
+
+    def _convert_scheduler_state(self, state, conversion):
+        if conversion is None or not isinstance(state, dict):
+            return state
+        last_epoch = state.get('last_epoch')
+        if last_epoch is None:
+            return state
+        new_last, _, _ = self._convert_step(
+            int(last_epoch), conversion['old_stages'], conversion['new_stages'])
+        if new_last == int(last_epoch):
+            return state
+        state = dict(state)
+        state['last_epoch'] = new_last
+        if '_step_count' in state:
+            state['_step_count'] = new_last + 1
+        return state
+
+    def _convert_runner_state(self, runner_state, conversion):
+        if not isinstance(runner_state, dict):
+            return runner_state
+        old_stages = conversion['old_stages']
+        old_step = int(conversion['old_step'])
+        old_stage_idx = int(runner_state.get('current_stage_idx', 0) or 0)
+        old_within = int(runner_state.get('step_within_stage', 0) or 0)
+        old_steps = sum(self._plan_stage_fields(s)[2] for s in old_stages)
+        runner_plan_step = None
+        if 0 <= old_stage_idx <= len(old_stages):
+            done = sum(self._plan_stage_fields(s)[2]
+                       for s in old_stages[:old_stage_idx])
+            runner_plan_step = done + old_within
+        # The batch prefetcher may have consumed a few batches ahead of the last
+        # optimizer step; allow that window, but reject a stale stream (e.g. an
+        # aborted launch saved after resetting the runner).
+        expected = old_step % old_steps if old_steps > 0 else 0
+        prefetch = max(0, int(getattr(self, '_prefetch_batches', 0) or 0))
+        consistent = (
+            old_steps > 0 and runner_plan_step is not None
+            and expected <= runner_plan_step <= expected + prefetch
+        )
+        out = dict(runner_state)
+        out['current_stage_idx'] = int(conversion['new_stage_idx'])
+        out['step_within_stage'] = int(conversion['new_within'])
+        if conversion['new_stage_idx'] >= len(conversion['new_stages']):
+            out.pop('stream_state', None)
+        elif not consistent:
+            out.pop('stream_state', None)
+        return out
+
     # ------------------------------------------------------------ checkpoint
     def state_payload(self):
         modules = self._engram_modules()
@@ -939,6 +1247,7 @@ class PretrainPipeline(BasicPipeline):
             # each rank stores its own engram_shards instead.
             'engram': engram_meta,
             'runner': self._runner.state_dict() if self._runner is not None else None,
+            'plan': self._plan_metadata(),
         }
         if engram_shards is not None:
             payload['engram_shards'] = engram_shards
@@ -954,6 +1263,16 @@ class PretrainPipeline(BasicPipeline):
             self._apply_payload(payload)
 
     def _apply_payload(self, payload):
+        conversion = self._resume_conversion(payload)
+        if conversion is not None:
+            old_chunk = self._plan_stage_fields(conversion['old_stages'][0])[1]
+            new_chunk = self._plan_stage_fields(conversion['new_stages'][0])[1]
+            print(f'[*] Resuming with a changed plan: tokens/step {old_chunk:,} -> '
+                  f'{new_chunk:,}; global_step {conversion["old_step"]:,} -> '
+                  f'{conversion["new_step"]:,}; stage {conversion["new_stage_idx"]}, '
+                  f'step within stage {conversion["new_within"]:,}.')
+            self.state.global_step = int(conversion['new_step'])
+            self.state.epoch = int(conversion['new_epoch'])
         engram_metas = {
             item.get('name'): item.get('meta')
             for item in (payload.get('engram') or [])
@@ -1012,12 +1331,15 @@ class PretrainPipeline(BasicPipeline):
             for name, state in schedulers.items():
                 if name not in self._schedulers:
                     continue
+                state = self._convert_scheduler_state(state, conversion)
                 if legacy_joint and name == 'backbone':
                     # Keep the joint scheduler's base_lrs (they encode the
                     # Muon LR multiplier / group layout); restore progression.
                     sched = self._schedulers[name]
                     if isinstance(state, dict) and 'last_epoch' in state:
                         sched.last_epoch = int(state['last_epoch'])
+                    if conversion is not None:
+                        self._sync_scheduler_lr(sched)
                     continue
                 sched = self._schedulers[name]
                 legacy_base_lrs = state.get('base_lrs') if isinstance(state, dict) else None
@@ -1029,11 +1351,20 @@ class PretrainPipeline(BasicPipeline):
                         f'has {len(sched.base_lrs)} (e.g. checkpoint was written '
                         f'without/with a different joint optimizer layout)')
                 sched.load_state_dict(state)
+                if conversion is not None:
+                    self._sync_scheduler_lr(sched)
         elif payload.get('scheduler') is not None and self._scheduler is not None:
-            self._scheduler.load_state_dict(payload['scheduler'])
+            self._scheduler.load_state_dict(
+                self._convert_scheduler_state(payload['scheduler'], conversion))
+            if conversion is not None:
+                self._sync_scheduler_lr(self._scheduler)
 
         if payload.get('runner') is not None:
-            self._pending_runner_state = payload['runner']
+            runner_state = payload['runner']
+            if conversion is not None:
+                runner_state = self._convert_runner_state(
+                    runner_state, conversion)
+            self._pending_runner_state = runner_state
             if self._runner is not None:
                 self._runner.load_state_dict(self._pending_runner_state)
                 self._pending_runner_state = None

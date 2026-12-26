@@ -114,6 +114,143 @@ def _additive_causal_mask(tgt_len: int, src_len: int, dtype, device) -> torch.Te
     return _cached_additive_causal_mask(tgt_len, src_len, dtype, device)
 
 
+@lru_cache(maxsize=32)
+def _cached_additive_sliding_window_mask(
+    tgt_len: int, src_len: int, window_size: int, is_causal: bool, q_end: int, dtype, device
+) -> torch.Tensor:
+    '''Right-bottom aligned additive sliding-window mask [1, 1, tgt_len, src_len].
+
+    Query position ``i`` is aligned to absolute position ``p = i + (q_end - tgt_len)``,
+    where ``q_end`` is the absolute position of the last query + 1 (defaults to
+    ``src_len``; differs from it for a static KV window whose buffer is longer than
+    the logical sequence).
+    Causal: keys ``j`` with ``p - window_size <= j <= p`` are kept.
+    Non-causal: keys ``j`` with ``|p - j| <= window_size`` are kept.
+    '''
+    # Build outside inference_mode so the cached constant can be reused from a
+    # normal (grad-enabled) forward as well.
+    with torch.inference_mode(False):
+        q_pos = torch.arange(tgt_len, device=device).unsqueeze(1) + (q_end - tgt_len)
+        k_pos = torch.arange(src_len, device=device).unsqueeze(0)
+        if is_causal:
+            keep = (k_pos <= q_pos) & (k_pos >= q_pos - window_size)
+        else:
+            keep = (k_pos - q_pos).abs() <= window_size
+        mask = torch.zeros((1, 1, tgt_len, src_len), device=device, dtype=dtype)
+        return mask.masked_fill(~keep, float('-inf'))
+
+
+def _additive_sliding_window_mask(
+    tgt_len: int, src_len: int, window_size: int, is_causal: bool, q_end: int, dtype, device
+) -> torch.Tensor:
+    '''Sliding-window additive mask, cached like the causal mask.'''
+    if _is_tracing_or_compiling():
+        return _cached_additive_sliding_window_mask.__wrapped__(
+            tgt_len, src_len, window_size, is_causal, q_end, dtype, device
+        )
+    return _cached_additive_sliding_window_mask(
+        tgt_len, src_len, window_size, is_causal, q_end, dtype, device
+    )
+
+
+def validate_chunk_attention_params(
+    chunk_size: Optional[int],
+    chunk_window_size: Optional[int] = None,
+    sink_chunks: int = 0,
+) -> None:
+    '''Validate chunk-wise causal attention parameters.
+
+    ``chunk_size=None`` disables chunk attention. ``chunk_window_size`` and
+    ``sink_chunks`` are chunk-level extras and require ``chunk_size``.
+    '''
+    if chunk_size is not None and (
+        not isinstance(chunk_size, int) or isinstance(chunk_size, bool) or chunk_size <= 0
+    ):
+        raise ValueError(f'chunk_size must be a positive int or None, got {chunk_size!r}')
+    if chunk_window_size is not None and (
+        not isinstance(chunk_window_size, int)
+        or isinstance(chunk_window_size, bool)
+        or chunk_window_size < 0
+    ):
+        raise ValueError(
+            f'chunk_window_size must be a non-negative int or None, got {chunk_window_size!r}'
+        )
+    if sink_chunks is not None and (
+        not isinstance(sink_chunks, int) or isinstance(sink_chunks, bool) or sink_chunks < 0
+    ):
+        raise ValueError(f'sink_chunks must be a non-negative int, got {sink_chunks!r}')
+    sink = 0 if sink_chunks is None else sink_chunks
+    if chunk_size is None and (chunk_window_size is not None or sink > 0):
+        raise ValueError('chunk_window_size and sink_chunks require chunk_size to be set')
+
+
+@lru_cache(maxsize=32)
+def _cached_additive_chunk_mask(
+    tgt_len: int,
+    src_len: int,
+    chunk_size: int,
+    window_size: Optional[int],
+    chunk_window_size: Optional[int],
+    sink_chunks: int,
+    is_causal: bool,
+    q_end: int,
+    dtype,
+    device,
+) -> torch.Tensor:
+    '''Additive mask combining chunk-causal and optional token/chunk-window constraints.
+
+    Positions use the right-bottom alignment ``p = i + (q_end - tgt_len)`` for queries
+    and ``j`` for keys. Chunks are ``position // chunk_size``; keys are kept only when
+    their chunk index is ``<=`` the query's chunk index. With ``is_causal=True`` the
+    token-level causal condition is applied on top (standard causal attention);
+    ``is_causal=False`` keeps the inside of each chunk bidirectional.
+    '''
+    with torch.inference_mode(False):
+        q_pos = torch.arange(tgt_len, device=device).unsqueeze(1) + (q_end - tgt_len)
+        k_pos = torch.arange(src_len, device=device).unsqueeze(0)
+        q_chunk = q_pos // chunk_size
+        k_chunk = k_pos // chunk_size
+        keep = k_chunk <= q_chunk
+        if chunk_window_size is not None:
+            recent = (q_chunk - k_chunk) <= chunk_window_size
+            if sink_chunks > 0:
+                recent = recent | (k_chunk < sink_chunks)
+            keep = keep & recent
+        if is_causal:
+            keep = keep & (k_pos <= q_pos)
+        if window_size is not None:
+            if is_causal:
+                keep = keep & (k_pos >= q_pos - window_size)
+            else:
+                keep = keep & ((k_pos - q_pos).abs() <= window_size)
+        mask = torch.zeros((1, 1, tgt_len, src_len), device=device, dtype=dtype)
+        return mask.masked_fill(~keep, float('-inf'))
+
+
+def _additive_chunk_mask(
+    tgt_len: int,
+    src_len: int,
+    chunk_size: int,
+    window_size: Optional[int],
+    chunk_window_size: Optional[int],
+    sink_chunks: int,
+    is_causal: bool,
+    q_end: int,
+    dtype,
+    device,
+) -> torch.Tensor:
+    '''Chunk-wise causal additive mask, cached like the causal and window masks.'''
+    if _is_tracing_or_compiling():
+        return _cached_additive_chunk_mask.__wrapped__(
+            tgt_len, src_len, chunk_size, window_size, chunk_window_size,
+            sink_chunks, is_causal, q_end, dtype, device,
+        )
+    return _cached_additive_chunk_mask(
+        tgt_len, src_len, chunk_size, window_size, chunk_window_size,
+        sink_chunks, is_causal, q_end, dtype, device,
+    )
+
+
 def _expand_gqa_heads(key_states, value_states, num_q_heads: int):
     '''Copy [B, Hk, L, D] K/V to Hq heads (each KV head serves the consecutive Hq/Hk query heads).'''
     group = num_q_heads // key_states.shape[1]
@@ -123,6 +260,55 @@ def _expand_gqa_heads(key_states, value_states, num_q_heads: int):
         key_states.repeat_interleave(group, dim=1),
         value_states.repeat_interleave(group, dim=1),
     )
+
+
+def _apply_chunked_sdpa(
+    query_states: torch.Tensor,
+    key_states: torch.Tensor,
+    value_states: torch.Tensor,
+    chunk_size: int,
+    is_causal: bool,
+    dropout: float,
+    sdpa_kwargs: dict,
+) -> torch.Tensor:
+    '''SDPA per query chunk against its allowed key prefix (no [L, L] mask).
+
+    Used for plain chunk-causal attention (``is_causal=False``) and token-causal
+    chunk attention (``is_causal=True``) when both sequences end at the same
+    position. The query sequence is split at relative chunk boundaries; a query
+    in chunk ``c`` sees keys with positions in chunks ``<= c`` (a prefix).
+    '''
+    tgt_len = query_states.size(-2)
+    src_len = key_states.size(-2)
+    offset = src_len - tgt_len
+    outputs = []
+    start = 0
+    while start < tgt_len:
+        chunk_id = (start + offset) // chunk_size
+        end = min(tgt_len, (chunk_id + 1) * chunk_size - offset)
+        key_end = min(src_len, (chunk_id + 1) * chunk_size)
+        attn_mask = None
+        if is_causal and end - start > 1:
+            # Right-bottom aligned causal mask; for a chunk slice the last query
+            # and the last key prefix position end on the same absolute index.
+            attn_mask = _additive_causal_mask(
+                end - start, key_end, query_states.dtype, query_states.device
+            )
+        outputs.append(
+            F.scaled_dot_product_attention(
+                query_states[:, :, start:end],
+                key_states[:, :, :key_end],
+                value_states[:, :, :key_end],
+                attn_mask=attn_mask,
+                is_causal=False,
+                dropout_p=dropout,
+                **sdpa_kwargs,
+            )
+        )
+        start = end
+    if len(outputs) == 1:
+        return outputs[0]
+    return torch.cat(outputs, dim=-2)
 
 
 # Floating-point mask classification cache: the 0/1-vs-additive probe reads
@@ -173,6 +359,11 @@ def apply_attention(
     dropout: float = 0.0,
     enable_gqa: bool = False,
     additive_mask: bool = False,
+    window_size: int = None,
+    window_q_end: int = None,
+    chunk_size: int = None,
+    chunk_window_size: int = None,
+    sink_chunks: int = 0,
 ) -> AttentionOutput:
     ''' 
     Compute scaled dot-product attention.
@@ -204,6 +395,28 @@ def apply_attention(
             the "0/1 or additive" detection. That detection reads `mask.max()/min()` on the host (a D2H sync),
             which is illegal during CUDA Graph capture; the fixed-window decode mask comes from the cache, so the caller
             simply declares it additive.
+        window_size (int, optional): Sliding-window size (maximum index distance). `None`
+            means full attention. With `is_causal=True`, query `i` attends to keys
+            `j in [i - window_size, i]` (so `window_size + 1` tokens including itself);
+            otherwise `|i - j| <= window_size`. For `tgt_len != src_len` (chunked
+            prefill / decode) queries are right-bottom aligned with keys, matching the
+            causal-mask convention. The window mask is always materialized as an
+            additive mask for SDPA (and the hand-written path).
+        window_q_end (int, optional): Absolute position (one past) of the last query for
+            sliding-window alignment. Defaults to `src_len`. A static KV window passes
+            the cache's logical `seq_length` here because its buffer is longer than
+            the valid prefix.
+        chunk_size (int, optional): Chunk-wise causal attention chunk length in
+            tokens. Queries in chunk `c = position // chunk_size` attend only to keys
+            in chunks `<= c`; the inside of a chunk is bidirectional when
+            `is_causal=False` (block-causal) and token-causal when `is_causal=True`.
+            `None` disables chunking. Defaults to None.
+        chunk_window_size (int, optional): Chunk-level sliding window (maximum chunk
+            distance). Requires `chunk_size`; queries see keys in the last
+            `chunk_window_size + 1` chunks (plus sink chunks). Independent from the
+            token-level `window_size`, which still applies as a separate constraint.
+        sink_chunks (int, optional): Number of initial chunks (chunks `0 .. n-1`) that
+            every query can additionally attend to. Requires `chunk_size`. Defaults to 0.
 
     Returns:
         AttentionOutput: Object containing attention output and optional weights.
@@ -213,6 +426,26 @@ def apply_attention(
 
     tgt_len = query_states.size(-2)
     src_len = key_states.size(-2)
+
+    validate_chunk_attention_params(chunk_size, chunk_window_size, sink_chunks)
+    chunk = chunk_size
+    chunk_window = chunk_window_size
+    sink = 0 if sink_chunks is None else int(sink_chunks)
+    if chunk is not None and chunk >= src_len:
+        # All relative positions fall in chunk 0: every chunk-level constraint is a no-op.
+        chunk = None
+        chunk_window = None
+        sink = 0
+
+    # A window covering the whole key range degenerates to causal (is_causal=True)
+    # or full attention (is_causal=False); let the existing fast paths handle it.
+    window = None
+    if window_size is not None:
+        if window_size < 0:
+            raise ValueError(f'window_size must be >= 0, got {window_size}')
+        if window_size < src_len - 1:
+            window = window_size
+    q_end = src_len if window_q_end is None else window_q_end
 
     # Under mixed precision K/V may be fp32 (projection layers / cache); unify to the query dtype so the backend accepts it
     if key_states.dtype != query_states.dtype:
@@ -267,17 +500,66 @@ def apply_attention(
     #   (b) causal with `tgt_len != src_len` (chunked prefill with cache) - backends disagree on the alignment
     #       convention when q_len != kv_len, so explicit right-bottom alignment is the safest.
     if not output_attentions:
-        needs_explicit_mask = attention_mask is not None or (
-            bool(is_causal) and tgt_len > 1 and src_len != tgt_len
-        )
         kwargs = {}
         if enable_gqa and _SUPPORTS_GQA_SDPA:
             kwargs['enable_gqa'] = True
 
+        # Chunk fast path: one SDPA call per query chunk against its key prefix,
+        # which avoids materializing the [L, L] additive mask. Only used when no
+        # extra mask constraint (padding mask, token window, chunk window/sink,
+        # attention weights) forces the general path.
+        if (
+            chunk is not None
+            and chunk_window is None
+            and sink == 0
+            and attention_mask is None
+            and window is None
+            and q_end == src_len
+            and tgt_len > 0
+        ):
+            try:
+                output = _apply_chunked_sdpa(
+                    query_states, key_states, value_states, chunk,
+                    bool(is_causal), dropout, kwargs,
+                )
+                return AttentionOutput(output=output, attention_weights=None)
+            except (RuntimeError, TypeError):
+                pass
+
+        chunk_mask = None
+        if chunk is not None:
+            chunk_mask = _additive_chunk_mask(
+                tgt_len, src_len, chunk, window, chunk_window, sink, bool(is_causal),
+                q_end, query_states.dtype, query_states.device,
+            )
+
+        needs_explicit_mask = attention_mask is not None or chunk_mask is not None or (
+            bool(is_causal) and tgt_len > 1 and src_len != tgt_len
+        ) or window is not None
+
         def _sdpa_call():
+            if chunk_mask is not None:
+                # The chunk mask already folds the token-level causal and window
+                # constraints, so no extra causal/window mask is added here.
+                attn_mask = chunk_mask if attention_mask is None else attention_mask + chunk_mask
+                return F.scaled_dot_product_attention(
+                    query_states,
+                    key_states,
+                    value_states,
+                    attn_mask=attn_mask,
+                    is_causal=False,
+                    dropout_p=dropout,
+                    **kwargs,
+                )
             if needs_explicit_mask:
                 attn_mask = attention_mask
-                if is_causal and tgt_len > 1:
+                if window is not None:
+                    win = _additive_sliding_window_mask(
+                        tgt_len, src_len, window, bool(is_causal), q_end,
+                        query_states.dtype, query_states.device,
+                    )
+                    attn_mask = win if attn_mask is None else attn_mask + win
+                elif is_causal and tgt_len > 1:
                     causal = _additive_causal_mask(
                         tgt_len, src_len, query_states.dtype, query_states.device
                     )
@@ -325,10 +607,27 @@ def apply_attention(
             key_states, value_states, query_states.shape[1]
         )
 
-    if attention_mask is None and is_causal and tgt_len > 1:
-        attention_mask = _additive_causal_mask(
-            tgt_len, src_len, query_states.dtype, query_states.device
+    chunk_mask = None
+    if chunk is not None:
+        chunk_mask = _additive_chunk_mask(
+            tgt_len, src_len, chunk, window, chunk_window, sink, bool(is_causal),
+            q_end, query_states.dtype, query_states.device,
         )
+
+    if chunk_mask is not None:
+        attention_mask = chunk_mask if attention_mask is None else attention_mask + chunk_mask
+    else:
+        if attention_mask is None and is_causal and tgt_len > 1:
+            attention_mask = _additive_causal_mask(
+                tgt_len, src_len, query_states.dtype, query_states.device
+            )
+
+        if window is not None:
+            win = _additive_sliding_window_mask(
+                tgt_len, src_len, window, bool(is_causal), q_end,
+                query_states.dtype, query_states.device,
+            )
+            attention_mask = win if attention_mask is None else attention_mask + win
 
     d_k = query_states.size(-1)
     scores = torch.matmul(query_states, key_states.transpose(-2, -1)) / math.sqrt(d_k)

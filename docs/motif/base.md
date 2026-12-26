@@ -8,30 +8,28 @@ Base classes for building causal language models and autoencoder vision models.
 
 ### AutoVisionEncoderOutput
 
-Output of autoencoder vision model encoder.
+Output of autoencoder vision model encoder. Inherits `AutoencoderOutput` (`reconstruction`, `latent`, `codes`, `hidden_states`, `losses`, `aux`); the legacy Motif fields stay as synced aliases (`latent ↔ z_q`, `codes ↔ indices`, `losses['quant'] ↔ loss`, `aux['grid_shape'] ↔ grid_shape`).
 
 ```python
 @dataclass
-class AutoVisionEncoderOutput:
-    z_q: torch.Tensor
-    loss: torch.Tensor = None
-    indices: torch.Tensor = None
-    grid_shape: tuple = None
-    entropy: torch.Tensor = None
-    perplexity: torch.Tensor = None
-    hidden_states: torch.Tensor = None
+class AutoVisionEncoderOutput(AutoencoderOutput):
+    z_q: Optional[torch.Tensor] = None
+    loss: Optional[torch.Tensor] = None
+    indices: Optional[torch.Tensor] = None
+    grid_shape: Optional[tuple] = None
+    entropy: Optional[torch.Tensor] = None
+    perplexity: Optional[torch.Tensor] = None
 ```
 
 ### AutoVisionDecoderOutput
 
-Output of autoencoder vision model decoder.
+Output of autoencoder vision model decoder. Inherits `AutoencoderOutput` (`reconstruction`, `latent`, `codes`, `hidden_states`, `losses`, `aux`); legacy aliases: `reconstruction ↔ reconstructed`, `aux['grid_shape'] ↔ grid_shape`.
 
 ```python
 @dataclass
-class AutoVisionDecoderOutput:
-    reconstructed: torch.Tensor
-    grid_shape: tuple = None
-    hidden_states: torch.Tensor = None
+class AutoVisionDecoderOutput(AutoencoderOutput):
+    reconstructed: Optional[torch.Tensor] = None
+    grid_shape: Optional[tuple] = None
 ```
 
 ### CausalLanguageModelOutput
@@ -214,40 +212,48 @@ print(f"Perplexity: {perplexity.item():.2f}")
 
 ### AutoencoderVisionModel
 
-Base class for autoencoder vision models.
+Base class for Motif autoencoder vision models. Inherits `ImageAutoencoder` (and therefore `Autoencoder`): `encode` returns `AutoVisionEncoderOutput`, `decode` returns `AutoVisionDecoderOutput`. A full-image `forward` is optional — the inherited `Autoencoder.forward` raises `NotImplementedError` unless the subclass overrides it (see `MotifV1`).
 
 #### Methods
 
 | Method | Description |
 |--------|-------------|
-| `encode()` | Encode image to latent |
-| `decode()` | Decode latent to image |
+| `encode(x, **kwargs)` | Encode image to latent (calls `_encode`) |
+| `decode(encoder_output, **kwargs)` | Decode latent to image (calls `_decode`) |
+| `_encode(x, **kwargs)` / `_decode(encoder_output, **kwargs)` | Hooks subclasses implement |
 | `compute_psnr()` | Compute PSNR between two images |
 
 #### Example Usage
 
 ```python
 import torch
-from codon.motif.base import AutoencoderVisionModel
+from codon.motif.base import AutoencoderVisionModel, AutoVisionEncoderOutput, AutoVisionDecoderOutput
+from codon.model.types import AutoencoderOutput
 
 class MyAutoencoder(AutoencoderVisionModel):
     def __init__(self):
         super().__init__()
         self.codebook_size = 2**15
-    
+        self.latent_dim = 8
+        self.downsample_factor = 4
+        self.encoder = torch.nn.Conv2d(3, 8, kernel_size=4, stride=4)
+        self.decoder = torch.nn.ConvTranspose2d(8, 3, kernel_size=4, stride=4)
+
     def _encode(self, x):
-        # ... encoding logic ...
-        pass
-    
+        z = self.encoder(x)  # [B, 8, H/4, W/4]
+        return AutoVisionEncoderOutput(z_q=z, grid_shape=z.shape[-2:])
+
     def _decode(self, encoder_output):
-        # ... decoding logic ...
-        pass
+        image = self.decoder(encoder_output.z_q)
+        return AutoVisionDecoderOutput(reconstructed=image, grid_shape=encoder_output.grid_shape)
 
 model = MyAutoencoder()
 
 # Encode
 image = torch.randn(1, 3, 64, 64)
 encoder_output = model.encode(image)
+print(isinstance(encoder_output, AutoencoderOutput))   # True
+print(encoder_output.latent is encoder_output.z_q)      # True
 
 # Decode
 decoder_output = model.decode(encoder_output)
@@ -257,6 +263,8 @@ reconstructed = decoder_output.reconstructed
 psnr = model.compute_psnr(image, reconstructed)
 print(f"PSNR: {psnr.item():.2f} dB")
 ```
+
+Subclasses that want a full-image `forward` implement it (see `MotifV1`, which reuses `ImageAutoencoder.pad_to_multiple` / `crop_to_shape`); the `forward` signature must accept `x` or `**kwargs`, otherwise class creation raises `TypeError`.
 
 ---
 

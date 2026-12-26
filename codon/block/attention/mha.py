@@ -5,10 +5,12 @@ from codon.ops import (
     AttentionOutput,
     apply_attention,
     is_exporting,
+    validate_chunk_attention_params,
 )
 from codon.ops.qk_norm_rope import fused_qk_norm_rope, fused_qk_norm_rope_eligible
 from codon.ops.attn_cuda import (
     triton_gqa_forward,
+    triton_gqa_decode,
     HAS_TRITON_GQA,
     triton_attention_eligible,
     triton_gqa_shape_ok,
@@ -27,7 +29,7 @@ class MultiHeadAttention(BasicAttention):
 
     Supports standard MHA, Grouped Query Attention (GQA), QK Normalization,
     an optional output gate, RoPE injection via an external position embedding,
-    and Triton GQA kernels for CUDA Prefill acceleration.
+    and Triton GQA kernels for CUDA prefill and decode acceleration.
 
     This is the mechanism-split successor of the original `MultiHeadAttention`
     (now `MultiHeadAttentionLegacy`), which bundled MHA/MLA/HCA/CSA in one class.
@@ -51,6 +53,7 @@ class MultiHeadAttention(BasicAttention):
         dropout: Optional[float] = 0.1,
         bias: Optional[bool] = True,
         is_causal: Optional[bool] = True,
+        window_size: Optional[int] = None,
         rope_dim: Optional[int] = 0,
         use_triton: bool = False,
         value_residual: Optional[str] = 'none',
@@ -60,6 +63,9 @@ class MultiHeadAttention(BasicAttention):
         qat: str = 'none',
         qat_bits: int = 8,
         fuse_qkv=False,
+        chunk_size: Optional[int] = None,
+        chunk_window_size: Optional[int] = None,
+        sink_chunks: int = 0,
     ):
         '''
         Initialize a standard MHA / GQA attention layer.
@@ -78,11 +84,24 @@ class MultiHeadAttention(BasicAttention):
                                    Defaults to True.
             is_causal (bool, optional): Whether to apply a causal mask.
                                         Defaults to True (decoder).
+            window_size (int, optional): Sliding-window size (maximum index
+                                         distance). `None` = full attention;
+                                         `0` = each query attends only to itself.
+                                         With `is_causal=True`, query `i` attends
+                                         to `j in [i - window_size, i]`
+                                         (`window_size + 1` tokens including
+                                         itself); otherwise `|i - j| <= window_size`.
+                                         Supported by SDPA (additive window mask),
+                                         the Triton GQA prefill kernel, and
+                                         dynamic KV-cache trimming (keeps the last
+                                         `window_size` past tokens + new chunk).
+                                         Defaults to None.
             rope_dim (int, optional): If > 0, split the last `rope_dim` dims of each
                                       head and inject RoPE only there (partial rotary).
                                       Defaults to 0 (full-head RoPE via position_emb).
-            use_triton (bool, optional): Enable Triton GQA kernels on CUDA prefill.
-                                         The kernel is forward-only (inference /
+            use_triton (bool, optional): Enable Triton GQA kernels on CUDA prefill
+                                         and decode (q_len == 1). The kernels are
+                                         forward-only (inference /
                                          ``torch.no_grad()`` only); training,
                                          export and unsupported shapes fall back
                                          to the PyTorch path. Defaults to False.
@@ -129,7 +148,17 @@ class MultiHeadAttention(BasicAttention):
                                  Changes the state-dict parameter names
                                  (`q_proj/k_proj/v_proj` -> `qkv_proj`), so enable it
                                  for from-scratch runs, not for loading old
-                                 checkpoints. Defaults to False.
+                                  checkpoints. Defaults to False.
+            chunk_size (int, optional): Chunk-wise causal attention chunk length in
+                                         tokens (block-causal when `is_causal=False`).
+                                         `None` disables chunking. Strongly recommended
+                                         for DiT / block-causal attention; chunk-aware
+                                         caching and the Triton kernels support it too.
+            chunk_window_size (int, optional): Chunk-level sliding window (maximum
+                                         chunk distance). Requires `chunk_size`.
+            sink_chunks (int, optional): Number of initial chunks every query can
+                                         always attend to. Requires `chunk_size`.
+                                         Defaults to 0.
         '''
         # The geometry (head_dim/kv_dim/num_kv_queries and the divisibility asserts) is derived by BasicAttention
         super().__init__(
@@ -142,6 +171,15 @@ class MultiHeadAttention(BasicAttention):
         self.use_gate = use_gate
         self.dropout = dropout
         self.is_causal = is_causal
+        if window_size is not None and (
+            not isinstance(window_size, int) or isinstance(window_size, bool) or window_size < 0
+        ):
+            raise ValueError(f'window_size must be a non-negative int or None, got {window_size!r}')
+        self.window_size = window_size
+        validate_chunk_attention_params(chunk_size, chunk_window_size, sink_chunks)
+        self.chunk_size = chunk_size
+        self.chunk_window_size = chunk_window_size
+        self.sink_chunks = 0 if sink_chunks is None else sink_chunks
         self.rope_dim = rope_dim
         self.use_triton = use_triton
         self.native_gqa = bool(native_gqa)
@@ -268,6 +306,16 @@ class MultiHeadAttention(BasicAttention):
         Returns:
             AttentionOutput: Output tensor, optional weights, and updated cache.
         '''
+        if (
+            self.chunk_size is not None
+            and kv_states is not None
+            and kv_states is not hidden_states
+        ):
+            raise ValueError(
+                'chunk_size chunk-wise causal attention is only supported for '
+                'self-attention (kv_states must be None)'
+            )
+
         if kv_states is None:
             kv_states = hidden_states
 
@@ -372,13 +420,15 @@ class MultiHeadAttention(BasicAttention):
                     q = position_emb(q, start_pos=embedding_start, positions=embedding_pos)
 
         # Triton kernel eligibility (forward-only, inference only, fp16/bf16/fp32,
-        # power-of-two head_dim, export/meta guarded). See attn_cuda._dispatch.
-        can_use_triton = (
+        # power-of-two head_dim, export/meta guarded). q_len == 1 uses the decode
+        # kernel, q_len > 1 the tiled prefill kernel. See attn_cuda._dispatch.
+        triton_eligible = (
             triton_attention_eligible(
                 q,
                 use_triton=self.use_triton,
                 output_attentions=output_attentions,
                 dropout=self.dropout if self.training else 0.0,
+                allow_single_query=True,
             )
             and triton_gqa_shape_ok(self.head_dim, self.num_heads, self.num_kv_heads)
         )
@@ -442,7 +492,13 @@ class MultiHeadAttention(BasicAttention):
                 v = v.to(compute_dtype)
 
         if use_cache:
-            k, v = past_key_value.update(k, v, dim=2)
+            k, v = past_key_value.update(
+                k, v, dim=2,
+                window_size=self.window_size,
+                chunk_size=self.chunk_size,
+                chunk_window_size=self.chunk_window_size,
+                sink_chunks=self.sink_chunks,
+            )
             current_key_value = past_key_value
             if attention_mask is None and past_key_value.is_static:
                 # Fixed-window decode: k/v covers the whole capacity (static shape) and invalid positions are masked by the additive mask,
@@ -450,9 +506,26 @@ class MultiHeadAttention(BasicAttention):
                 attention_mask = past_key_value.attention_mask()
                 additive_mask = True
 
-        # Triton GQA Prefill
-        if can_use_triton and HAS_TRITON_GQA and attention_mask is None:
-            out = triton_gqa_forward(q, k, v, is_causal=self.is_causal)
+        # Triton GQA Prefill / Decode
+        if triton_eligible and HAS_TRITON_GQA and attention_mask is None:
+            if q_len == 1:
+                out = triton_gqa_decode(
+                    q, k, v,
+                    is_causal=self.is_causal,
+                    window_size=self.window_size,
+                    chunk_size=self.chunk_size,
+                    chunk_window_size=self.chunk_window_size,
+                    sink_chunks=self.sink_chunks,
+                )
+            else:
+                out = triton_gqa_forward(
+                    q, k, v,
+                    is_causal=self.is_causal,
+                    window_size=self.window_size,
+                    chunk_size=self.chunk_size,
+                    chunk_window_size=self.chunk_window_size,
+                    sink_chunks=self.sink_chunks,
+                )
             out = out.transpose(1, 2).contiguous().view(batch_size, q_len, self.hidden_size)
             out = self.o_proj(out)
             if self.use_gate:
@@ -481,6 +554,18 @@ class MultiHeadAttention(BasicAttention):
             dropout=self.dropout if self.training else 0.0,
             enable_gqa=native_gqa,
             additive_mask=additive_mask,
+            window_size=self.window_size,
+            chunk_size=self.chunk_size,
+            chunk_window_size=self.chunk_window_size,
+            sink_chunks=self.sink_chunks,
+            # Only the static KV window exposes the whole capacity buffer with the
+            # logical positions at its start; dynamic caches end at the current token,
+            # so the default right-bottom alignment already matches the queries.
+            window_q_end=(
+                current_key_value.seq_length
+                if current_key_value is not None and current_key_value.is_static
+                else None
+            ),
         )
 
         output = attn_output.output

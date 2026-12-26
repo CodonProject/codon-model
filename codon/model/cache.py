@@ -104,6 +104,7 @@ class KVLayerCache(BasicLayerCache):
         self._k_buf: Optional[torch.Tensor] = None
         self._v_buf: Optional[torch.Tensor] = None
         self._len: int = 0
+        self._total_len: int = 0
         self._cap: int = 0
         self._dim: int = 2
         self.grow_factor = float(grow_factor)
@@ -138,6 +139,9 @@ class KVLayerCache(BasicLayerCache):
             target = max(int(capacity), self._len)
             if target != self._cap:
                 self._resize(target)
+        # Fixed-window mode never trims, so the absolute position and the buffer
+        # length are the same again.
+        self._total_len = self._len
         self._sync_views()
         return self
 
@@ -160,6 +164,7 @@ class KVLayerCache(BasicLayerCache):
     def set_length(self, length: int) -> None:
         '''Set the logical length to `length` (used in fixed-window mode to align the write pointer to a position).'''
         self._len = int(length)
+        self._total_len = self._len
         # Keep the incremental mask state consistent with the rewind: positions past the
         # new length must be masked again, and `_mask_len` must not claim them as valid
         # (CUDA Graph capture warm-up rewinds the length between runs without replaying
@@ -206,6 +211,12 @@ class KVLayerCache(BasicLayerCache):
 
     @property
     def seq_length(self) -> int:
+        '''Absolute number of tokens seen (position of the next token).'''
+        return self._total_len
+
+    @property
+    def retained_length(self) -> int:
+        '''Number of positions currently kept in the buffer (`<= seq_length` when a window trims).'''
         return self._len
 
     @property
@@ -243,7 +254,53 @@ class KVLayerCache(BasicLayerCache):
         self.k = self._k_buf.narrow(self._dim, 0, self._len)
         self.v = self._v_buf.narrow(self._dim, 0, self._len)
 
-    def update(self, k_new: torch.Tensor, v_new: torch.Tensor, dim: int = 2) -> Tuple[torch.Tensor, torch.Tensor]:
+    def update(
+        self,
+        k_new: torch.Tensor,
+        v_new: torch.Tensor,
+        dim: int = 2,
+        window_size: Optional[int] = None,
+        chunk_size: Optional[int] = None,
+        chunk_window_size: Optional[int] = None,
+        sink_chunks: int = 0,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        '''Append `k_new`/`v_new` along `dim` and return the cached K/V views.
+
+        When `window_size` is given (sliding-window attention) the cache keeps only the
+        tokens that the *current and future* queries can still attend to: the previous
+        `window_size` tokens plus all `n` newly appended tokens. The buffer is compacted
+        in place, so decode cost stays `O(window_size)` instead of growing with the
+        sequence. `seq_length` still reports the absolute token count.
+
+        For chunk-wise attention, `chunk_size` keeps the retained suffix aligned to
+        chunk boundaries. With `chunk_window_size`, only the current chunk plus the
+        previous `chunk_window_size` chunks (and all newly appended tokens) are kept.
+        When `sink_chunks > 0` no cache trimming is done: the sink chunks at the start
+        of the sequence stay addressable so the chunk mask can expose them.
+        '''
+        if window_size is not None:
+            window_size = int(window_size)
+            if window_size < 0:
+                raise ValueError(f'window_size must be >= 0, got {window_size}')
+        if chunk_size is not None and (
+            not isinstance(chunk_size, int) or isinstance(chunk_size, bool) or chunk_size <= 0
+        ):
+            raise ValueError(f'chunk_size must be a positive int or None, got {chunk_size!r}')
+        if chunk_window_size is not None and (
+            not isinstance(chunk_window_size, int)
+            or isinstance(chunk_window_size, bool)
+            or chunk_window_size < 0
+        ):
+            raise ValueError(
+                f'chunk_window_size must be a non-negative int or None, got {chunk_window_size!r}'
+            )
+        if sink_chunks is not None and (
+            not isinstance(sink_chunks, int) or isinstance(sink_chunks, bool) or sink_chunks < 0
+        ):
+            raise ValueError(f'sink_chunks must be a non-negative int, got {sink_chunks!r}')
+        sink_chunks = 0 if sink_chunks is None else sink_chunks
+        if chunk_size is None and (chunk_window_size is not None or sink_chunks > 0):
+            raise ValueError('chunk_window_size and sink_chunks require chunk_size to be set')
         n = k_new.shape[dim]
         if n == 0:
             return self.k, self.v
@@ -251,6 +308,7 @@ class KVLayerCache(BasicLayerCache):
         if self._k_buf is None:
             self._dim = dim
             self._len = 0
+            self._total_len = 0
             self._cap = 0
             cap = max(n, self.min_grow)
             k_shape = list(k_new.shape)
@@ -278,6 +336,36 @@ class KVLayerCache(BasicLayerCache):
             self._k_buf.narrow(self._dim, self._len, n).copy_(k_new)
             self._v_buf.narrow(self._dim, self._len, n).copy_(v_new)
         self._len = need
+        self._total_len += n
+        # Sink chunks live at the start of the sequence; trimming the buffer would
+        # shift their absolute positions, so sink mode keeps the full cache.
+        protect_sinks = (
+            chunk_size is not None and chunk_window_size is not None and sink_chunks > 0
+        )
+        if not self._static and not protect_sinks:
+            keep_from_candidates = []
+            if window_size is not None:
+                keep_from_candidates.append(
+                    max(0, self._total_len - (window_size + n))
+                )
+            if chunk_size is not None and chunk_window_size is not None:
+                old_total = self._total_len - n
+                start_chunk = max(0, old_total // chunk_size - chunk_window_size)
+                keep_from_candidates.append(start_chunk * chunk_size)
+            if keep_from_candidates:
+                keep_from = min(keep_from_candidates)
+                if chunk_size is not None:
+                    # Keep the retained suffix aligned to a chunk boundary so the
+                    # relative chunk indices in attention masks stay valid.
+                    keep_from = (keep_from // chunk_size) * chunk_size
+                keep = self._total_len - keep_from
+                if keep < self._len:
+                    start = self._len - keep
+                    with torch.no_grad():
+                        for buf in (self._k_buf, self._v_buf):
+                            moved = buf.narrow(self._dim, start, keep).clone()
+                            buf.narrow(self._dim, 0, keep).copy_(moved)
+                    self._len = keep
         self._sync_views()
         return self.k, self.v
 
@@ -287,6 +375,7 @@ class KVLayerCache(BasicLayerCache):
         self._k_buf = None
         self._v_buf = None
         self._len = 0
+        self._total_len = 0
         self._cap = 0
         self._mask_buf = None
         self._mask_len = 0

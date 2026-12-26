@@ -22,6 +22,10 @@ MultiHeadAttention(
     dropout: float = 0.1,
     bias: bool = True,
     is_causal: bool = True,
+    window_size: Optional[int] = None,
+    chunk_size: Optional[int] = None,
+    chunk_window_size: Optional[int] = None,
+    sink_chunks: int = 0,
     rope_dim: int = 0,
     use_triton: bool = False,
     native_gqa: bool = False,
@@ -43,8 +47,12 @@ MultiHeadAttention(
 | dropout | float | 0.1 | Dropout probability |
 | bias | bool | True | Whether to use bias in linear layers |
 | is_causal | bool | True | Whether to apply a causal mask |
+| window_size | int | None | Sliding-window maximum index distance. `None` = full attention; `0` = each query attends only to itself. Causal: query `i` attends to `j in [i - window_size, i]` (`window_size + 1` tokens incl. itself); non-causal: `\|i - j\| <= window_size`. Chunked prefill / decode queries are right-bottom aligned with keys. Supported by the SDPA mask path, the Triton GQA kernels (prefill and decode), and KV-cache trimming (dynamic cache keeps only `window_size` past tokens + the new chunk). |
+| chunk_size | int | None | Chunk-wise causal (block-causal) attention chunk length in tokens. Positions are grouped into chunks `[0, C)`, `[C, 2C)`, ...; a query sees its own chunk and earlier chunks, and `is_causal=True` additionally applies token-level causality inside each chunk (`is_causal=False` = bidirectional inside the chunk). `None` disables chunking. Requires self-attention (`kv_states` cross-attention raises `ValueError`). |
+| chunk_window_size | int | None | Chunk-level sliding window: a query sees its own chunk plus the previous `chunk_window_size` chunks (`0` = own chunk only). Requires `chunk_size`. Combined with token `window_size`, both constraints apply. |
+| sink_chunks | int | 0 | Number of initial chunks (chunk indices `< sink_chunks`) that every query can always attend to, on top of the chunk window. Requires `chunk_size`. Default `0`. |
 | rope_dim | int | 0 | If > 0, apply partial RoPE to the last `rope_dim` dims per head; QK-norm applies to the remaining `head_dim - rope_dim` dims. Must satisfy `0 <= rope_dim < head_dim` (0 means full-head RoPE via `position_emb`) |
-| use_triton | bool | False | Enable the Triton GQA kernel on CUDA prefill |
+| use_triton | bool | False | Enable the Triton GQA kernels on CUDA prefill and decode (supports sliding window) |
 | native_gqa | bool | False | Let SDPA group KV heads instead of expanding them (only worth it with a fused kernel) |
 | value_residual | str | None | Value-residual mode (`identity`/`constant`/`learnable`), see `block/value_residual.py` |
 | value_residual_lambda | float | 2.0 | λ used by `constant` mode |
@@ -118,6 +126,98 @@ hidden_states = torch.randn(2, 64, 768)  # [batch, seq_len, hidden_size]
 output = attention(hidden_states)
 print(f"Output shape: {output.output.shape}")  # [2, 64, 768]
 ```
+
+#### Sliding-Window Attention
+
+Set `window_size` to limit the attention span (maximum index distance, aligned
+with `codon.utils.mask.make_sliding_window_mask`):
+
+```python
+attention = MultiHeadAttention(
+    hidden_size=768, num_heads=12, is_causal=True, window_size=511,
+)
+
+# Causal: query i sees keys [i - 511, i] -> 512 tokens including itself.
+# Non-causal: |i - j| <= 511 (1023 keys around each query).
+```
+
+Behavior notes:
+
+- `window_size >= src_len - 1` degenerates to full attention (causal or not) and
+  takes the regular fast path (SDPA `is_causal` flag, Triton kernels).
+- Otherwise `apply_attention` builds and caches an additive sliding-window mask
+  (`[1, 1, tgt_len, src_len]`, right-bottom aligned) and adds it to any user
+  `attention_mask`; SDPA is called with `is_causal=False`.
+- With `use_triton=True` on CUDA, the Triton GQA prefill kernel (`tgt_len > 1`)
+  and decode kernel (`tgt_len == 1`) apply the same window mask and skip key
+  blocks outside the window, so cost scales with the window width instead of
+  the full sequence length.
+- `tgt_len != src_len` (chunked prefill): queries are aligned to the last
+  `tgt_len` key positions, matching the causal-mask convention.
+- Dynamic KV cache (`KVLayerCache`, non-static): the cache keeps only the
+  previous `window_size` tokens plus the newly appended chunk (decode retains
+  `window_size + 1` tokens), so K/V writes and attention reads stay
+  `O(window_size)` per step. `seq_length` still reports the absolute token
+  count and `retained_length` the number of buffered positions.
+- Fixed-window cache (`KVLayerCache.enable_static_window()`, CUDA Graph): the
+  buffer shape stays fixed and no trimming is done; validity and the window are
+  enforced by the additive cache mask + the sliding-window mask, aligned with
+  the cache's logical `seq_length`. Because that cache passes an explicit
+  additive `attention_mask`, Triton (which requires `attention_mask is None`)
+  is not used for static-window decode; it stays on the torch path.
+
+#### Chunk-wise Causal Attention
+
+Set `chunk_size` for block-causal attention over chunks aligned at index 0.
+This is the usual attention layout for DiT / streaming diffusion (e.g. chunked
+video or audio generation): tokens inside a chunk attend to each other and to
+earlier chunks, while later chunks are invisible. `is_causal` is orthogonal —
+`is_causal=True` makes attention strictly causal *within* a chunk as well.
+
+```python
+attention = MultiHeadAttention(
+    hidden_size=768, num_heads=12,
+    is_causal=True,          # True: causal inside each chunk; False: bidirectional
+    chunk_size=16,           # 16 tokens per chunk
+    chunk_window_size=2,     # own chunk + previous 2 chunks
+    sink_chunks=1,           # first chunk always visible
+)
+```
+
+- Validation: `chunk_size` must be a positive int (bool rejected);
+  `chunk_window_size` must be an int `>= 0` and requires `chunk_size`;
+  `sink_chunks` must be an int `>= 0` and requires `chunk_size`. Invalid
+  combinations raise `ValueError` in `validate_chunk_attention_params`.
+- Mask semantics: a query at absolute position `p` sees key `k` only if
+  `k // chunk_size <= p // chunk_size`; with `chunk_window_size` it also needs
+  `p // chunk_size - k // chunk_size <= chunk_window_size` or
+  `k // chunk_size < sink_chunks`. `is_causal` and token `window_size` (if set)
+  are intersected with the same mask. Right-bottom alignment for
+  `tgt_len != src_len` uses absolute positions as for the other masks.
+- `chunk_size >= src_len` covers every key in chunk 0, so all chunk settings
+  degenerate to the regular full/causal fast path.
+- Torch path: `apply_attention` builds/caches an additive chunk mask
+  (`[1, 1, tgt_len, src_len]`) and adds it to any user `attention_mask`; the
+  full attention matrix path (`output_attentions=True`) uses the same mask. When
+  only block-causal chunking is active (no chunk window, sinks, token window,
+  padding mask or cache `window_q_end`), SDPA runs chunk-by-chunk with growing
+  key prefixes, avoiding a materialized `[tgt_len, src_len]` mask.
+- `use_triton=True` on CUDA: both `triton_gqa_forward` (prefill) and
+  `triton_gqa_decode` (single query / decode) accept `chunk_size`,
+  `chunk_window_size` and `sink_chunks`, apply the same chunk mask, and skip
+  chunk blocks excluded by the chunk window / causality. Sliding window and
+  chunk window compose (token window AND chunk window). Decode's split-K path
+  starts at the first key allowed by the earliest active chunk unless
+  `sink_chunks > 0` (then it scans from key 0 to include the sinks).
+- KV cache: dynamic `KVLayerCache` receives the chunk parameters from
+  `MultiHeadAttention` and trims to the last `chunk_window_size + 1` chunks
+  (chunk-aligned; decode retains the chunks covering the previous
+  `chunk_window_size` chunks and the current one), combined with `window_size`
+  when both are set. If `chunk_window_size` and `sink_chunks > 0` are both
+  active, the cache keeps the full history (no trimming) so sinks stay
+  reachable. Static window caches never trim and rely on masks.
+- Cross-attention (`kv_states` different from `hidden_states`) is not supported
+  with `chunk_size` and raises `ValueError`.
 
 ---
 
@@ -252,9 +352,12 @@ instead of re-concatenating per step; see `docs/ops/attention.md` for the
 measured cost of the old `torch.cat` behaviour.
 
 `MultiHeadAttention(use_triton=True)` enables the forward-only Triton GQA fast
-path (CUDA prefill, fp16/bf16/fp32, no autograd, no dropout/attention weights,
-no export tracing); `TransformerDenseDecoder` / `TransformerMoEDecoder` forward
-the same flag to their attention block.
+path on CUDA for both prefill and decode (fp16/bf16/fp32, no autograd, no
+dropout/attention weights, no export tracing, no explicit `attention_mask`).
+Decode reads K/V heads directly without expanding them to query heads, and
+long-range decode switches to split-K flash decoding.
+`TransformerDenseDecoder` / `TransformerMoEDecoder` forward the same flag to
+their attention block.
 
 ---
 

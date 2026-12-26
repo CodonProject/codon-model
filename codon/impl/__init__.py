@@ -1,7 +1,3 @@
-from .resnet import ResNet
-from .patch_disc import PatchDiscriminator
-from .tcn import TemporalConvNet
-from .mobile_net import MobileNetV3, MobileNetV3_Small, MobileNetV3_Large
 from .convnext import (
     ConvNeXt,
     ConvNeXtBlock,
@@ -14,11 +10,17 @@ from .convnext import (
     convnext_sizes,
     remap_convnext_keys,
 )
-from .whisper_tiny import (
-    WhisperTinyAudioEncoder,
-    WhisperEncoderAttention,
-    WhisperEncoderLayer,
-    WhisperEncoderMLP,
+from .dac import (
+    DAC,
+    DACOutput,
+    DACResidualUnit,
+    DACEncoderBlock,
+    DACEncoder,
+    DACDecoderBlock,
+    DACDecoder,
+    Snake1d,
+    ResidualVectorQuantize,
+    remap_dac_keys,
 )
 from .dinov3_vit import (
     DINOv3ViT,
@@ -34,14 +36,29 @@ from .dinov3_vit import (
     dinov3_sizes,
     remap_dinov3_keys,
 )
+from .dit import DiT
+from .ecapa_tdnn import (
+    AAMSoftmax,
+    ECAPA_TDNN,
+    ECAPAClassifier,
+    ECAPATDNN,
+    build_classification_head,
+    remap_ecapa_keys,
+)
+from .mobile_net import MobileNetV3, MobileNetV3_Small, MobileNetV3_Large
+from .patch_disc import PatchDiscriminator
+from .resnet import ResNet
+from .tcn import TemporalConvNet
+from .whisper_tiny import (
+    WhisperTinyAudioEncoder,
+    WhisperEncoderAttention,
+    WhisperEncoderLayer,
+    WhisperEncoderMLP,
+)
+from codon.block.codebook import VectorQuantize
 
 __all__ = [
-    'ResNet',
-    'PatchDiscriminator',
-    'TemporalConvNet',
-    'MobileNetV3',
-    'MobileNetV3_Small',
-    'MobileNetV3_Large',
+    # ConvNets
     'ConvNeXt',
     'ConvNeXtBlock',
     'ConvNeXtBlockTransition',
@@ -52,10 +69,30 @@ __all__ = [
     'DropPath',
     'convnext_sizes',
     'remap_convnext_keys',
+    'ResNet',
+    # Audio codec / speech
+    'DAC',
+    'DACOutput',
+    'DACResidualUnit',
+    'DACEncoderBlock',
+    'DACEncoder',
+    'DACDecoderBlock',
+    'DACDecoder',
+    'Snake1d',
+    'VectorQuantize',
+    'ResidualVectorQuantize',
+    'remap_dac_keys',
     'WhisperTinyAudioEncoder',
     'WhisperEncoderAttention',
     'WhisperEncoderLayer',
     'WhisperEncoderMLP',
+    'ECAPA_TDNN',
+    'ECAPATDNN',
+    'ECAPAClassifier',
+    'AAMSoftmax',
+    'build_classification_head',
+    'remap_ecapa_keys',
+    # Vision backbones
     'DINOv3ViT',
     'DINOv3ViTBlock',
     'DINOv3ViTRope',
@@ -68,4 +105,11 @@ __all__ = [
     'ViTDropPath',
     'dinov3_sizes',
     'remap_dinov3_keys',
+    'MobileNetV3',
+    'MobileNetV3_Small',
+    'MobileNetV3_Large',
+    'PatchDiscriminator',
+    'TemporalConvNet',
+    # Diffusion
+    'DiT',
 ]

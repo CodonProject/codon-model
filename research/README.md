@@ -1,0 +1,86 @@
+# 因果音频 VAE 参数量研究（42M 精确预算）
+
+这个文件夹用于研究“因果音频编码器 + 因果转置卷积解码器”的参数量分配，并给出一个**总参数恰好为 42,000,000（24M encoder + 18M decoder）**的可运行原型配置。原型独立于 `codon` 的训练管线，仅用于参数预算与结构验证；模型内部复用 `codon.block` 的组件实现。
+
+## 最终配置
+
+### Encoder：24,000,000 参数
+
+输入单声道波形 `[B, 1, T]`，输出连续 latent `[B, 96, ceil(T / 320)]`。
+
+| 组件 | 配置 | 参数量 |
+|---|---|---:|
+| 因果卷积 stem | `1→32→96→192→320`，kernel=7，stride `(4,4,4,5)`，每层 SiLU + Channel LayerNorm | 105,052 |
+| 窗口 Transformer | 14 层，`d_model=320`，5 heads（head_dim=64），SwiGLU hidden=1312，window=64（causal） | 23,762,560 |
+| 输出层 | final LayerNorm(320) → Linear(320→96) → LayerNorm(96) | 132,388 |
+| **合计** | | **24,000,000** |
+
+说明：
+
+- stem 每层参数：`kernel * in_ch * out_ch + out_ch + 2 * out_ch`（Conv bias + LN 的 weight/bias）。
+- 每层 Transformer 参数：`4 d²`（无 bias 的 QKV + 输出投影）+ `3 d h`（无 bias SwiGLU）+ `4 d`（两个 LayerNorm）。
+- 总步长 `4*4*4*5 = 320`，因此 16 kHz 音频对应约 50 Hz 的 latent 帧率。
+- 本地因果注意力由 `codon.block.attention.mha.MultiHeadAttention` 提供（`is_causal=True`）；研究配置中的 `window_size=64` 表示包含当前 token 在内的 64 个 token，转换为 codon 接口的“最大索引距离”语义时传入 `window_size - 1 = 63`。
+
+### Decoder：18,000,000 参数
+
+输入 latent `[B, 96, T_latent]`，输出单声道波形 `[B, 1, T_latent * 320]`。
+
+| 组件 | 配置 | 参数量 |
+|---|---|---:|
+| latent 投影 | `Linear(96→704)` + LayerNorm(704) | 69,040 |
+| 上采样 stage ×4 | stride `(5,4,4,4)`；通道 `704→704→576→480→320`；ConvTranspose1d `k=2*s`，每级 LayerNorm | — |
+| 因果残差块 | 每级数量 `(2,2,1,2)`，每个为 kernel=3 的因果 Conv1d + Channel LayerNorm + SiLU + 残差 | — |
+| 最终输出卷积 | `Conv1d(320→1, k=7, bias=False)` | 2,240 |
+| **合计** | | **18,000,000** |
+
+关键约束与发现：
+
+- **最终输出卷积必须无 bias**：若所有通道为 32 的倍数，decoder 参数量恒为 `1 (mod 32)`；而 42,000,000 是 32 的倍数，因此最后一个 Conv1d 必须 `bias=False`。
+- 解码器使用 `ConvTranspose1d(k=2s, stride=s, padding=0)` 后截断末尾 `s` 个样本，等价于因果上采样块（无未来输入依赖），输出长度为 `T_latent * s` 的精确倍数。
+- 自然配置（例如 `latent=128, dec0=1024, up=(768,512,256,128), res=(2,2,2,2)`）得到 18,074,112，超出 74,112；该研究用**解析公式定向求解**而不是盲目暴力搜索。
+- 每个 ResidualBlock 参数为 `3c² + c`（Conv weight + bias）+ `2c`（LayerNorm）= `3c² + 3c`，与公式严格一致。
+
+## 文件
+
+- `params.py`：解析参数量公式、默认配置、`find_encoder_configs` / `find_decoder_configs` 搜索。
+- `model.py`：基于 `codon.block` 组件的 PyTorch 原型实现（encoder / decoder / wrapper）。
+- `verify_params.py`：用真实 `nn.Module` 计数并做最小前向形状检查。
+- `search_params.py`：打印精确配置与候选项。
+
+## 组件复用（codon）
+
+`model.py` 不再手写注意力/MLP/LayerNorm/卷积层，具体映射：
+
+| 研究原型组件 | 使用的 codon 组件 |
+|---|---|
+| `ChannelLayerNorm` | `codon.block.norm.LayerNorm(channel_first=True)` |
+| `CausalConv1d` | `codon.block.conv.block.ConvBlock`（`dim=1, norm=None, activation=None`）+ 左侧 causal padding |
+| `CausalSelfAttention` | `codon.block.attention.mha.MultiHeadAttention`（`use_qk_norm=False, use_gate=False, bias=False, is_causal=True`） |
+| `SwiGLUFFN` | `codon.block.mlp.MLP.SwiGLU`（`bias=False`） |
+| Transformer/投影/输出层 | `codon.block.norm.LayerNorm`；激活函数来自 `codon.block.activation.get_activation('silu')` |
+| 模型基类 | `codon.base.BasicModel` |
+
+说明：`codon` 当前没有 1D 转置卷积（`ConvTranspose1d`）封装，因此 decoder 的上采样投影仍直接使用 PyTorch `nn.ConvTranspose1d`；其后的归一化与残差块继续使用 codon 组件。上述替换不改变默认配置的 42,000,000 精确参数量（`verify_params.py` 会同时断言参数量与组件类型）。
+
+## 运行
+
+```powershell
+cd D:\Projects\codon-model
+python research\verify_params.py
+python research\search_params.py
+```
+
+`verify_params.py` 会断言：
+
+```text
+encoder == 24,000,000
+decoder == 18,000,000
+total   == 42,000,000
+```
+
+## 备注
+
+- 这是参数量研究原型，不是完整的 VAE 训练实现：尚未加入变分后验头、KL 正则、量化/语义约束或与训练管线的对接。
+- Encoder 当前使用局部因果注意力（window=64），未实现 RoPE；两者都不影响参数量。
+- 输入长度不是 320 的倍数时，encoder 输出 `ceil(T/320)` 帧，decoder 给出 `ceil(T/320)*320` 个样本，目标长度可截断至原长度。

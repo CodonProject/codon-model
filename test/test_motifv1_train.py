@@ -1,96 +1,72 @@
-import os
-import sys
-
-project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, project_root)
+import math
+import unittest
 
 import torch
-import torch.optim as optim
-from PIL import Image
 
-from codon.motif.motif_v1 import MotifV1
-from codon.impl.patch_disc import PatchDiscriminator
-from codon.kit.train.vision import auto_vision_train
+from codon.pipeline.image import ImageAutoencoderConfig, ImageAutoencoderPipeline
 
 
-def main() -> None:
-    '''
-    Main function to test the auto_train_motif_vision training step.
-    It initializes the models, optimizers, and runs a single training iteration.
-    '''
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    print(f'Using device: {device}')
-
-    print('Initializing MotifV1...')
-    model = MotifV1().to(device)
-    print(model.count_params(human_readable=True))
-
-    print('Initializing PatchDiscriminator...')
-    discriminator = PatchDiscriminator.auto_build(
-        in_channels=3,
-        hidden_dim=256,
-        image_size=12
-    ).to(device)
-
-    print(discriminator.count_params(human_readable=True))
-
-    # Setup optimizers
-    lr = 1e-4
-    optimizer_g = optim.Adam(model.parameters(), lr=lr, betas=(0.5, 0.9))
-    optimizer_d = optim.Adam(discriminator.parameters(), lr=lr, betas=(0.5, 0.9))
-
-    # Prepare input image
-    image_path = os.path.join(project_root, 'test.jpg')
-    
-    if os.path.exists(image_path):
-        print(f'Loading image from: {image_path}')
-        try:
-            image = Image.open(image_path).convert('RGB')
-            # Resize image to prevent massive sequence length and CUDA timeout
-            image = image.resize((256, 256))
-        except Exception as e:
-            print(f'Failed to load image: {e}. Falling back to random tensor.')
-            # [C, H, W] expected for split_image if tensor is used directly
-            image = torch.rand(3, 256, 256) 
-    else:
-        print(f'Image not found at {image_path}. Using a random dummy tensor.')
-        # Provide a dummy image tensor of size [3, H, W]
-        image = torch.rand(3, 256, 256)
-
-    print('Starting auto_vision_train step...')
-    try:
-        output = auto_vision_train(
-            model=model,
-            discriminator=discriminator,
-            optimizer_g=optimizer_g,
-            optimizer_d=optimizer_d,
-            image=image,
-            patch_size=12,
-            recon_loss_type='l1',
+class TestMotifV1Train(unittest.TestCase):
+    def _pipeline(self) -> ImageAutoencoderPipeline:
+        config = ImageAutoencoderConfig(
+            model_kwargs={
+                'in_features': 3,
+                'out_features': 3,
+                'patch_size': 4,
+                'latent_dim': 8,
+                'num_heads': 2,
+                'num_kv_heads': 1,
+                'codebook_dim': 4,
+                'base_channels': 8,
+                'encoder_use_attention': False,
+                'decoder_use_attention': False,
+                'encoder_depth_level': 1,
+                'decoder_depth_level': 1,
+            },
+            image_size=16,
+            value_range='01',
+            batch_size=2,
+            recon_loss='l1',
             recon_weight=1.0,
-            perceptual_loss_fn=None,  # Not using LPIPS for basic test
-            perceptual_weight=1.0,
+            quant_weight=1.0,
+            perceptual_weight=0.0,
             adv_weight=0.1,
-            quant_weight=1.0
+            disc_hidden_dim=8,
+            disc_num_layers=2,
+            use_progress=False,
+            save_every_steps=0,
+            device='cpu',
+            use_ema=True,
+            compiled=False,
+            max_steps=4,
         )
+        return ImageAutoencoderPipeline(config)
 
-        print('\n--- Training Step Successful ---')
-        print(f'Loss G:          {output.loss_g:.4f}')
-        print(f'Loss D:          {output.loss_d:.4f}')
-        print(f'Recon Loss:      {output.loss_recon:.4f}')
-        print(f'Quant Loss:      {output.loss_quant:.4f}')
-        print(f'Adversarial Loss:{output.loss_adv:.4f}')
-        print(f'Codebook Usage:  {output.codebook_usage_rate * 100:.2f}%')
-        print(f'Perplexity:      {output.perplexity:.4f}')
-        
-        if output.real_patches is not None and output.fake_patches is not None:
-            print(f'Real Patches Shape: {output.real_patches.shape}')
-            print(f'Fake Patches Shape: {output.fake_patches.shape}')
+    def test_train_step_and_eval(self) -> None:
+        pipeline = self._pipeline()
+        pipeline.setup()
+        images = torch.rand(2, 3, 16, 16)
+        metrics = pipeline.train_step({'image': images})
+        for key in ('loss/train', 'loss/recon', 'loss/quant', 'loss/adv', 'loss/disc', 'lr'):
+            self.assertIn(key, metrics)
+            self.assertTrue(math.isfinite(metrics[key]), key)
+        eval_metrics = pipeline.evaluate([{'image': images}])
+        self.assertIn('loss/eval', eval_metrics)
+        self.assertIn('psnr/eval', eval_metrics)
+        self.assertTrue(math.isfinite(eval_metrics['psnr/eval']))
 
-    except Exception as e:
-        print(f'\nTraining step failed with error:\n{e}')
-        raise
+    def test_state_payload_roundtrip(self) -> None:
+        pipeline = self._pipeline()
+        pipeline.setup()
+        images = torch.rand(1, 3, 16, 16)
+        pipeline.train_step({'image': images})
+        payload = pipeline.state_payload()
+        self.assertIn('model', payload)
+        self.assertIn('optimizers', payload)
+        self.assertIn('discriminator', payload)
+        pipeline.load_state_payload(payload)
+        self.assertIn('generator', payload['optimizers'])
 
 
 if __name__ == '__main__':
-    main()
+    unittest.main()

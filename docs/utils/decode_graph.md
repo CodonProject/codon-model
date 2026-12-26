@@ -65,6 +65,7 @@ for pos in range(prompt_len, prompt_len + max_new_tokens):
   在 12 子层以上会偶发 `cudaErrorIllegalAddress`，因此默认 `False`。
 - **显存**：graph-private 池随位置数与中间张量增长，20 子层 + 16 位置在 8 GB 卡上会触顶。
 - **固定窗口**：`enable_static_window(capacity)` 之后不能超过该容量；`capacity` 应按
-  `prompt_len + max_new_tokens` 预留。
+  `prompt_len + max_new_tokens` 预留。固定窗口模式不做滑窗裁剪（缓冲区定形），
+  窗口与无效位置都由掩码处理；动态 KV cache 才会按滑窗裁剪。
 - **数值**：与 eager 逐位一致（0.0 diff），`test/test_decode_graph.py` 覆盖
   （静态窗口 vs 增长窗口、溢出报错、掩码屏蔽、graph replay vs eager）。

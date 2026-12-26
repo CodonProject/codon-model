@@ -2,7 +2,7 @@
 
 ## Overview
 
-MotifV1 is a vision autoencoder model with Lookup-Free Quantization (LFQ) for efficient image compression and generation.
+MotifV1 is a vision autoencoder model with Lookup-Free Quantization (LFQ) for efficient image compression and generation. It inherits `AutoencoderVisionModel` (an `ImageAutoencoder`), so `encode` / `decode` / `forward` follow the common `Autoencoder` interface; `encode` returns `AutoVisionEncoderOutput` and `decode` returns `AutoVisionDecoderOutput` (both inherit `AutoencoderOutput`).
 
 ## Classes
 
@@ -160,23 +160,28 @@ MotifV1(
 
 #### Methods
 
-**encode()** - Encode an image to latent representation:
+**encode()** - Encode a full image to latent representation:
 
 ```python
-def encode(self, x: torch.Tensor) -> AutoVisionEncoderOutput
+def encode(self, x: torch.Tensor, **kwargs) -> AutoVisionEncoderOutput
 ```
 
-**decode()** - Decode a latent representation to an image:
+**decode()** - Decode a latent representation to image patches:
 
 ```python
-def decode(self, encoder_output: AutoVisionEncoderOutput) -> AutoVisionDecoderOutput
+def decode(self, encoder_output: AutoVisionEncoderOutput, **kwargs) -> AutoVisionDecoderOutput
 ```
 
-**forward()** - Forward pass:
+**forward()** - Full-image encode-decode pass:
 
 ```python
-def forward(self, splited_image: torch.Tensor, grid_shape: tuple) -> AutoVisionEncoderOutput
+def forward(self, x: torch.Tensor, pad_to_multiple: bool = True) -> AutoVisionEncoderOutput
 ```
+
+- `pad_to_multiple=True` (default): right/bottom zero-pad the image to a multiple of `patch_size` before encoding, then crop `reconstruction` back to the original `(H, W)`.
+- `pad_to_multiple=False`: no padding; the patch split uses the divisible part, so `reconstruction` has size `(H // patch_size * patch_size, W // patch_size * patch_size)`.
+- The returned `AutoVisionEncoderOutput` carries `reconstruction` as a full image; `encode` output fields (`z_q` / `latent`, `indices` / `codes`, `loss` / `losses['quant']`, `grid_shape` / `aux['grid_shape']`) stay in sync.
+- Patch-level use is still available through `model.encoder(patches, grid_shape)` / `model.decoder(z_q, grid_shape)`.
 
 #### Example Usage
 
@@ -201,6 +206,13 @@ print(f"Quantization loss: {encoder_output.loss}")
 # Decode
 decoder_output = model.decode(encoder_output)
 print(f"Reconstructed shape: {decoder_output.reconstructed.shape}")
+
+# Full-image forward (encode -> decode -> patch stitch -> crop)
+with torch.no_grad():
+    output = model(image)
+print(f"Full reconstruction shape: {output.reconstruction.shape}")  # same H/W as input
+print(f"Grid shape: {output.grid_shape}")
+print(f"Latent / z_q synced: {output.latent is output.z_q}")
 ```
 
 ---
@@ -240,19 +252,18 @@ model.eval()
 # Load an image (assuming 96x96 input)
 image = torch.randn(1, 3, 96, 96)
 
-# Encode
-encoder_output = model.encode(image)
-print(f"Codebook indices: {encoder_output.indices}")
+with torch.no_grad():
+    # Full-image forward (default pads to a multiple of patch_size, crops back)
+    output = model(image)
+    full_recon = output.reconstruction
 
-# Decode
-decoder_output = model.decode(encoder_output)
-reconstructed = decoder_output.reconstructed
-
-# Reconstruct full image from patches
-full_recon = model._reconstruct_image(
-    decoder_output.reconstructed,
-    decoder_output.grid_shape
-)
+    # Step by step: encode -> decode -> stitch
+    encoder_output = model.encode(image)
+    decoder_output = model.decode(encoder_output)
+    full_recon = model._reconstruct_image(
+        decoder_output.reconstructed,
+        decoder_output.grid_shape
+    )
 print(f"Full reconstruction shape: {full_recon.shape}")  # [1, 3, 96, 96]
 ```
 
@@ -267,7 +278,7 @@ print(f"PSNR: {psnr.item():.2f} dB")
 
 ## Notes
 
-1. **Image Size**: Input images must have dimensions divisible by `patch_size`
+1. **Image Size**: `forward` pads to a multiple of `patch_size` by default and crops back (`pad_to_multiple=True`); `encode` / `decode` used directly expect dimensions divisible by `patch_size` (or pad first via `model.pad_to_multiple`)
 2. **Codebook Size**: Vocabulary size is `2^codebook_dim`
 3. **Attention**: Can be disabled for faster inference
 4. **Depth Levels**: Higher depth levels increase model capacity

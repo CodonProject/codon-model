@@ -2,7 +2,8 @@
 
 ## Overview
 
-The codebook module provides Lookup-Free Quantization (LFQ) for efficient image compression and representation learning.
+The codebook module provides Lookup-Free Quantization (LFQ) for efficient image compression and representation learning,
+and `VectorQuantize`, a 1D factorized vector quantizer used by DAC.
 
 ## Data Classes
 
@@ -105,6 +106,31 @@ print(f"indices shape: {output.indices.shape}") # [2, 16, 16]
 print(f"Loss: {output.loss}")
 print(f"Perplexity: {output.perplexity}")
 ```
+
+---
+
+## VectorQuantize
+
+Factorized, L2-normalized vector quantizer (ViT-VQGAN style) for 1D sequence tensors `[B, D, T]`.
+Its `in_proj` / `out_proj` are 1x1 weight-normalized `ConvBlock`s.
+
+```python
+from codon.block.codebook import VectorQuantize
+
+vq = VectorQuantize(input_dim=1024, codebook_size=1024, codebook_dim=8)
+z_q, commitment_loss, codebook_loss, indices, z_e = vq(z)
+```
+
+| Output | Shape | Description |
+|--------|-------|-------------|
+| z_q | [B, D, T] | Quantized (straight-through) output |
+| commitment_loss | [B] | Per-sample commitment MSE loss |
+| codebook_loss | [B] | Per-sample codebook MSE loss |
+| indices | [B, T] | Nearest codebook indices |
+| z_e | [B, codebook_dim, T] | Projected latents |
+
+Helper methods: `decode_latents(latents)` returns `(z_q, indices)` without projection;
+`decode_code(embed_id)` and `embed_code(embed_id)` look up codebook vectors.
 
 ---
 

@@ -173,7 +173,9 @@ class TimestepMLPEmbedding(TimestepEmbedding):
         self,
         model_dim: int,
         embed_dim: int = 512,
-        max_period: int = 10000
+        max_period: int = 10000,
+        time_scale: float = 1.0,
+        act_layer: str = 'silu',
 
     ):
         '''
@@ -183,35 +185,60 @@ class TimestepMLPEmbedding(TimestepEmbedding):
             model_dim (int): The dimension of the model.
             embed_dim (int, optional): Dimension of the intermediate embedding. Defaults to 512.
             max_period (int, optional): Maximum period for the sinusoidal functions. Defaults to 10000.
+            time_scale (float, optional): Scale applied to timesteps before the sinusoidal encoding.
+                Use 1.0 for discrete diffusion steps and a larger value (e.g. 1000) for flow
+                time in [0, 1]. Defaults to 1.0.
+            act_layer (str, optional): Activation inside the MLP. Defaults to 'silu'.
         '''
         super().__init__()
-        self.model_dim  = model_dim
-        self.embed_dim  = embed_dim
+        self.model_dim = model_dim
+        self.embed_dim = embed_dim
         self.max_period = max_period
+        self.time_scale = time_scale
 
         self.sinusoidal_embedding = TimestepSinusoidalEmbedding(self.embed_dim, max_period)
 
         self.mlp = MLP(
-            in_dim=self.embed_dim,
-            hidden_dim=self.model_dim,
-            out_dim=self.model_dim,
-            activation='silu',
+            in_features=self.embed_dim,
+            hidden_features=self.model_dim,
+            out_features=self.model_dim,
+            act_layer=act_layer,
         )
-    
-    def get_embedding(self, timesteps: Union[torch.Tensor, int]) -> torch.Tensor:
+
+    def get_embedding(
+        self,
+        timesteps: Union[torch.Tensor, int],
+        batch_size: int = None,
+    ) -> torch.Tensor:
         '''
         Forward pass for timestep MLP embedding.
 
         Args:
             timesteps (Union[torch.Tensor, int]): Input timesteps. Can be a tensor or an integer.
+            batch_size (int, optional): Expand a scalar timestep to this batch size.
         
         Returns:
             torch.Tensor: MLP embedding for the given timesteps. Shape: [Batch_Size, model_dim].
         '''
-        sinusoidal_emb = self.sinusoidal_embedding(timesteps)
-        mlp_emb = self.mlp(sinusoidal_emb)
-        return mlp_emb
-    
+        freq_device = self.sinusoidal_embedding.freqs.device
+        t = torch.as_tensor(timesteps, device=freq_device, dtype=torch.float32)
+        if t.ndim == 0:
+            t = t.reshape(1)
+        else:
+            t = t.reshape(-1)
+        if batch_size is not None:
+            if t.numel() == 1 and batch_size > 1:
+                t = t.expand(batch_size)
+            elif t.numel() != batch_size:
+                raise ValueError(
+                    f'Expected {batch_size} timesteps (or a scalar), got {t.numel()}'
+                )
+
+        sinusoidal_emb = self.sinusoidal_embedding.get_embedding(t * self.time_scale)
+        param = next(self.mlp.parameters())
+        sinusoidal_emb = sinusoidal_emb.to(device=param.device, dtype=param.dtype)
+        return self.mlp(sinusoidal_emb)
+
     def forward(self, x: torch.Tensor, timesteps: Union[torch.Tensor, int], *args, **kwargs) -> torch.Tensor:
         emb = self.get_embedding(timesteps)
         return x + emb
@@ -360,16 +387,20 @@ class RotaryEmbedding(BasicRotaryEmbedding):
                     sin = self.sin_cached[start:start + 1]
                 else:
                     cache_key = (start, seq_len, x.dtype, str(x.device))
-                    cached = self._cos_sin_cache.get(cache_key)
+                    # Do not cache tensors produced inside torch.compile: under CUDA-graph
+                    # capture they are graph outputs that get overwritten on the next replay.
+                    compiling = torch.compiler.is_compiling()
+                    cached = None if compiling else self._cos_sin_cache.get(cache_key)
                     if cached is None:
                         positions_idx = torch.arange(seq_len, device=x.device, dtype=torch.long) + start
                         cos = self.cos_cached[positions_idx].to(x.dtype)
                         sin = self.sin_cached[positions_idx].to(x.dtype)
                         cos = cos.view(seq_len, -1)
                         sin = sin.view(seq_len, -1)
-                        if len(self._cos_sin_cache) >= 8:
-                            self._cos_sin_cache.pop(next(iter(self._cos_sin_cache)))
-                        self._cos_sin_cache[cache_key] = (cos, sin)
+                        if not compiling:
+                            if len(self._cos_sin_cache) >= 8:
+                                self._cos_sin_cache.pop(next(iter(self._cos_sin_cache)))
+                            self._cos_sin_cache[cache_key] = (cos, sin)
                     else:
                         cos, sin = cached
             

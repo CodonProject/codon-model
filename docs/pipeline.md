@@ -566,6 +566,13 @@ SFT 额外在每阶段 epoch 跑完时导出阶段权重。
    所以手工构造 payload 时要用全名；
 4. 最后恢复 optimizer / scheduler / runner 状态（旧版单优化器 checkpoint 的
    `optimizer`/`scheduler` 键也兼容）。
+5. checkpoint 的 payload 自带 `plan`（`step_mode`、`global_batch_tokens` 以及每个 stage 的
+   `seq_len`/`chunk_len`/`steps`）。续训时如果新 plan 与原 plan 不同（例如修改了
+   `--batch-tokens`、`--context` 或 `--step-mode`），会自动按已训练 token 数换算
+   `global_step`、stage 进度、epoch 与 scheduler 的 `last_epoch`，保持 token 进度和 LR 连续；
+   旧 checkpoint 没有 `plan` 时从 scheduler 的 `total_steps` 与 planner 预算族推断旧的
+   tokens/step，推断不唯一会抛出带解决方法的 `ValueError`。runner 的数据游标若与
+   `global_step` 明显不一致（例如中断启动留下的旧游标）会被丢弃，从当前 stage 数据重新开始。
 
 几处容易踩的点：
 
@@ -613,3 +620,216 @@ SFT 额外在每阶段 epoch 跑完时导出阶段权重。
 6. **`sharded_checkpoint=True` + 自动续训**：每个 rank 各写 `<ckpt>.rank{rank}.pt`，
    恢复要求 world size 一致；rank0 的 `engram` metadata 仍带全表，跨 world size
    恢复用它而不是分片文件。
+
+---
+
+## 图片训练管线 (Image Pipelines)
+
+`codon.pipeline.image` 提供三个基于 `ImageDataset` 的端到端训练任务：
+
+* **classification**：ResNet / ConvNeXt / MobileNetV3 / DINOv3ViT 图像分类；
+* **autoencoder**：MotifV1 图像自编码（重建 + 量化 + 可选感知 / GAN 损失）；
+* **diffusion**：DiT 图像扩散（pixel / latent，DDPM / flow matching，可选 REPA）。
+
+三者共享 `ImagePipelineBase`（模型 / EMA / 优化器与 scheduler / 梯度累积 / 检查点 /
+metrics 记录）和 `ImageConfig`（`OptimizerMixin + CompileMixin + CheckpointMixin`
++ 图片公共字段），训练循环沿用 `BasicPipeline` 的 `setup → train_step → autosave` 约定。
+
+### CLI
+
+```bash
+# 分类
+python start/image.py --task classification --data ./data/imagenet \
+    --backbone resnet --epochs 10 --batch-size 64
+
+# 自编码器（GAN 权重为 0 时退化为纯 VQ-AE）
+python start/image.py --task autoencoder --data ./data/images \
+    --epochs 10 --batch-size 32 --recon-weight 1 --quant-weight 1
+
+# 像素空间 flow matching
+python start/image.py --task diffusion --data ./data/images --mode pixel \
+    --diffusion-type flow --image-size 16 --dit-kwargs '{"hidden_size":256,"depth":6,"num_heads":8}'
+
+# latent DiT + REPA（冻结 MotifV1 自动编码器与 DINOv3 特征编码器）
+python start/image.py --task diffusion --data ./data/images --mode latent \
+    --diffusion-type ddpm --repa-weight 0.5 --repa-depth 4
+```
+
+### Python 示例
+
+```python
+from codon.data.image import ImageDataset
+from codon.pipeline.image import (
+    ImageClassificationConfig, ImageClassificationPipeline, ImageToTensor,
+)
+
+dataset = ImageDataset('./data/train', transforms=ImageToTensor(224, '-11'))
+config = ImageClassificationConfig(
+    backbone='convnext',
+    backbone_kwargs={'variant': 'tiny'},
+    num_classes=len(dataset.classes),
+    batch_size=32,
+    max_steps=1000,
+    ckpt_dir='./ckpt/cls',
+)
+pipeline = ImageClassificationPipeline(config)
+pipeline.train(dataset, num_epochs=10, use_amp=True)
+```
+
+### 配置要点
+
+| 任务 | 配置类 | 说明 |
+|------|--------|------|
+| 公共 | `ImageConfig` | `compiled`、优化器 / scheduler、`use_ema`、`ema_decay`、`batch_size`、`value_range`、`num_workers`、`ckpt_dir` |
+| 分类 | `ImageClassificationConfig` | `backbone`、`backbone_kwargs`、`num_classes`、`feature_dim`、`dropout` |
+| 自编码 | `ImageAutoencoderConfig` | `autoencoder_type`、`autoencoder_kwargs` / `model_kwargs`、`recon_loss`、`recon_weight`、`quant_weight`、`perceptual_weight`、`adv_weight` |
+| 扩散 | `ImageDiffusionConfig` | `mode` (`pixel` / `latent`)、`diffusion_type` (`ddpm` / `flow`)、`num_train_timesteps`、`dit_kwargs`、`repa_weight`、`repa_depth`、`eval_guidance_scale`、`eval_num_steps` |
+
+* `value_range` 支持 `'01'` 与 `'-11'`；扩散管线要求 `'-11'`，latent 模式下内部自动在
+  `[-1, 1]` 与 autoencoder 的输入范围 `[0, 1]` 之间转换。
+* `ImageDataset` 的 transform 用 `ImageToTensor(image_size, value_range)` 即可；
+  默认 `collate_image_items` 生成含 `image` / `label` 的 batch dataclass。
+* 扩散的 REPA 在 `repa_weight > 0` 时启用：对 `model.blocks[repa_depth - 1]` 输出
+  与冻结 DINOv3ViT 特征做负余弦对齐；`repa_encoder_kwargs` 透传给编码器构造。
+* `compiled` / `compile_mode` / `use_amp` / `grad_accum_steps` 与文本管线一致；
+  `ckpt_dir` 下自动保存 `last.pt` / `final.pt`，`resume_from` 或 `train()` 自动恢复。
+
+旧的 `codon.kit.train.vision.auto_vision_train` 已移除，请使用
+`ImageAutoencoderPipeline`（训练步 / 梯度累积 / 检查点 / EMA / 评估均已内置）。
+
+---
+
+## 音频训练管线 (Audio Pipelines)
+
+`codon.pipeline.audio` 提供三个基于 `codon.data.audio.AudioDataset` 的端到端训练任务：
+
+* **classification**：支持 `encoder='whisper_tiny'`（Whisper 编码器 + 均值池化）和
+  `encoder='ecapa_tdnn'`（ECAPA-TDNN 说话人嵌入网络）两种编码器；输入为 80-bin
+  log-mel，默认未加载远程权重，可通过 `pretrained=True`（或 CLI `--pretrained`）调用
+  `from_remote()`（ECAPA-TDNN 会加载 SpeechBrain `spkrec-ecapa-voxceleb` 权重并自动
+  remap key）；分类头支持 `linear`、`cosine`、`aam`（AAM-Softmax，可配 margin/scale）；
+* **autoencoder**：DAC 音频自编码器重建 + 量化损失（阶段一不做音频 GAN）；
+* **diffusion**：DiT 音频扩散，支持 `mode='waveform'` / `'latent'`（latent 模式用冻结的
+  DAC 编码），`diffusion_type='ddpm'` / `'flow'`，采样支持 CFG，可选 WhisperTiny REPA。
+
+三者共享 `TaskPipelineBase`（`codon.pipeline.common`，模型 / EMA / 优化器与 scheduler /
+梯度累积 / 检查点 / metrics 记录）和 `AudioPipelineBase`（audio collate / batch 归一化），
+训练循环沿用 `BasicPipeline` 的 `setup → train_step → autosave` 约定。
+
+### 数据与预处理
+
+`AudioDataset` 支持三种目录布局：类别文件夹（`root/<class>/*.wav`，自动生成 `classes`）、
+平铺目录（无标签）以及 CSV/TSV/JSONL manifest（含 `audio`/`path` 与可选 `label` 列）。
+常用组合：
+
+```python
+from codon.data.audio import AudioDataset, AudioToWaveform, WaveformToMel
+
+# 分类：波形定长 -> Whisper log-mel [80, max_frames]
+dataset = AudioDataset('./data/train', sample_rate=16000, transforms=[
+    AudioToWaveform(sample_rate=16000, duration=30.0),
+    WaveformToMel(num_mel_bins=80, sample_rate=16000, max_frames=3000),
+])
+
+# 自编码 / 扩散：只做定长波形（扩散 latent 模式在 pipeline 内调用 DAC）
+dataset = AudioDataset('./data/audio', sample_rate=44100, transforms=[
+    AudioToWaveform(sample_rate=44100, duration=1.0),
+])
+```
+
+`AudioToWaveform` 负责单声道/定长（短补零、长截断），`WaveformToMel` 懒加载 torchaudio
+的 MelSpectrogram 并输出 `log10(clamp(mel, min=1e-10))`，不足 `max_frames` 以 `-10` 补齐。
+`collate_audio_items` 会把 batch 整理为 `AudioItem(audio=[B,C,T], label=[B]|None, path=None)`。
+
+### CLI
+
+```bash
+# 分类（默认 16kHz / 30s / 80 mel；Whisper 默认未预训练）
+python start/audio.py --task classification --data ./data/speech --encoder whisper_tiny \
+    --epochs 10 --batch-size 32 --pretrained
+
+# ECAPA-TDNN 说话人分类（AAM-Softmax 头）
+python start/audio.py --task classification --data ./data/speech --encoder ecapa_tdnn \
+    --encoder-kwargs '{"channels":[256,256,256,256,768],"embedding_dim":192}' \
+    --classifier-head aam --aam-margin 0.2 --aam-scale 30 --epochs 10
+
+# DAC 自编码器
+python start/audio.py --task autoencoder --data ./data/audio \
+    --recon-loss l1 --recon-weight 1 --quant-weight 1 --epochs 10
+
+# 波形空间 flow matching
+python start/audio.py --task diffusion --data ./data/audio --mode waveform \
+    --diffusion-type flow --dit-kwargs '{"hidden_size":256,"depth":6,"num_heads":8}'
+
+# latent DiT + REPA（冻结 DAC 与 WhisperTiny，默认 44.1kHz / 1s）
+python start/audio.py --task diffusion --data ./data/audio --mode latent \
+    --diffusion-type ddpm --repa-weight 0.5 --repa-depth 4 \
+    --repa-encoder-kwargs '{"model_dim":384,"num_layers":4,"num_heads":6,"ffn_dim":1536}'
+```
+
+`--dit-kwargs` / `--encoder-kwargs` / `--model-kwargs` / `--autoencoder-kwargs` /
+`--repa-encoder-kwargs` 都接受 JSON dict；扩散任务加 `--sample-out out.wav` 可在训练结束后
+用 `pipeline.sample(...)` 生成样本并按 16-bit PCM 写盘（多样本自动加 `_0/_1/...` 后缀）。
+
+### Python 示例
+
+```python
+from codon.data.audio import AudioDataset, AudioToWaveform, WaveformToMel
+from codon.pipeline.audio import AudioClassificationConfig, AudioClassificationPipeline
+
+dataset = AudioDataset('./data/train', sample_rate=16000, transforms=[
+    AudioToWaveform(sample_rate=16000, duration=30.0),
+    WaveformToMel(num_mel_bins=80, sample_rate=16000, max_frames=3000),
+])
+config = AudioClassificationConfig(
+    encoder='whisper_tiny',
+    encoder_kwargs={'model_dim': 384, 'num_layers': 4, 'num_heads': 6,
+                    'ffn_dim': 1536, 'max_source_positions': 1500},
+    num_classes=len(dataset.classes),
+    batch_size=32,
+    max_steps=1000,
+    ckpt_dir='./ckpt/audio_cls',
+)
+pipeline = AudioClassificationPipeline(config)
+pipeline.train(dataset, num_epochs=10, use_amp=True)
+
+# ECAPA-TDNN 分类（小配置示例）
+ecapa_config = AudioClassificationConfig(
+    encoder='ecapa_tdnn',
+    encoder_kwargs={'in_channels': 80, 'channels': 256, 'embedding_dim': 192,
+                    'num_blocks': 3, 'res2_scale': 8},
+    num_classes=len(dataset.classes),
+    classifier_head='aam', aam_margin=0.2, aam_scale=30.0,
+    batch_size=32, ckpt_dir='./ckpt/audio_ecapa',
+)
+pipeline = AudioClassificationPipeline(ecapa_config)
+pipeline.train(dataset, num_epochs=10)
+```
+
+### 配置要点
+
+| 任务 | 配置类 | 说明 |
+|------|--------|------|
+| 公共 | `AudioConfig` | `compiled`、优化器 / scheduler、`grad_accum_steps`、`use_ema` / `ema_decay` / `eval_use_ema`、`sample_rate`、`duration`、`batch_size`、`num_workers`、`ckpt_dir` |
+| 分类 | `AudioClassificationConfig` | `encoder` (`whisper_tiny` / `ecapa_tdnn`)、`encoder_kwargs`、`num_classes`、`feature_dim`、`dropout`、`classifier_head` (`linear` / `cosine` / `aam`)、`aam_margin`、`aam_scale`、`pretrained`、`num_mel_bins`、`max_frames`、`n_fft`、`hop_length` |
+| 自编码 | `AudioAutoencoderConfig` | `autoencoder_type='dac'`、`model_kwargs`、`recon_loss` (`l1` / `l2` / `mse`)、`recon_weight`、`quant_weight` |
+| 扩散 | `AudioDiffusionConfig` | `mode` (`latent` / `waveform`)、`diffusion_type` (`ddpm` / `flow`)、`patch_size`、`num_classes`、`class_dropout_prob`、`autoencoder_type` / `autoencoder_kwargs`、`dit_kwargs`、`num_train_timesteps`、`beta_schedule`、`repa_weight`、`repa_depth`、`repa_encoder*`、`latent_scaling_factor`、`eval_guidance_scale` / `eval_num_steps` / `eval_num_samples` |
+
+* 默认采样率 / 时长：分类 `16kHz / 30s`，自编码与 latent 扩散 `44.1kHz / 1s`，波形扩散默认
+  `16kHz / 1s`（均可在配置或 CLI 中覆盖）；分类 `num_classes` 缺失时 CLI 会用
+  `dataset.classes` 数量自动填充。
+* 分类头：`linear` 为普通线性层；`cosine` 为无 margin 的缩放余弦头；`aam` 为
+  AAM-Softmax（训练时传入 labels 对目标类角度加 `aam_margin`，整体乘 `aam_scale`）。
+  `encoder='ecapa_tdnn'` 时 `encoder_kwargs` 透传给 `ECAPATDNN`（见
+  [ECAPA-TDNN](model/ecapa_tdnn.md)）；`pretrained=True` 使用
+  `ECAPATDNN.from_remote()` 下载并加载 SpeechBrain 权重。
+* `waveform` 扩散直接在 `[-1, 1]` 波形上工作；`latent` 扩散先用 `encode_latent` 编码为
+  `[B, latent_channels, T_latent]`（乘 `latent_scaling_factor`），采样后
+  `decode_latent` 再裁回训练时长，因此 DAC 的 `sample_rate` / `hop_length` / `latent_channels`
+  必须与配置一致。
+* REPA 在 `repa_weight > 0` 时启用：冻结 `WhisperTinyAudioEncoder` 对干净波形算 log-mel
+  特征，取 `DiT.forward(..., hidden_layer_indices=repa_depth)` 的中间层隐藏状态与目标
+  特征做负余弦对齐（特征长度不一致时线性插值到 DiT token 数）；`repa_encoder_kwargs`
+  透传给编码器构造，`repa_pretrained=True` 时额外加载远程权重。
+* `compiled` / `compile_mode` / `use_amp` / `grad_accum_steps` 与文本 / 图片管线一致；
+  `ckpt_dir` 下自动保存 `last.pt` / `final.pt`，`resume_from` 或 `train()` 自动恢复。

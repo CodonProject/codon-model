@@ -5,7 +5,7 @@ from .color import rgb_to_gray, rgb_to_lab
 from .nms import nms_2d_suppression, nms_2d_peaks
 from .math import angle_diff, solve_3x3, l2_hys_normalize
 
-from .attention import AttentionOutput, apply_attention
+from .attention import AttentionOutput, apply_attention, validate_chunk_attention_params
 from .value_residual import ValueResidualState
 from .scan import (
     linear_recurrence_scan,
@@ -86,6 +86,7 @@ __all__ = [
     # attention
     'AttentionOutput',
     'apply_attention',
+    'validate_chunk_attention_params',
     # value_residual
     'ValueResidualState',
     # scan

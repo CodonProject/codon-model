@@ -37,20 +37,51 @@ Codon also provides first-class support for:
 ```
 codon/
 ├── block/          # Neural network building blocks
-│   ├── attention.py     # MultiHeadAttention / MultiHeadFourier
-│   ├── transformer.py   # Transformer Dense & MoE Decoder
+│   ├── attention/       # MultiHeadAttention / KDA / GDN / legacy MHA
+│   ├── transformer/     # Transformer Dense & MoE Decoder, encoder, builders
 │   ├── stack.py         # Generic sequential layer stack
 │   ├── mlp.py           # MLP (with SwiGLU)
-│   ├── conv.py          # CausalConv1d, DepthwiseSeparableConv
-│   ├── embedding.py     # Sinusoidal / Rotary
+│   ├── conv/            # Convolution building blocks
+│   │   ├── block.py         # ConvBlock
+│   │   ├── causal.py        # CausalConv1d, calculate_causal_layer
+│   │   ├── depthwise.py     # DepthwiseSeparableConv
+│   │   ├── residual.py      # ResBasicBlock
+│   │   ├── se.py            # SEBlock (1D/2D/3D)
+│   │   └── seres2.py        # SERes2Block (SE-Res2Net, configurable dim)
+│   ├── pooling.py       # AttentiveStatisticsPooling
+│   ├── embedding.py     # Sinusoidal / Rotary / Timestep embeddings
 │   ├── moe.py           # Mixture of Experts
 │   ├── lora.py          # Low-Rank Adaptation (Linear / Conv / Embedding)
 │   ├── film.py          # Feature-wise Linear Modulation
 │   ├── fusion.py        # Multimodal fusion
-│   ├── codebook.py      # Lookup-free quantization
+│   ├── codebook/        # Quantization building blocks
+│   │   ├── lookup_free.py    # LookupFreeQuantization
+│   │   └── vector.py         # VectorQuantize
 │   ├── pixelshuffle.py  # PixelShuffle up/down-sampling
 │   ├── adanorm.py       # Condition-modulated normalization
+│   ├── diffusion/       # Diffusion conditioning / DiT blocks
+│   │   ├── conditioning.py   # ConditionEmbedder
+│   │   ├── dit.py            # DiTBlock / FinalLayer
+│   │   └── mmdit.py          # MMDiTBlock / MMDiTList
 │   └── norm.py          # RMSNorm / Zero-Centered RMSNorm
+├── impl/           # Reference model implementations (DAC, DiT, ResNet, ...)
+│   ├── dac.py           # DAC Audio Codec
+│   ├── dit.py           # Generic image / audio DiT
+│   ├── ecapa_tdnn.py    # ECAPA-TDNN speaker embedding / AAM-Softmax
+│   ├── resnet.py        # ResNet
+│   ├── convnext.py      # ConvNeXt
+│   ├── patch_disc.py    # PatchGAN discriminator
+│   ├── tcn.py           # TemporalConvNet
+│   ├── mobile_net.py    # MobileNetV3
+│   ├── dinov3_vit.py    # DINOv3 ViT
+│   └── whisper_tiny.py  # Whisper audio encoder
+├── loss/           # Loss functions and builders
+│   ├── base.py          # BasicLoss / LossOutput / registry
+│   ├── repa.py          # REPA representation-alignment loss
+│   ├── image.py         # ImageCombinedLoss
+│   ├── multi_label.py   # Multi-label losses
+│   ├── cross_entropy.py # Chunked / fused cross-entropy
+│   └── rl/              # DPO / GRPO
 ├── motif/          # Pre-built model families
 │   ├── motif_a1.py      # MotifA1 Causal Language Model
 │   ├── motif_v1.py      # MotifV1 Vision Autoencoder
@@ -61,13 +92,37 @@ codon/
 │   ├── fourier.py       # Causal Spectral Mixing
 │   ├── pixelshuffle.py  # Space-to-channel reversible transforms
 │   └── manifold/        # Riemannian manifold operators (vMF + Gravity)
-├── model/          # Additional model families
-│   ├── resnet.py        # ResNet implementations
-│   ├── tcn.py           # Temporal Convolutional Network
-│   └── patch_disc.py    # PatchGAN Discriminator
+├── model/          # Shared model infrastructure and type interfaces
+│   ├── cache.py         # ModelCache / KV caches
+│   ├── grammar.py       # JSON constrained decoding
+│   ├── sampler.py       # Token sampler
+│   └── types/           # Model base classes
+│       ├── language.py       # CausalLanguageModel / ModelMeta
+│       ├── autoencoder.py    # Autoencoder / AutoencoderOutput
+│       ├── audio.py          # AudioAutoencoder
+│       └── image.py          # ImageAutoencoder
 ├── kit/            # Training and deployment utilities
-│   └── train/           # Training loops and context scheduling
-├── pipeline/       # End-to-end training pipelines (pretrain / SFT / RL)
+│   └── train/           # Language sanity check / chat helpers
+├── pipeline/       # End-to-end training pipelines (pretrain / SFT / RL / image / audio)
+│   ├── common.py      # TaskPipelineBase / ModelEMA / WarmupCosineSchedule
+│   ├── audio/         # Audio pipelines (classification / autoencoder / diffusion)
+│   │   ├── common.py         # AudioPipelineBase / audio batching
+│   │   ├── config.py         # Audio task configs
+│   │   ├── classification.py # WhisperTiny / ECAPA-TDNN classifier pipeline
+│   │   ├── autoencoder.py    # DAC audio autoencoder pipeline
+│   │   └── diffusion.py      # DiT audio diffusion pipeline (+ REPA)
+│   └── image/           # Image pipelines (classification / autoencoder / diffusion)
+│       ├── common.py         # ImagePipelineBase / EMA
+│       ├── config.py         # Image task configs
+│       ├── classification.py # Vision backbone + classifier pipeline
+│       ├── autoencoder.py    # MotifV1 VQ-AE / GAN pipeline
+│       └── diffusion.py      # DiT diffusion pipeline
+├── sampler/        # Diffusion / flow-matching samplers
+│   ├── base.py          # DiffusionSchedule / beta schedule helpers
+│   ├── ddpm.py          # DDPMSampler
+│   ├── ddim.py          # DDIMSampler
+│   ├── flow.py          # FlowMatchingSampler
+│   └── cfg.py           # classifier_free_guidance
 └── utils/          # Infrastructure and experimental helpers
     ├── tokens.py        # PackedTokenizer for text packing
     ├── seed.py          # Random seed management
@@ -97,9 +152,10 @@ codon/
   - [Stack](block/stack.md) - Generic sequential layer stack with heterogeneous layers, KV caches and stateful residuals
   - [Engram](block/engram.md) - Conditional memory via N-gram lookup: tokenizer compression, gated depthwise conv, sharded tables, host offload, streaming decode
   - [MLP](block/mlp.md) - MLP and SwiGLU
-  - [Convolution](block/conv.md) - CausalConv1d, ConvBlock, DepthwiseSeparableConv
+  - [Convolution](block/conv.md) - CausalConv1d, ConvBlock, DepthwiseSeparableConv, SEBlock, SERes2Block
+  - [Pooling](block/pooling.md) - AttentiveStatisticsPooling (mean/std attention pooling for ECAPA-TDNN)
   - [Pixel Shuffle](block/pixelshuffle.md) - PixelShuffleUpSample / UnPixelShuffleDownSample
-  - [Embedding](block/embedding.md) - SinusoidalEmbedding / RotaryEmbedding
+  - [Embedding](block/embedding.md) - SinusoidalEmbedding / RotaryEmbedding / Timestep embeddings
   - [Normalization](block/norm.md) - RMSNorm / ZCRMSNorm
   - [Adaptive Norm](block/adanorm.md) - AdaLayerNorm
   - [MoE](block/moe.md) - Mixture of Experts
@@ -107,7 +163,8 @@ codon/
   - [LoRA](block/lora.md) - LinearLoRA / ConvLoRA / EmbeddingLoRA
   - [FiLM](block/film.md) - Feature-wise Linear Modulation
   - [Fusion](block/fusion.md) - Multimodal fusion
-  - [Codebook](block/codebook.md) - LookupFreeQuantization
+  - [Codebook](block/codebook.md) - LookupFreeQuantization / VectorQuantize
+  - [Diffusion](block/diffusion.md) - ConditionEmbedder / DiTBlock / FinalLayer / MMDiT
 
 - [QAT / INT8](qat/)
   - [INT8 Quantization](qat/int8.md) - W8A8 Triton kernels, fused quantize/dequantize, `Int8Linear`, QAT policies
@@ -141,9 +198,13 @@ codon/
   - [Evaluation](utils/eval.md) - ConfusionMap / TSNEMap / RSAMap / GradCAM
 
 - [Model Zoo](model/)
+  - [Autoencoder](model/autoencoder.md) - Audio / Image autoencoder base classes (Autoencoder / AudioAutoencoder / ImageAutoencoder)
   - [ResNet](model/resnet.md)
   - [TCN](model/tcn.md)
   - [Patch Discriminator](model/patch_disc.md) - PatchGAN Discriminator
+  - [DiT](model/dit.md) - Image / audio Diffusion Transformer
+  - [ECAPA-TDNN](model/ecapa_tdnn.md) - Speaker embedding model, AAM-Softmax, SpeechBrain checkpoint loading
+  - [Sampler](model/sampler.md) - DDPM / DDIM / Flow Matching / CFG
 
 - [Training Kit](kit/)
   - [Language Training](kit/language.md)
@@ -151,6 +212,8 @@ codon/
 
 - [Training Pipelines](pipeline.md)
   - [Pretrain / SFT](pipeline.md) - Multimodal (image / audio) batches, placeholder params, LoRA & compile notes
+  - [Image pipelines](pipeline.md#图片训练管线-image-pipelines) - Classification / MotifV1 autoencoder / DiT diffusion (+ REPA)
+  - [Audio pipelines](pipeline.md#音频训练管线-audio-pipelines) - WhisperTiny / ECAPA-TDNN classification, DAC autoencoder, DiT audio diffusion (+ REPA)
   - [Training step speedups](pipeline.md#训练步加速) - Fused AdamW and `compile_step` (fwd+loss+bwd only)
   - [Deep-stack training profile](pipeline.md#深栈训练步先看是不是-dispatch-受限) - Launch-bound analysis, `compile_mode`, per-module fwd+bwd split
 

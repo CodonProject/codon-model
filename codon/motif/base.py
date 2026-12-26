@@ -1,43 +1,85 @@
 from codon import *
+from codon.model.types.autoencoder import AutoencoderOutput
+from codon.model.types.image import ImageAutoencoder
 import json
 
 
 @dataclass
-class AutoVisionEncoderOutput:
+class AutoVisionEncoderOutput(AutoencoderOutput):
     '''
     Output of autoencoder vision model encoder.
 
+    Inherits ``AutoencoderOutput`` (``reconstruction``, ``latent``, ``codes``,
+    ``hidden_states``, ``losses``, ``aux``) and keeps the legacy Motif field
+    names as synced aliases:
+
+        latent <-> z_q, codes <-> indices,
+        losses['quant'] <-> loss, aux['grid_shape'] <-> grid_shape
+
     Attributes:
-        z_q (torch.Tensor): Quantized latent tensor.
-        loss (torch.Tensor): Quantization loss.
-        indices (torch.Tensor): Quantized indices.
-        grid_shape (tuple): Grid shape as (num_patches_h, num_patches_w).
-        entropy (torch.Tensor): Average bit-wise entropy from codebook.
-        perplexity (torch.Tensor): Perplexity calculated as 2^entropy.
-        hidden_states (torch.Tensor): Hidden states before quantization.
+        z_q (torch.Tensor, optional): Quantized latent tensor (alias of ``latent``).
+        loss (torch.Tensor, optional): Quantization loss (aliased at ``losses['quant']``).
+        indices (torch.Tensor, optional): Quantized indices (alias of ``codes``).
+        grid_shape (tuple, optional): Grid shape as (num_patches_h, num_patches_w)
+            (aliased at ``aux['grid_shape']``).
+        entropy (torch.Tensor, optional): Average bit-wise entropy from codebook.
+        perplexity (torch.Tensor, optional): Perplexity calculated as 2^entropy.
     '''
-    z_q: torch.Tensor
-    loss: torch.Tensor = None
-    indices: torch.Tensor = None
-    grid_shape: tuple = None
-    entropy: torch.Tensor = None
-    perplexity: torch.Tensor = None
-    hidden_states: torch.Tensor = None
+    z_q: Optional[torch.Tensor] = None
+    loss: Optional[torch.Tensor] = None
+    indices: Optional[torch.Tensor] = None
+    grid_shape: Optional[tuple] = None
+    entropy: Optional[torch.Tensor] = None
+    perplexity: Optional[torch.Tensor] = None
+
+    def __post_init__(self) -> None:
+        if self.latent is None:
+            self.latent = self.z_q
+        if self.z_q is None:
+            self.z_q = self.latent
+        if self.codes is None:
+            self.codes = self.indices
+        if self.indices is None:
+            self.indices = self.codes
+        if self.loss is not None:
+            self.losses.setdefault('quant', self.loss)
+        elif 'quant' in self.losses:
+            self.loss = self.losses['quant']
+        if self.grid_shape is not None:
+            self.aux.setdefault('grid_shape', self.grid_shape)
+        elif 'grid_shape' in self.aux:
+            self.grid_shape = self.aux['grid_shape']
 
 
 @dataclass
-class AutoVisionDecoderOutput:
+class AutoVisionDecoderOutput(AutoencoderOutput):
     '''
     Output of autoencoder vision model decoder.
 
+    Inherits ``AutoencoderOutput`` (``reconstruction``, ``latent``, ``codes``,
+    ``hidden_states``, ``losses``, ``aux``) and keeps the legacy Motif field
+    names as synced aliases:
+
+        reconstruction <-> reconstructed, aux['grid_shape'] <-> grid_shape
+
     Attributes:
-        reconstructed (torch.Tensor): Reconstructed output tensor.
-        grid_shape (tuple): Grid shape as (num_patches_h, num_patches_w).
-        hidden_states (torch.Tensor): Hidden states after attention.
+        reconstructed (torch.Tensor, optional): Reconstructed output tensor (alias
+            of ``reconstruction``).
+        grid_shape (tuple, optional): Grid shape as (num_patches_h, num_patches_w)
+            (aliased at ``aux['grid_shape']``).
     '''
-    reconstructed: torch.Tensor
-    grid_shape: tuple = None
-    hidden_states: torch.Tensor = None
+    reconstructed: Optional[torch.Tensor] = None
+    grid_shape: Optional[tuple] = None
+
+    def __post_init__(self) -> None:
+        if self.reconstruction is None:
+            self.reconstruction = self.reconstructed
+        if self.reconstructed is None:
+            self.reconstructed = self.reconstruction
+        if self.grid_shape is not None:
+            self.aux.setdefault('grid_shape', self.grid_shape)
+        elif 'grid_shape' in self.aux:
+            self.grid_shape = self.aux['grid_shape']
 
 
 class KVCache:
@@ -66,12 +108,20 @@ class KVCache:
 
 
 
-class AutoencoderVisionModel(BasicModel):
+class AutoencoderVisionModel(ImageAutoencoder):
     '''
-    Base class for autoencoder vision models with encoding/decoding capabilities.
+    Base class for Motif autoencoder vision models with encoding/decoding capabilities.
+
+    Inherits ``ImageAutoencoder`` (and therefore ``Autoencoder``). Subclasses
+    implement the ``_encode`` / ``_decode`` hook protocol; ``encode`` returns an
+    ``AutoVisionEncoderOutput`` and ``decode`` returns an ``AutoVisionDecoderOutput``
+    (both inherit ``AutoencoderOutput``). A full-image ``forward`` is optional:
+    the inherited ``Autoencoder.forward`` raises ``NotImplementedError`` unless
+    the subclass overrides it.
 
     Attributes:
         gradient_checkpointing (bool): Whether gradient checkpointing is enabled.
+        codebook_size (int): Codebook size (0 when the model is not quantized).
     '''
     def __init__(self):
         super().__init__()
@@ -94,35 +144,113 @@ class AutoencoderVisionModel(BasicModel):
         psnr = 10 * torch.log10(max_value ** 2 / mse)
         return psnr
 
-    def encode(self, x: torch.Tensor) -> AutoVisionEncoderOutput:
+    def encode(self, x: torch.Tensor, **kwargs) -> AutoVisionEncoderOutput:
         '''
         Encode an image to latent representation.
 
         Args:
             x (torch.Tensor): Input image tensor with shape [batch, channels, height, width].
+            **kwargs: Forwarded to ``_encode``.
 
         Returns:
             AutoVisionEncoderOutput: Output containing latent representation and grid_shape.
         '''
-        return self._encode(x)
+        return self._encode(x, **kwargs)
 
-    def decode(self, encoder_output: AutoVisionEncoderOutput) -> AutoVisionDecoderOutput:
+    def decode(
+        self,
+        encoder_output: AutoVisionEncoderOutput,
+        **kwargs,
+    ) -> AutoVisionDecoderOutput:
         '''
         Decode a latent representation to an image.
 
         Args:
             encoder_output (AutoVisionEncoderOutput): Output from encode method containing
                                                       latent representation and grid_shape.
+            **kwargs: Forwarded to ``_decode``.
 
         Returns:
             AutoVisionDecoderOutput: Output containing reconstructed image and grid_shape.
         '''
-        return self._decode(encoder_output)
+        return self._decode(encoder_output, **kwargs)
 
-    def _encode(self, x: torch.Tensor) -> AutoVisionEncoderOutput:
+    def encode_latent(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
+        '''
+        Encode an image to a dense latent tensor laid out in convolutions-first order.
+
+        Args:
+            x (torch.Tensor): Input image tensor with shape [batch, channels, height, width].
+            **kwargs: Forwarded to ``encode``.
+
+        Returns:
+            torch.Tensor: Dense latent tensor with shape [batch, latent_channels, grid_h, grid_w].
+                ``decode_latent`` accepts this layout directly.
+        '''
+        output = self.encode(x, **kwargs)
+        latent = output.latent
+        if latent is None:
+            raise ValueError(f'{type(self).__name__}.encode returned an output without a latent tensor')
+        grid_shape = output.grid_shape
+        if grid_shape is None:
+            grid_shape = output.aux.get('grid_shape')
+        if grid_shape is None:
+            raise ValueError(f'{type(self).__name__}.encode returned an output without grid_shape')
+        grid_h, grid_w = int(grid_shape[0]), int(grid_shape[1])
+        patches_per_batch = grid_h * grid_w
+        if latent.shape[0] % patches_per_batch != 0:
+            raise ValueError(
+                f'latent batch size {latent.shape[0]} is not divisible by patches per image {patches_per_batch}'
+            )
+        batch_size = latent.shape[0] // patches_per_batch
+        latent_channels = int(getattr(self, 'latent_channels', latent.shape[-1]))
+        if latent.shape[-1] != latent_channels:
+            raise ValueError(
+                f'latent last dimension {latent.shape[-1]} does not match latent_channels {latent_channels}'
+            )
+        return (
+            latent.reshape(batch_size, grid_h, grid_w, latent_channels)
+            .permute(0, 3, 1, 2)
+            .contiguous()
+        )
+
+    def decode_latent(self, latent: torch.Tensor, **kwargs) -> torch.Tensor:
+        '''
+        Decode a dense latent tensor into an image using the patch decoder and stitching.
+
+        Args:
+            latent (torch.Tensor): Dense latent tensor with shape [batch, latent_channels, grid_h, grid_w].
+            **kwargs: Forwarded to ``decode``.
+
+        Returns:
+            torch.Tensor: Reconstructed image (patches stitched back to a full image when
+                the model provides ``_reconstruct_image``).
+        '''
+        if latent.ndim != 4:
+            raise ValueError(f'Expected a 4D latent tensor [B, C, H, W], got shape {tuple(latent.shape)}')
+        batch_size, latent_channels, grid_h, grid_w = latent.shape
+        grid_shape = (grid_h, grid_w)
+        flat = latent.permute(0, 2, 3, 1).reshape(-1, latent_channels)
+        encoder_output = AutoVisionEncoderOutput(
+            z_q=flat,
+            latent=flat,
+            grid_shape=grid_shape,
+        )
+        decoder_output = self.decode(encoder_output, **kwargs)
+        patches = decoder_output.reconstructed
+        if patches is None:
+            patches = decoder_output.reconstruction
+        if patches is None:
+            raise ValueError(f'{type(self).__name__}.decode returned an output without reconstructed patches')
+        reconstruct = getattr(self, '_reconstruct_image', None)
+        if callable(reconstruct):
+            return reconstruct(patches, grid_shape)
+        return patches
+
+    def _encode(self, x: torch.Tensor, **kwargs) -> AutoVisionEncoderOutput:
         raise NotImplementedError('Subclasses must implement _encode method')
 
-    def _decode(self, encoder_output: AutoVisionEncoderOutput) -> AutoVisionDecoderOutput:
+    def _decode(self, encoder_output: AutoVisionEncoderOutput, **kwargs) -> AutoVisionDecoderOutput:
         raise NotImplementedError('Subclasses must implement _decode method')
 
 

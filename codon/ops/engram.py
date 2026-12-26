@@ -97,12 +97,16 @@ def _size_tensor(table_sizes: Tuple[int, ...], device: torch.device) -> torch.Te
     come from the config), so cache one copy per (sizes, device).
     '''
     key = (tuple(table_sizes), str(device))
-    tensor = _TABLE_SIZE_CACHE.get(key)
+    # Do not cache under torch.compile: with CUDA-graph capture the cached tensor
+    # becomes a graph output that is overwritten at the next replay.
+    compiling = torch.compiler.is_compiling()
+    tensor = None if compiling else _TABLE_SIZE_CACHE.get(key)
     if tensor is None:
-        if len(_TABLE_SIZE_CACHE) >= 8:
-            _TABLE_SIZE_CACHE.pop(next(iter(_TABLE_SIZE_CACHE)))
         tensor = torch.as_tensor(table_sizes, dtype=torch.long, device=device).view(1, 1, -1)
-        _TABLE_SIZE_CACHE[key] = tensor
+        if not compiling:
+            if len(_TABLE_SIZE_CACHE) >= 8:
+                _TABLE_SIZE_CACHE.pop(next(iter(_TABLE_SIZE_CACHE)))
+            _TABLE_SIZE_CACHE[key] = tensor
     return tensor
 
 

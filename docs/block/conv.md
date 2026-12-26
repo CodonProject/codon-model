@@ -2,7 +2,7 @@
 
 ## Overview
 
-The convolution module provides various convolutional building blocks for deep learning, including causal convolutions, residual blocks, and depthwise separable convolutions.
+The convolution module provides various convolutional building blocks for deep learning, including causal convolutions, residual blocks, depthwise separable convolutions, squeeze-and-excitation blocks, and SE-Res2Net blocks.
 
 ## Functions
 
@@ -166,7 +166,8 @@ ConvBlock(
     activation: str = 'relu',
     dropout: float = 0.0,
     pre_norm: bool = False,
-    leaky_relu: float = 0.1
+    leaky_relu: float = 0.1,
+    act_before_norm: bool = False
 )
 ```
 
@@ -188,6 +189,7 @@ ConvBlock(
 | dropout | float | 0.0 | Dropout probability |
 | pre_norm | bool | False | Whether to use Pre-Norm structure |
 | leaky_relu | float | 0.1 | Negative slope for LeakyReLU |
+| act_before_norm | bool | False | With `pre_norm=False`, apply activation before normalization (TDNN / SpeechBrain style) instead of the default norm-then-activation order |
 
 #### forward()
 
@@ -331,6 +333,69 @@ block = ResBasicBlock(
 x = torch.randn(2, 64, 32, 32)
 output = block(x)
 print(f"Output shape: {output.shape}")  # [2, 128, 16, 16]
+```
+
+---
+
+### SEBlock
+
+Squeeze-and-Excitation block for 1D, 2D and 3D feature maps.
+
+```python
+SEBlock(channels: int, reduction: int = 16, dim: int = 2, bias: bool = False)
+```
+
+The squeeze step pools each channel with `AdaptiveAvgPool{1,2,3}d(1)`. For
+`dim=1`, passing `lengths=[B]` to `forward` uses a masked mean over valid
+frames instead, which is required by streaming audio / speaker models
+(e.g. ECAPA-TDNN). The excitation is a two-layer bottleneck
+`Linear(C, C // reduction) -> ReLU -> Linear(C // reduction, C) -> Sigmoid`.
+`bias` controls the bias terms of the two linear layers (`SERes2Block` enables
+them to match the SpeechBrain ECAPA-TDNN parameterization).
+
+```python
+import torch
+from codon.block import SEBlock
+
+se = SEBlock(channels=64, reduction=8, dim=1)
+x = torch.randn(2, 64, 120)
+y = se(x)                          # [2, 64, 120]
+y_masked = se(x, lengths=torch.tensor([120, 80]))
+```
+
+---
+
+### SERes2Block
+
+Squeeze-and-Excitation Res2Net block, configurable for 1D/2D/3D inputs.
+It is the core block of speech models such as ECAPA-TDNN.
+
+```python
+SERes2Block(
+    in_channels: int,
+    out_channels: Optional[int] = None,
+    kernel_size: int = 3,
+    dilation: int = 1,
+    scale: int = 8,
+    se_reduction: int = 16,
+    dim: int = 1,
+    norm: str = 'batch',
+    activation: str = 'relu',
+    dropout: float = 0.0,
+)
+```
+
+The channels are split into `scale` groups processed by a hierarchical
+Res2Net branch stack, fused by a pointwise TDNN (`ConvBlock`) and recalibrated
+by [SEBlock](#seblock). A pointwise shortcut is added when
+`in_channels != out_channels`. `SERes2NetBlock` is an alias for
+`SERes2Block`. `out_channels` must be divisible by `scale`.
+
+```python
+from codon.block import SERes2Block
+
+block = SERes2Block(64, 64, kernel_size=3, dilation=2, scale=4, dim=1)
+assert block(torch.randn(2, 64, 120)).shape == (2, 64, 120)
 ```
 
 ---

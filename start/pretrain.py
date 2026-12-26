@@ -83,6 +83,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--epochs', type=int, default=1, help='number of epochs')
     parser.add_argument('--steps', type=int, default=None,
                         help='stop after N optimization steps per epoch (default: full plan)')
+    parser.add_argument('--step-mode', default='overfit',
+                        choices=('min', 'recommended', 'overfit'),
+                        help='training budget strategy: min=20, recommended=80, '
+                             'overfit=200 tokens per active parameter '
+                             '(default: overfit)')
     parser.add_argument('--lr', type=float, default=3e-4, help='peak learning rate')
     parser.add_argument('--weight-decay', type=float, default=0.1)
     parser.add_argument('--grad-accum', type=int, default=1,
@@ -93,21 +98,24 @@ def parse_args() -> argparse.Namespace:
                         help='save last.pt every N steps; final.pt is written at the end')
     parser.add_argument('--compile', action='store_true',
                         help='torch.compile the model forward (off by default for portability)')
-    parser.add_argument('--compile-step', action='store_true',
-                        help='torch.compile forward + loss + backward as one graph')
-    parser.add_argument('--compile-mode', default='default',
+    parser.add_argument('--compile-step', action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help='torch.compile forward + loss + backward as one graph '
+                             '(default: on for CUDA, off for CPU)')
+    parser.add_argument('--compile-mode', default='reduce-overhead',
                         choices=('default', 'reduce-overhead', 'max-autotune', 'auto'),
-                        help='torch.compile mode (default: default)')
+                        help='torch.compile mode (default: reduce-overhead, uses CUDA graphs '
+                             'with --compile-step)')
     parser.add_argument('--fused-ce', dest='fused_linear_ce',
                         action='store_true', default=None,
                         help='force fused linear cross-entropy (default: auto on CUDA)')
     parser.add_argument('--no-fused-ce', dest='fused_linear_ce',
                         action='store_false',
                         help='disable fused linear cross-entropy')
-    parser.add_argument('--ce-chunk', type=int, default=512, metavar='TOKENS',
-                        help='fused-CE backward recompute chunk in tokens (default 512). '
-                             'With the Triton fused path 512 measured faster than 2048 on an '
-                             '8 GB GPU; with --no-fused-ce larger chunks (e.g. 2048) are faster. '
+    parser.add_argument('--ce-chunk', type=int, default=2048, metavar='TOKENS',
+                        help='fused-CE backward recompute chunk in tokens (default 2048). '
+                             '2048 measured slightly faster than 512 in both compiled and eager '
+                             'training; with --no-fused-ce larger chunks are also faster. '
                              '0 = auto')
     parser.add_argument('--gradient-checkpointing', dest='gradient_checkpointing',
                         action='store_true', default=None,
@@ -126,6 +134,8 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if args.compile_step is None:
+        args.compile_step = str(args.device).startswith('cuda')
 
     tokenizer_path = Path(args.tokenizer).expanduser().resolve()
     if not tokenizer_path.is_file():
@@ -182,6 +192,7 @@ def main() -> None:
         joint_optimizer=True,
         target_context=args.context,
         progressive_context=False,
+        step_mode=args.step_mode,
         global_batch_tokens=args.batch_tokens,
         learning_rate=args.lr,
         weight_decay=args.weight_decay,
@@ -197,7 +208,9 @@ def main() -> None:
                                 device=args.device, seed=args.seed)
     print(f'[train] device={pipeline.device} context={args.context} '
           f'batch_tokens={args.batch_tokens} epochs={args.epochs} '
-          f'steps/epoch={args.steps or "full plan"} amp={not args.no_amp}')
+          f'steps/epoch={args.steps or "full plan"} step_mode={args.step_mode} '
+          f'amp={not args.no_amp} compile_step={args.compile_step} '
+          f'compile_mode={args.compile_mode if args.compile_step else "off"}')
     if args.grad_accum > 1:
         print(f'[train] grad_accum={args.grad_accum}: one optimizer step splits '
               f'the global_batch_tokens batch into at most {args.grad_accum} '

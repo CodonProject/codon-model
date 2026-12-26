@@ -1,4 +1,5 @@
 '''Build a small decoder-only language model (~50M parameters with Engram).'''
+import re
 import sys
 from pathlib import Path
 
@@ -36,8 +37,80 @@ def checkpoint_uses_legacy_qkv(path) -> bool:
     return has_legacy and not has_fused
 
 
+def _remap_engram_layers(state_dict, model):
+    '''Move a single Engram module from an old Stack index to the model's index.'''
+    state = dict(state_dict)
+    new_indices = [
+        index for index, layer in enumerate(model.decoder.layers)
+        if isinstance(layer, Engram)
+    ]
+    if len(new_indices) != 1:
+        return state
+    pattern = re.compile(r'^decoder\.layers\.(\d+)\.tables$')
+    old_indices = sorted({
+        int(match.group(1)) for key in state
+        if (match := pattern.match(key)) is not None
+    })
+    if len(old_indices) != 1 or old_indices[0] == new_indices[0]:
+        return state
+    old_index, new_index = old_indices[0], new_indices[0]
+    total = len(model.decoder.layers)
+    if old_index >= total or new_index >= total:
+        return state
+
+    def semantics(engram_index):
+        order, decoder_index = [], 0
+        for index in range(total):
+            if index == engram_index:
+                order.append(('engram',))
+            else:
+                order.append(('decoder', decoder_index))
+                decoder_index += 1
+        return order
+
+    old_order, new_order = semantics(old_index), semantics(new_index)
+    mapping = {
+        old: new_order.index(old_semantics)
+        for old, old_semantics in enumerate(old_order)
+    }
+    remapped = {}
+    layer_pattern = re.compile(r'^decoder\.layers\.(\d+)\.(.*)$')
+    for key, value in state.items():
+        match = layer_pattern.match(key)
+        if match is not None:
+            old = int(match.group(1))
+            if old in mapping:
+                key = f'decoder.layers.{mapping[old]}.{match.group(2)}'
+        remapped[key] = value
+    return remapped
+
+
+def _fuse_legacy_qkv(state_dict):
+    '''Concatenate legacy q/k/v projections into a fused qkv_proj state dict.'''
+    state = dict(state_dict)
+    for part in ('weight', 'bias'):
+        pattern = re.compile(rf'^(.*\.attn\.)q_proj\.{part}$')
+        prefixes = sorted({
+            match.group(1) for key in state
+            if (match := pattern.match(key)) is not None
+        })
+        for prefix in prefixes:
+            q = state[f'{prefix}q_proj.{part}']
+            k = state.get(f'{prefix}k_proj.{part}')
+            v = state.get(f'{prefix}v_proj.{part}')
+            if k is None or v is None:
+                continue
+            target = f'{prefix}qkv_proj.{part}'
+            if target not in state:
+                state[target] = torch.cat([q, k, v], dim=0)
+            del state[f'{prefix}q_proj.{part}']
+            del state[f'{prefix}k_proj.{part}']
+            del state[f'{prefix}v_proj.{part}']
+    return state
+
+
 class ChipLM(CausalLanguageModel):
-    '''Decoder-only LM with tied embeddings and an Engram memory at layer 2.'''
+    '''Decoder-only LM with tied embeddings.'''
 
     def __init__(
         self,
@@ -53,7 +126,7 @@ class ChipLM(CausalLanguageModel):
         # Engram geometry: 16 hash tables (orders 2/3 x 8 heads) x 64 dims.
         # table_size=5851 (prime) brings the full model to 49,998,977 params,
         # i.e. 50.00M rounded, while staying just under the 50M budget.
-        engram_layers: tuple = (2,),
+        engram_layers: tuple = (0,),
         engram_ngram_orders: tuple = (2, 3),
         engram_num_heads: int = 8,
         engram_head_dim: int = 64,
@@ -100,42 +173,10 @@ class ChipLM(CausalLanguageModel):
         self.tie_weights('token_emb', 'lm_head').init_weights()
 
     def load_state_dict(self, state_dict, *args, **kwargs):
-        '''Load fused-QKV weights, migrating legacy q/k/v checkpoints in memory.'''
+        state_dict = _remap_engram_layers(state_dict, self)
         if self.fuse_qkv:
-            state_dict = self._migrate_legacy_qkv(state_dict)
+            state_dict = _fuse_legacy_qkv(state_dict)
         return super().load_state_dict(state_dict, *args, **kwargs)
-
-    def _migrate_legacy_qkv(self, state_dict):
-        '''Convert ``attn.{q,k,v}_proj`` weights to one ``attn.qkv_proj`` weight.
-
-        Checkpoints written before QKV fusion store three projections.  Accept
-        them (also under ``_orig_mod.``) so existing pretrain/SFT checkpoints
-        can be resumed with the fused model; the caller's dict is not mutated.
-        '''
-        suffixes = [f'attn.{kind}_proj.{part}' for kind in 'qkv'
-                    for part in ('weight', 'bias')]
-        prefixes = {}
-        for key in state_dict:
-            for suffix in suffixes:
-                if key.endswith(suffix):
-                    prefix = key[:-len(suffix)]
-                    kind, part = suffix.split('.')[1].split('_')[0], suffix.rsplit('.', 1)[1]
-                    prefixes.setdefault(prefix, {})[(kind, part)] = key
-                    break
-        if not prefixes:
-            return state_dict
-        migrated = dict(state_dict)
-        for prefix, entries in prefixes.items():
-            if any(f'{prefix}attn.qkv_proj.{part}' in state_dict
-                   for part in ('weight', 'bias')):
-                continue
-            for part in ('weight', 'bias'):
-                keys = [entries.get((kind, part)) for kind in 'qkv']
-                if any(k is None for k in keys):
-                    continue
-                values = [migrated.pop(k) for k in keys]
-                migrated[f'{prefix}attn.qkv_proj.{part}'] = torch.cat(values, dim=0)
-        return migrated
 
     @property
     def proj_out(self) -> nn.Linear:

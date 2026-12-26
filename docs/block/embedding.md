@@ -24,6 +24,75 @@ def forward(self, x: torch.Tensor, positions: torch.Tensor = None, start_pos: in
 
 ---
 
+### TimestepEmbedding (Base Class)
+
+Base class for timestep embeddings. Subclasses implement `get_embedding(timesteps)`;
+`forward(x, timesteps)` returns `x + embedding`.
+
+```python
+class TimestepEmbedding(BasicEmbedding):
+    def get_embedding(self, timesteps: Union[torch.Tensor, int]) -> torch.Tensor
+```
+
+---
+
+### TimestepSinusoidalEmbedding
+
+Sinusoidal timestep encoding (`[B, dim]` sin/cos features).
+
+```python
+TimestepSinusoidalEmbedding(model_dim: int, max_period: int = 10000)
+```
+
+**Input:** scalar/int or `[B]` timesteps. **Output:** `[B, model_dim]`.
+
+---
+
+### TimestepMLPEmbedding
+
+Sinusoidal timestep encoding followed by an MLP. Used by DiT for discrete diffusion
+steps and continuous flow times.
+
+```python
+class TimestepMLPEmbedding(TimestepEmbedding):
+    def __init__(
+        self,
+        model_dim: int,
+        embed_dim: int = 512,
+        max_period: int = 10000,
+        time_scale: float = 1.0,
+        act_layer: str = 'silu',
+    )
+    def get_embedding(
+        self,
+        timesteps: Union[torch.Tensor, int],
+        batch_size: int = None,
+    ) -> torch.Tensor
+    def forward(self, x: torch.Tensor, timesteps: Union[torch.Tensor, int], *args, **kwargs) -> torch.Tensor
+```
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| model_dim | int | - | Output embedding dimension |
+| embed_dim | int | 512 | Sinusoidal encoding dimension fed to the MLP |
+| max_period | int | 10000 | Max period of the sinusoidal frequencies |
+| time_scale | float | 1.0 | Timesteps are multiplied by this before encoding (e.g. 1000 for flow time in `[0, 1]`) |
+| act_layer | str | 'silu' | Activation inside the MLP |
+
+`get_embedding` accepts a scalar or `[B]` timesteps and returns `[B, model_dim]`; an
+optional `batch_size` expands a scalar timestep. `forward(x, timesteps)` adds the
+embedding to `x`, following the `TimestepEmbedding` interface.
+
+```python
+import torch
+from codon.block import TimestepMLPEmbedding
+
+time_embed = TimestepMLPEmbedding(model_dim=128, embed_dim=64, time_scale=1000)
+t_emb = time_embed.get_embedding(torch.rand(4))  # [4, 128]
+```
+
+---
+
 ### SinusoidalEmbedding
 
 Sinusoidal absolute positional encoding.

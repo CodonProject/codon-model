@@ -22,7 +22,7 @@ class _CharTokenizer:
 
 
 def _small_chip_lm(**kwargs):
-    return ChipLM(
+    defaults = dict(
         vocab_size=256,
         model_dim=64,
         num_layers=2,
@@ -34,8 +34,9 @@ def _small_chip_lm(**kwargs):
         engram_num_heads=2,
         engram_head_dim=16,
         engram_table_size=53,
-        **kwargs,
     )
+    defaults.update(kwargs)
+    return ChipLM(**defaults)
 
 
 def test_chip_lm_supports_fused_linear_ce_contract():
@@ -148,3 +149,36 @@ def test_legacy_qkv_checkpoint_detection(tmp_path):
     plain = {'decoder.layers.0.attn.q_proj.weight': torch.zeros(2, 2)}
     torch.save(plain, path)
     assert checkpoint_uses_legacy_qkv(path)
+
+
+def test_chip_lm_migrates_single_engram_to_first_layer():
+    old = _small_chip_lm(engram_layers=(1,))
+    new = _small_chip_lm(engram_layers=(0,)).eval()
+    old_state = old.state_dict()
+    assert any(key.startswith('decoder.layers.2.') and '.tables' in key for key in old_state)
+    assert any(key.startswith('decoder.layers.1.') and '.tables' in key for key in new.state_dict())
+
+    new.load_state_dict(old_state, strict=True)
+    assert any(key.startswith('decoder.layers.2.') and '.tables' in key for key in old_state)
+    new_state = new.state_dict()
+    for old_key, tensor in old_state.items():
+        if not old_key.startswith('decoder.layers.'):
+            continue
+        prefix, rest = old_key.split('.layers.', 1)
+        idx, suffix = rest.split('.', 1)
+        idx = int(idx)
+        if idx == 2:  # the Engram module (old Stack index 2)
+            new_idx = 1
+        elif idx == 0:  # decoder layer 0
+            new_idx = 0
+        else:  # decoder layer 1
+            new_idx = idx + 1
+        assert torch.equal(tensor, new_state[f'{prefix}.layers.{new_idx}.{suffix}'])
+    old.eval()
+    new.eval()
+    ids = torch.randint(0, old.vocab_size, (2, 12))
+    with torch.no_grad():
+        assert new(ids).logits.shape == (2, 12, new.vocab_size)
+
+    # Loading an already-migrated state dict is a no-op.
+    new.load_state_dict(new.state_dict(), strict=True)

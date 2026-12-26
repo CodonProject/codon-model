@@ -1,67 +1,46 @@
-# Vision Training Kit Documentation
+# Vision Training Documentation
 
-## Overview
+Vision training has moved from the old `codon.kit.train.vision.auto_vision_train`
+one-off helper to the full pipelines in **`codon.pipeline.image`**. See
+[Training Pipelines](../pipeline.md) for configuration details and CLI examples.
 
-Training utilities for vision models.
+## Available Pipelines
 
-## Functions
+| Task | Class | Notes |
+|------|-------|-------|
+| Classification | `ImageClassificationPipeline` | ResNet / ConvNeXt / MobileNetV3 / DINOv3ViT backbone wrapper |
+| Autoencoder | `ImageAutoencoderPipeline` | MotifV1 reconstruction + LFQ quant + optional perceptual / GAN losses |
+| Diffusion | `ImageDiffusionPipeline` | Pixel or latent DiT, DDPM or flow matching, optional REPA |
 
-### train_autoencoder()
+All three share `ImagePipelineBase`, which provides EMA, gradient accumulation,
+checkpointing / resume, progress callbacks and a `BasicPipeline`-compatible
+`train_step` / `evaluate` interface.
 
-Train an autoencoder vision model.
-
-```python
-def train_autoencoder(
-    model: AutoencoderVisionModel,
-    train_dataloader,
-    val_dataloader=None,
-    optimizer=None,
-    scheduler=None,
-    num_epochs: int = 10,
-    device=None,
-    output_dir: str = './output'
-) -> dict
-```
-
-**Parameters:**
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| model | AutoencoderVisionModel | - | Autoencoder to train |
-| train_dataloader | DataLoader | - | Training data loader |
-| val_dataloader | DataLoader | None | Validation data loader |
-| optimizer | Optimizer | None | Optimizer |
-| scheduler | LRScheduler | None | Learning rate scheduler |
-| num_epochs | int | 10 | Number of training epochs |
-| device | torch.device | None | Training device |
-| output_dir | str | './output' | Output directory |
-
-**Returns:** Dictionary with training metrics.
-
-#### Example Usage
+## Example
 
 ```python
-from codon.kit.train import train_autoencoder
-from codon.motif import MotifV1
-
-model = MotifV1()
-train_loader = ...  # Your training dataloader
-
-results = train_autoencoder(
-    model=model,
-    train_dataloader=train_loader,
-    num_epochs=10,
-    device='cuda'
+from codon.data.image import ImageDataset
+from codon.pipeline.image import (
+    ImageAutoencoderConfig, ImageAutoencoderPipeline, ImageToTensor,
 )
 
-print(f"Final train loss: {results['train_loss'][-1]}")
-print(f"Final PSNR: {results['psnr'][-1]}")
+train_dataset = ImageDataset('./data/train', transforms=ImageToTensor(32, '-11'))
+config = ImageAutoencoderConfig(
+    autoencoder_kwargs={'patch_size': 4, 'base_channels': 64},
+    batch_size=32,
+    max_steps=5000,
+    ckpt_dir='./ckpt/autoencoder',
+)
+pipeline = ImageAutoencoderPipeline(config)
+pipeline.train(train_dataset, num_epochs=10, use_amp=True)
 ```
 
----
+## CLI
 
-## Notes
+```bash
+python start/image.py --task autoencoder --data ./data/images \
+    --epochs 10 --batch-size 32
+```
 
-1. **Loss Function**: Combines reconstruction loss with quantization loss.
-2. **Metrics**: Tracks PSNR for image reconstruction quality.
-3. **Checkpointing**: Saves model checkpoints during training.
+`codon.kit.train` now only keeps language sanity-check helpers;
+`auto_vision_train` / `train_autoencoder` no longer exist.
