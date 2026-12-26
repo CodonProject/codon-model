@@ -5,7 +5,6 @@ from .tinycorpus import (
     detect_dataset_type, resolve_dataset_type,
 )
 from .image    import (
-    ImageDataset, ParquetImageDataset,
     ImageDatasetItem, ImageRecord, load_image,
 )
 from .chunked  import ChunkedTokenStream
@@ -38,6 +37,7 @@ __all__ = [
     'resolve_dataset_type',
     'ImageDataset',
     'ParquetImageDataset',
+    'TarImageDataset',
     'ImageDatasetItem',
     'ImageRecord',
     'load_image',

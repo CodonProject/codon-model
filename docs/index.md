@@ -194,7 +194,7 @@ codon/
   - [Session](utils/session.md) - Multimodal dialogue Session with dynamic masking
   - [Training Plan](utils/plan.md) - Context training planner (Foundation / Expansion / Stabilization)
   - [Utility Functions](utils/utils.md) - RoPE theta validation / attention masking / lifecycle callbacks
-  - [Datasets](utils/data.md) - CodonDataset / FlatDataset / ImageDataset / ChunkedTokenStream
+  - [Datasets](utils/data.md) - CodonDataset / FlatDataset / ImageDataset / Tar datasets / ChunkedTokenStream
   - [Evaluation](utils/eval.md) - ConfusionMap / TSNEMap / RSAMap / GradCAM
 
 - [Model Zoo](model/)

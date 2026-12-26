@@ -305,16 +305,83 @@ the dataset is picklable for DataLoader workers.
 
 ### TarImageDataset
 
-Dataset for images in TAR archives.
+Map-style dataset for images stored in TAR archives (`.tar`, `.tar.gz` /
+`.tgz`, `.tar.bz2`, `.tar.xz`). The constructor accepts the same layout options
+as `ImageDataset`; archive members are labelled from manifest entries or their
+class-like parent directories, and item paths are member names inside the
+archive.
 
 ```python
 from codon.data import TarImageDataset
 
 dataset = TarImageDataset(
-    tar_path='images.tar',
-    transforms=transforms
+    path='images.tar',
+    transforms=transforms,
+    manifest_path='images.csv',   # optional: image,path,label style manifest
+    return_path=True,
+)
+item = dataset[0]
+print(item.image.shape, item.label, item.path)   # member path
+```
+
+#### Archive access modes
+
+| `mode` | Behaviour |
+| --- | --- |
+| `'auto'` (default) | Plain `.tar` archives are read directly (random access); compressed archives are extracted once into a shared cache. A custom `loader` forces extraction. |
+| `'direct'` | Random access directly inside an uncompressed `.tar` (not valid for compressed archives or custom loaders). |
+| `'extract'` | Extract into the cache and decode extracted files. |
+
+Compressed archives are not seekable, so extraction is cached under
+`<archive dir>/.codon_cache/archives/<name>-<hash>/` (override with
+`cache_dir=`). The cache key includes the archive path, size, mtime and
+extension filter, so replaced/updated archives invalidate it automatically.
+Extraction is guarded by a lock file and is atomic across workers/ranks.
+
+Manifest paths are matched against member names by exact path, trailing path
+suffix, or a unique basename — so relative/prefixed manifests and Wenet-style
+file lists work. Missing members are skipped by default (`skip_missing=True`);
+set `skip_missing=False` to raise `FileNotFoundError` instead.
+
+`ImageDataset(path)` automatically detects archive inputs and returns a
+`TarImageDataset`, so existing dataset pipelines can read `.tar`/`.tar.gz`
+directly:
+
+```python
+from codon.data import ImageDataset
+
+dataset = ImageDataset('./data/images.tar.gz', transforms=transforms)
+print(type(dataset))   # TarImageDataset
+```
+
+Supported constructor arguments:
+
+```python
+TarImageDataset(
+    path=None,                    # archive, archive dir, glob, or sequence
+    transforms=None,
+    extensions=None,              # default: .jpg/.jpeg/.png/.bmp/.webp
+    loader=None,
+    return_path=False,
+    manifest_path=None,
+    cache_metadata=False,
+    classes=None,
+    in_memory=False,
+    num_threads=16,
+    verify=False,
+    manifest_format=None,         # 'csv' / 'tsv' / 'jsonl' / 'filelist'
+    mode='auto',                  # 'auto' / 'extract' / 'direct'
+    cache_dir=None,
+    skip_missing=True,
+    tar_path=None,                # alias of path
 )
 ```
+
+`tar_path=` is accepted as an alias of `path=`. `summary()`, `split()`,
+`verify()`, `get_image()`, `with_path()`, `collate_dict()` and DataLoader usage
+follow the `ImageDataset` conventions. Call `close()` (or use the dataset as a
+context manager) when finished with direct-mode archives to release cached TAR
+handles.
 
 ---
 

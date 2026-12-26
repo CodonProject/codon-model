@@ -3,6 +3,7 @@ import concurrent.futures
 import bisect
 import glob
 import hashlib
+import inspect
 import os, io
 import pickle
 import tempfile
@@ -21,6 +22,18 @@ from PIL import Image
 from torchvision.transforms import Compose, ToTensor
 
 from .base import CodonDataset
+from .archive import (
+    build_member_lookup,
+    close_tar_readers,
+    extract_archive,
+    is_compressed_archive,
+    list_tar_members,
+    match_manifest_spec,
+    member_matches_extensions,
+    read_manifest_entries,
+    read_tar_member,
+    resolve_archive_paths,
+)
 
 @dataclass
 class ImageRecord:
@@ -448,6 +461,29 @@ class ImageDataset(CodonDataset):
         _samples (List[ImageRecord]): Indexed ``(path, label)`` records.
         _cache (Dict[int, Any]): Decoded images, used when ``in_memory=True``.
     '''
+
+    def __new__(cls, *args: Any, **kwargs: Any):
+        if cls is ImageDataset:
+            archive_keys = ('manifest_format', 'mode', 'cache_dir', 'skip_missing')
+            extra = {key: kwargs[key] for key in archive_keys if key in kwargs}
+            core_kwargs = {key: value for key, value in kwargs.items() if key not in archive_keys}
+            try:
+                bound = inspect.signature(cls.__init__).bind_partial(None, *args, **core_kwargs)
+                arguments = bound.arguments
+            except TypeError:
+                arguments = {}
+            path = arguments.get('path')
+            if path is not None:
+                archives = resolve_archive_paths(path)
+                if archives is not None:
+                    tar_kwargs = {
+                        key: value
+                        for key, value in arguments.items()
+                        if key not in ('self', 'path')
+                    }
+                    tar_kwargs.update(extra)
+                    return TarImageDataset(archives, **tar_kwargs)
+        return super().__new__(cls)
 
     def __init__(
         self,
@@ -1443,6 +1479,354 @@ class ImageDataset(CodonDataset):
         Args:
             *exc_info (Any): Exception details, ignored.
         '''
+        self.close()
+
+
+def _strip_image_archive_root(names: Sequence[str]) -> List[str]:
+    parts = [name.split('/') for name in names]
+    if names and all(len(item) >= 2 for item in parts):
+        first = parts[0][0]
+        if all(item[0] == first for item in parts):
+            return ['/'.join(item[1:]) for item in parts]
+    return list(names)
+
+
+def _materialize_image_members(
+    archives: Sequence[Path],
+    mode: str,
+    cache_dir: Optional[Union[str, Path]],
+    extensions: Sequence[str],
+    force_extract: bool = False,
+) -> List[Tuple[Path, str, Optional[Path]]]:
+    members: List[Tuple[Path, str, Optional[Path]]] = []
+    for archive in archives:
+        if mode == 'auto':
+            actual = 'extract' if (force_extract or is_compressed_archive(archive)) else 'direct'
+        else:
+            actual = mode
+        if actual == 'direct':
+            if is_compressed_archive(archive):
+                raise ValueError(
+                    f'direct archive mode requires an uncompressed .tar archive: {archive}'
+                )
+            for name, _ in list_tar_members(archive, extensions):
+                members.append((Path(archive), name, None))
+        else:
+            root = extract_archive(archive, cache_dir=cache_dir, extensions=extensions)
+            for path in sorted(root.rglob('*')):
+                if not path.is_file():
+                    continue
+                relative = path.relative_to(root).as_posix()
+                if not member_matches_extensions(relative, extensions):
+                    continue
+                members.append((Path(archive), relative, path))
+    return members
+
+
+class TarImageDataset(CodonDataset):
+    '''Map-style image dataset backed by one or more TAR/TAR.GZ archives.
+
+    Compression is transparent: ``mode='auto'`` reads plain ``.tar`` archives
+    directly and extracts compressed archives into a shared on-disk cache.
+    Labels come from manifest entries or class-like member parent directories.
+    Item ``path`` values are archive member names.
+    '''
+
+    def __init__(
+        self,
+        path: Optional[Any] = None,
+        transforms: Optional[Compose] = None,
+        extensions: Optional[Sequence[str]] = None,
+        loader: Optional[Callable] = None,
+        return_path: bool = False,
+        manifest_path: Optional[Union[str, Path]] = None,
+        cache_metadata: bool = False,
+        classes: Optional[Sequence[Any]] = None,
+        in_memory: bool = False,
+        num_threads: int = 16,
+        verify: bool = False,
+        manifest_format: Optional[str] = None,
+        mode: str = 'auto',
+        cache_dir: Optional[Union[str, Path]] = None,
+        skip_missing: bool = True,
+        tar_path: Optional[Union[str, Path]] = None,
+    ) -> None:
+        super().__init__()
+        if path is None:
+            path = tar_path
+        if path is None:
+            raise TypeError('TarImageDataset requires path or tar_path')
+        if mode not in ('auto', 'extract', 'direct'):
+            raise ValueError(f'mode must be auto, extract or direct, got {mode!r}')
+        archives = resolve_archive_paths(path)
+        if not archives:
+            raise ValueError(f'No archive inputs resolved from: {path!r}')
+        self._requested_path = path
+        self._path = path
+        self._archives = list(archives)
+        self._path = self._archives[0] if len(self._archives) == 1 else list(self._archives)
+        self._transforms = transforms
+        self._extensions = tuple(
+            str(ext).lower() if str(ext).startswith('.') else '.' + str(ext).lower()
+            for ext in (extensions or ('.jpg', '.jpeg', '.png', '.bmp', '.webp'))
+        )
+        self._custom_loader = loader is not None
+        if loader is not None and mode == 'direct':
+            raise ValueError('custom loader is not supported in direct archive mode; use extract mode')
+        self._loader = loader or default_loader
+        self._return_path = bool(return_path)
+        self._manifest_path = Path(manifest_path) if manifest_path else None
+        self._manifest_format = manifest_format
+        self.mode = mode
+        self._cache_dir = cache_dir
+        self._skip_missing = bool(skip_missing)
+        self._in_memory = bool(in_memory)
+        self._cache: Dict[int, Any] = {}
+        self._explicit_classes = [str(cls) for cls in classes] if classes is not None else None
+        self._classes: List[Any] = []
+        self._class_to_idx: Optional[Dict[Any, int]] = None
+
+        members = _materialize_image_members(
+            self._archives,
+            mode,
+            cache_dir,
+            self._extensions,
+            force_extract=self._custom_loader,
+        )
+        if not members:
+            raise FileNotFoundError(
+                f'No image members with extensions {self._extensions} found in archives: {self._archives}'
+            )
+
+        if self._manifest_path is not None:
+            entries = read_manifest_entries(
+                self._manifest_path,
+                manifest_format,
+                path_keys=('image', 'path', 'file', 'url', 'audio'),
+                label_keys=('label', 'class', 'target', 'speaker'),
+            )
+            names = [member for _, member, _ in members]
+            by_name, by_basename = build_member_lookup(names)
+            ordered: List[Tuple[Path, str, Optional[Path], Any]] = []
+            for spec, label in entries:
+                position = match_manifest_spec(str(spec), by_name, by_basename, names)
+                if position is None:
+                    if self._skip_missing:
+                        continue
+                    raise FileNotFoundError(f'Manifest entry not found in archives: {spec!r}')
+                if isinstance(label, str) and label:
+                    if _looks_like_number(label):
+                        label = int(float(label))
+                archive, member, local = members[position]
+                ordered.append((archive, member, local, label))
+            labels = [item[3] for item in ordered]
+            discovered = sorted({
+                label for label in labels
+                if isinstance(label, str)
+            }, key=str)
+            self._items = ordered
+        else:
+            by_archive: Dict[Path, List[int]] = {}
+            for index, (archive, _, _) in enumerate(members):
+                by_archive.setdefault(archive, []).append(index)
+            labels = [None] * len(members)
+            for archive, indices in by_archive.items():
+                names = [members[index][1] for index in indices]
+                stripped = _strip_image_archive_root(names)
+                for index, name in zip(indices, stripped):
+                    parent = name.rsplit('/', 1)[0] if '/' in name else ''
+                    labels[index] = parent or None
+            discovered = sorted({label for label in labels if label is not None}, key=str)
+            self._items = [
+                (archive, member, local, label)
+                for (archive, member, local), label in zip(members, labels)
+            ]
+        self._apply_classes(discovered)
+        if self._in_memory:
+            for idx in range(len(self._items)):
+                try:
+                    self._cache[idx] = self[idx].image
+                except Exception:
+                    pass
+        if verify:
+            self.verify()
+
+    def _apply_classes(self, discovered: List[Any]) -> None:
+        labels = [item[3] for item in self._items if item[3] is not None]
+        numeric_only = bool(labels) and all(
+            isinstance(label, int) and not isinstance(label, bool) for label in labels
+        )
+        names = self._explicit_classes if self._explicit_classes is not None else discovered
+        if not names or numeric_only:
+            self._classes = []
+            self._class_to_idx = None
+            return
+        self._classes = list(names)
+        self._class_to_idx = {name: index for index, name in enumerate(self._classes)}
+        self._items = [
+            (
+                archive,
+                member,
+                local,
+                self._class_to_idx.get(label, self._class_to_idx.get(str(label), label))
+                if label is not None else None,
+            )
+            for archive, member, local, label in self._items
+        ]
+
+    @property
+    def records(self) -> List[ImageRecord]:
+        return [ImageRecord(Path(member), label) for _, member, _, label in self._items]
+
+    @property
+    def files(self) -> List[Path]:
+        return [Path(member) for _, member, _, _ in self._items]
+
+    @property
+    def labels(self) -> List[Any]:
+        return [label for _, _, _, label in self._items]
+
+    @property
+    def classes(self) -> List[Any]:
+        return list(self._classes)
+
+    @property
+    def class_to_idx(self) -> Optional[Dict[Any, int]]:
+        return dict(self._class_to_idx) if self._class_to_idx else None
+
+    @property
+    def num_classes(self) -> Optional[int]:
+        if self._classes:
+            return len(self._classes)
+        integer_labels = [
+            label for label in self.labels
+            if isinstance(label, int) and not isinstance(label, bool)
+        ]
+        if not integer_labels or min(integer_labels) < 0:
+            return None
+        return max(integer_labels) + 1
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def _check_index(self, idx: int) -> int:
+        if idx < 0:
+            idx += len(self._items)
+        if idx < 0 or idx >= len(self._items):
+            raise IndexError(f'Index {idx} out of range (0-{len(self._items) - 1})')
+        return idx
+
+    def _load_raw(self, archive: Path, member: str, local: Optional[Path]) -> Image.Image:
+        if local is not None:
+            try:
+                return self._loader(local)
+            except Exception as error:
+                raise RuntimeError(f'Failed to load image at {member}: {error}') from error
+        if self._custom_loader:
+            raise RuntimeError('custom loader is not supported in direct archive mode')
+        try:
+            payload = read_tar_member(archive, member)
+            return Image.open(io.BytesIO(payload)).convert('RGB')
+        except Exception as error:
+            raise RuntimeError(f'Failed to load image at {member}: {error}') from error
+
+    def get_image(self, idx: int) -> Image.Image:
+        index = self._check_index(idx)
+        archive, member, local, _ = self._items[index]
+        return self._load_raw(archive, member, local)
+
+    def __getitem__(self, idx: int) -> ImageDatasetItem:
+        index = self._check_index(idx)
+        if self._in_memory and index in self._cache:
+            image = self._cache[index]
+            archive, member, local, label = self._items[index]
+        else:
+            archive, member, local, label = self._items[index]
+            image = self._load_raw(archive, member, local)
+            if self._transforms is not None:
+                image = self._transforms(image)
+            if self._in_memory:
+                self._cache[index] = image
+        return ImageDatasetItem(
+            image=image,
+            label=label,
+            path=Path(member) if self._return_path else None,
+            row=index,
+        )
+
+    def with_path(self, idx: int) -> ImageDatasetItem:
+        item = self[idx]
+        index = self._check_index(idx)
+        item.path = Path(self._items[index][1])
+        return item
+
+    def __iter__(self):
+        for idx in range(len(self._items)):
+            yield self[idx]
+
+    def split(self, rank: int, world_size: int) -> 'TarImageDataset':
+        if world_size < 1:
+            raise ValueError(f'world_size must be >= 1, got {world_size}')
+        if not 0 <= rank < world_size:
+            raise ValueError(f'rank must be in [0, {world_size}), got {rank}')
+        view = object.__new__(TarImageDataset)
+        view.__dict__.update(self.__dict__)
+        total = len(self._items)
+        start = total * rank // world_size
+        end = total * (rank + 1) // world_size
+        view._items = self._items[start:end]
+        view._cache = {}
+        return view
+
+    def collate_dict(self) -> Callable[[ImageDatasetItem], Dict[str, Any]]:
+        def _collate(item: ImageDatasetItem) -> Dict[str, Any]:
+            batch: Dict[str, Any] = {'image': item.image}
+            if item.label is not None:
+                batch['label'] = item.label
+            if item.path is not None:
+                batch['path'] = str(item.path)
+            if item.row is not None:
+                batch['row'] = item.row
+            return batch
+        return _collate
+
+    def compose(self, collate_fn: Optional[Callable] = None, **kwargs: Any) -> Any:
+        return super().compose(collate_fn=collate_fn, **kwargs)
+
+    def verify(self) -> List[Tuple[Path, str]]:
+        failures: List[Tuple[Path, str]] = []
+        for archive, member, local, _ in self._items:
+            try:
+                image = self._load_raw(archive, member, local)
+                image.verify()
+            except Exception as error:
+                failures.append((Path(member), str(error)))
+        return failures
+
+    def summary(self) -> Dict[str, Any]:
+        labeled = sum(1 for _, _, _, label in self._items if label is not None)
+        return {
+            'path': str(self._path),
+            'samples': len(self._items),
+            'labeled': labeled,
+            'unlabeled': len(self._items) - labeled,
+            'classes': list(self._classes),
+            'manifest': str(self._manifest_path) if self._manifest_path else None,
+            'extensions': list(self._extensions),
+            'mode': self.mode,
+            'archives': [str(archive) for archive in self._archives],
+            'in_memory': self._in_memory,
+            'cached': len(self._cache),
+        }
+
+    def close(self) -> None:
+        self._cache.clear()
+        close_tar_readers()
+
+    def __enter__(self) -> 'TarImageDataset':
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
         self.close()
 
 
