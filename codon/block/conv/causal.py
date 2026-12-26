@@ -195,6 +195,10 @@ class CausalConv(BasicModel):
         self._padding = tuple(
             (k - 1) * d for k, d in zip(self._kernel_size, self._dilation)
         )
+        pad_args = [0, 0]
+        for axis in range(dim - 2, -1, -1):
+            pad_args.extend((self._padding[axis], 0))
+        self._axis_pad_args = tuple(pad_args) if any(pad_args) else None
 
         self.kernel_size = self._kernel_size[0] if dim == 1 else self._kernel_size
         self.stride = self._stride[0] if dim == 1 else self._stride
@@ -286,11 +290,8 @@ class CausalConv(BasicModel):
         # Causal left padding on the non-streamed spatial axes. F.pad orders
         # pairs from the last axis backwards: the last spatial axis is handled
         # by ``history`` above, then remaining axes get left padding.
-        pad_args = [0, 0]
-        for axis in range(self.dim - 2, -1, -1):
-            pad_args.extend((self._padding[axis], 0))
-        if any(pad_args):
-            full = F.pad(full, tuple(pad_args))
+        if self._axis_pad_args is not None:
+            full = F.pad(full, self._axis_pad_args)
 
         stride_last = self._stride[-1]
         old_frames = (total + stride_last - 1) // stride_last
