@@ -3,19 +3,24 @@ from .block import ConvBlock
 
 
 @dataclass
-class CausalConv1dState:
-    '''Streaming state for :class:`CausalConv1d`.
+class CausalConvState:
+    '''Streaming state for :class:`CausalConv`.
 
     Attributes:
-        history (torch.Tensor, optional): Last ``padding`` input samples with
-            shape ``[Batch, in_channels, padding]``. ``None`` means the state
-            has not been initialized yet.
-        total (int): Number of input time steps consumed by the stream so far.
+        history (torch.Tensor, optional): Cached inputs needed for the causal
+            (left) padding along the last spatial axis. For ``dim=1`` the shape
+            is ``[Batch, in_channels, padding]``. For higher dimensions it is
+            ``[Batch, in_channels, *spatial_dims_before_last, padding]`` and is
+            allocated lazily on the first streaming call (``None`` until then).
+        total (int): Number of input steps along the causal (last) axis
+            consumed by the stream so far.
+        batch_size (int, optional): Batch size recorded by ``init_state``.
     '''
     history: Optional[torch.Tensor] = None
     total: int = 0
+    batch_size: Optional[int] = None
 
-    def reset(self) -> 'CausalConv1dState':
+    def reset(self) -> 'CausalConvState':
         '''Resets the state to the beginning of a sequence.'''
         if self.history is not None:
             self.history.zero_()
@@ -23,7 +28,7 @@ class CausalConv1dState:
         return self
 
     def to(self, device: Optional[torch.device] = None,
-           dtype: Optional[torch.dtype] = None) -> 'CausalConv1dState':
+           dtype: Optional[torch.dtype] = None) -> 'CausalConvState':
         '''Moves the cached history to a device / dtype.'''
         if self.history is not None:
             self.history = self.history.to(device=device, dtype=dtype)
@@ -31,25 +36,32 @@ class CausalConv1dState:
 
 
 @dataclass
-class CausalConvTranspose1dState:
-    '''Streaming state for :class:`CausalConvTranspose1d`.
+class CausalConvTransposeState:
+    '''Streaming state for :class:`CausalConvTranspose`.
 
     Attributes:
         history (torch.Tensor, optional): Previous input frames required for
-            the overlap of the transposed convolution, with shape
-            ``[Batch, in_channels, history_frames]``. ``None`` means the state
-            has not been initialized yet.
+            the overlap of the transposed convolution along the last spatial
+            axis. For ``dim=1`` the shape is
+            ``[Batch, in_channels, history_frames]``; for ``dim>1`` it is
+            ``[Batch, in_channels, *spatial_dims_before_last, history_frames]``
+            and is allocated lazily on the first streaming call.
+        total (int): Number of input frames consumed along the last spatial axis.
+        batch_size (int, optional): Batch size recorded by ``init_state``.
     '''
     history: Optional[torch.Tensor] = None
+    total: int = 0
+    batch_size: Optional[int] = None
 
-    def reset(self) -> 'CausalConvTranspose1dState':
+    def reset(self) -> 'CausalConvTransposeState':
         '''Resets the state to the beginning of a sequence.'''
         if self.history is not None:
             self.history.zero_()
+        self.total = 0
         return self
 
     def to(self, device: Optional[torch.device] = None,
-           dtype: Optional[torch.dtype] = None) -> 'CausalConvTranspose1dState':
+           dtype: Optional[torch.dtype] = None) -> 'CausalConvTransposeState':
         '''Moves the cached history to a device / dtype.'''
         if self.history is not None:
             self.history = self.history.to(device=device, dtype=dtype)
@@ -79,94 +91,144 @@ def calculate_causal_layer(step: int, kernel_size: int = 3) -> Tuple[int, int]:
     return int(L), R
 
 
-class CausalConv1d(BasicModel):
+def _positive_int_tuple(
+    value: Union[int, Tuple[int, ...]],
+    dim: int,
+    name: str,
+) -> Tuple[int, ...]:
+    '''Normalizes a positive int / tuple of ints to a tuple of length ``dim``.'''
+    if isinstance(value, int) and not isinstance(value, bool):
+        values = (value,) * dim
+    elif isinstance(value, (tuple, list)) and len(value) == dim:
+        values = tuple(value)
+    else:
+        raise ValueError(
+            f'{name} must be a positive int or a tuple of {dim} positive ints, '
+            f'got {value!r}'
+        )
+    if any(
+        not isinstance(v, int) or isinstance(v, bool) or v <= 0
+        for v in values
+    ):
+        raise ValueError(
+            f'{name} must contain positive ints, got {value!r}'
+        )
+    return values
+
+
+class CausalConv(BasicModel):
     '''
-    Causal 1D Convolution layer.
-    
-    Implemented via Dilated Convolution and Causal Padding, ensuring the output 
-    at the current time step depends only on current and past inputs, not the future.
-    Commonly used for time-series data processing and waveform generation (e.g., WaveNet).
+    Causal N-D Convolution layer (1D / 2D / 3D), with streaming state.
+
+    Causal zero padding is applied to the left of every spatial axis. For
+    ``dim=1`` the input is ``[Batch, in_channels, Length]`` and the output at
+    time ``t`` only sees inputs at positions ``<= t``. For ``dim=2`` the input
+    is ``[Batch, in_channels, Height, Width]`` and causal padding is applied
+    to the left of both axes (top and left); for ``dim=3`` the input is
+    ``[Batch, in_channels, Depth, Height, Width]`` and all three spatial axes
+    are padded causally.
+
+    Streaming chunks are split along the **last** spatial axis (time for 1D,
+    width for 2D/3D); all preceding spatial axes must keep the same size in
+    every chunk. The output spatial shape for each axis ``i`` is
+    ``ceil(size_i / stride_i)``; ``use_res=True`` requires every stride to be 1.
 
     Attributes:
-        block (ConvBlock): The main convolution block.
-        downsample (ConvBlock, optional): The downsampling layer for residual connection.
-        padding (int): The amount of padding applied.
-        use_res (bool): Whether to use residual connection.
+        dim (int): Convolution dimensionality (1, 2 or 3).
+        block (ConvBlock): Main convolution block (Conv-Norm-Act-Dropout).
+        downsample (ConvBlock, optional): 1x1 residual projection.
+        padding (int or tuple): Causal left padding per spatial axis.
+        use_res (bool): Whether residual connection is enabled.
+        kernel_size (int or tuple): Kernel size(s).
+        stride (int or tuple): Stride(s).
+        dilation (int or tuple): Dilation(s).
+        weight_norm (bool): Whether weight normalization is enabled.
     '''
 
     def __init__(
-        self, 
-        in_channels: int, 
-        out_channels: int, 
-        kernel_size: int = 3, 
-        dilation: int = 1, 
+        self,
+        in_channels: int,
+        out_channels: int,
+        kernel_size: Union[int, Tuple[int, ...]] = 3,
+        dilation: Union[int, Tuple[int, ...]] = 1,
         norm: str = None,
         activation: str = 'leaky_relu',
-        leaky_relu: float = 0.1, 
-        use_res: bool = True, 
+        leaky_relu: float = 0.1,
+        use_res: bool = True,
         dropout: float = 0.2,
-        stride: int = 1,
+        stride: Union[int, Tuple[int, ...]] = 1,
         bias: bool = True,
         weight_norm: bool = True,
+        dim: int = 1,
     ):
         '''
-        Initializes the CausalConv1d module.
+        Initializes the CausalConv module.
 
         Args:
             in_channels (int): Number of input channels.
             out_channels (int): Number of output channels.
-            kernel_size (int, optional): Kernel size. Defaults to 3.
-            dilation (int, optional): Dilation factor. Defaults to 1.
+            kernel_size (int or tuple, optional): Kernel size. Defaults to 3.
+            dilation (int or tuple, optional): Dilation factor. Defaults to 1.
             norm (str, optional): Normalization type. Defaults to None.
             activation (str, optional): Activation function type. Defaults to 'leaky_relu'.
             leaky_relu (float, optional): Negative slope for LeakyReLU (only valid when activation='leaky_relu'). Defaults to 0.1.
             use_res (bool, optional): Whether to use residual connection. Defaults to True.
             dropout (float, optional): Dropout probability. Defaults to 0.2.
-            stride (int, optional): Convolution stride. Streaming output frames are
+            stride (int or tuple, optional): Convolution stride. Streaming output frames are
                 aligned to global frame indices ``j = 0, 1, ...`` where frame ``j``
-                ends at input position ``j * stride``. Defaults to 1.
+                ends at input position ``j * stride`` along the last spatial axis.
+                Defaults to 1.
             bias (bool, optional): Whether the convolution has a bias term. Defaults to True.
             weight_norm (bool, optional): Whether to apply weight normalization to the
                 convolution. Defaults to True (existing behavior).
+            dim (int, optional): Convolution dimensionality: 1, 2 or 3. Defaults to 1.
         '''
         super().__init__()
 
-        if not isinstance(stride, int) or isinstance(stride, bool) or stride <= 0:
-            raise ValueError(f'stride must be a positive int, got {stride!r}')
-        if not isinstance(kernel_size, int) or isinstance(kernel_size, bool) or kernel_size <= 0:
-            raise ValueError(f'kernel_size must be a positive int, got {kernel_size!r}')
-        if not isinstance(dilation, int) or isinstance(dilation, bool) or dilation <= 0:
-            raise ValueError(f'dilation must be a positive int, got {dilation!r}')
-        if use_res and stride != 1:
-            raise ValueError('use_res=True requires stride=1 (residual and output lengths must match)')
+        if not isinstance(dim, int) or isinstance(dim, bool) or dim not in (1, 2, 3):
+            raise ValueError(f'dim must be 1, 2 or 3, got {dim!r}')
+
+        self.dim = dim
+        self._kernel_size = _positive_int_tuple(kernel_size, dim, 'kernel_size')
+        self._stride = _positive_int_tuple(stride, dim, 'stride')
+        self._dilation = _positive_int_tuple(dilation, dim, 'dilation')
+        self._padding = tuple(
+            (k - 1) * d for k, d in zip(self._kernel_size, self._dilation)
+        )
+
+        self.kernel_size = self._kernel_size[0] if dim == 1 else self._kernel_size
+        self.stride = self._stride[0] if dim == 1 else self._stride
+        self.dilation = self._dilation[0] if dim == 1 else self._dilation
+        self.padding = self._padding[0] if dim == 1 else self._padding
+        if use_res and any(s != 1 for s in self._stride):
+            raise ValueError(
+                'use_res=True requires stride=1 on every axis '
+                '(residual and output lengths must match)'
+            )
 
         self.in_channels = in_channels
         self.out_channels = out_channels
-        self.kernel_size = kernel_size
-        self.dilation = dilation
-        self.stride = stride
         self.weight_norm = bool(weight_norm)
-        self.padding = (kernel_size - 1) * dilation
         self.use_res = use_res
-        
+
         self.block = ConvBlock(
             in_channels=in_channels,
             out_channels=out_channels,
-            kernel_size=kernel_size,
-            stride=stride,
+            kernel_size=self._kernel_size,
+            stride=self._stride,
             padding=0,
-            dilation=dilation,
-            dim=1,
+            dilation=self._dilation,
+            dim=dim,
             norm=norm,
             activation=activation,
             dropout=dropout,
             leaky_relu=leaky_relu,
             bias=bias,
         )
-        
+
         if self.weight_norm:
             self.block.conv = nn.utils.parametrizations.weight_norm(self.block.conv)
-        
+
         self.downsample = None
         if use_res and in_channels != out_channels:
             self.downsample = ConvBlock(
@@ -174,10 +236,10 @@ class CausalConv1d(BasicModel):
                 out_channels=out_channels,
                 kernel_size=1,
                 padding=0,
-                dim=1,
+                dim=dim,
                 norm=None,
                 activation=None,
-                dropout=0.0
+                dropout=0.0,
             )
 
     def _forward_chunk(
@@ -188,24 +250,29 @@ class CausalConv1d(BasicModel):
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], int]:
         '''Runs one chunk with causal-conv alignment across arbitrary strides.
 
-        For a stride ``s``, full-sequence output frame ``j`` ends at input
-        position ``j * s``. Concatenating the cached ``padding`` samples with
-        the new chunk and slicing at ``delta = (-total) % s`` aligns every
-        produced output frame to the global stride grid, so arbitrary chunk
-        boundaries never change the result.
+        For a stride ``s`` along the last spatial axis, full-sequence output
+        frame ``j`` ends at input position ``j * s``. Concatenating the cached
+        ``padding_last`` samples with the new chunk and slicing at
+        ``delta = (-total) % s`` aligns every produced output frame to the
+        global stride grid, so arbitrary chunk boundaries never change the
+        result.
         '''
-        batch, channels, length = x.shape
+        batch, channels = x.shape[0], x.shape[1]
         if channels != self.in_channels:
             raise ValueError(
                 f'expected {self.in_channels} input channels, got {channels}'
             )
-        padding = self.padding
-        if padding > 0:
+        length = x.shape[-1]
+        padding_last = self._padding[-1]
+        if padding_last > 0:
+            expected_history_shape = (
+                batch, channels, *x.shape[2:-1], padding_last,
+            )
             if history is None:
-                history = x.new_zeros((batch, channels, padding))
-            elif history.shape != (batch, channels, padding):
+                history = x.new_zeros(expected_history_shape)
+            elif tuple(history.shape) != expected_history_shape:
                 raise ValueError(
-                    f'state history shape must be {(batch, channels, padding)}, '
+                    f'state history shape must be {expected_history_shape}, '
                     f'got {tuple(history.shape)}'
                 )
             elif history.device != x.device or history.dtype != x.dtype:
@@ -214,10 +281,22 @@ class CausalConv1d(BasicModel):
         else:
             full = x
 
-        old_frames = (total + self.stride - 1) // self.stride
-        new_frames = (total + length + self.stride - 1) // self.stride
+        new_history = full[..., -padding_last:] if padding_last > 0 else None
+
+        # Causal left padding on the non-streamed spatial axes. F.pad orders
+        # pairs from the last axis backwards: the last spatial axis is handled
+        # by ``history`` above, then remaining axes get left padding.
+        pad_args = [0, 0]
+        for axis in range(self.dim - 2, -1, -1):
+            pad_args.extend((self._padding[axis], 0))
+        if any(pad_args):
+            full = F.pad(full, tuple(pad_args))
+
+        stride_last = self._stride[-1]
+        old_frames = (total + stride_last - 1) // stride_last
+        new_frames = (total + length + stride_last - 1) // stride_last
         if new_frames > old_frames:
-            delta = (-total) % self.stride
+            delta = (-total) % stride_last
             segment = full[..., delta:] if delta else full
             out = self.block(segment)
             expected = new_frames - old_frames
@@ -227,7 +306,13 @@ class CausalConv1d(BasicModel):
                     f'got {out.shape[-1]}'
                 )
         else:
-            out = x.new_empty((batch, self.out_channels, 0))
+            spatial_out = tuple(
+                (size + s - 1) // s
+                for size, s in zip(x.shape[2:-1], self._stride[:-1])
+            )
+            out = x.new_empty(
+                (batch, self.out_channels, *spatial_out, 0)
+            )
 
         if self.use_res:
             residual = x
@@ -235,10 +320,6 @@ class CausalConv1d(BasicModel):
                 residual = self.downsample(residual)
             out = out + residual
 
-        if padding > 0:
-            new_history = full[..., -padding:]
-        else:
-            new_history = None
         return out, new_history, total + length
 
     def init_state(
@@ -246,8 +327,13 @@ class CausalConv1d(BasicModel):
         batch_size: int,
         device: Optional[torch.device] = None,
         dtype: Optional[torch.dtype] = None,
-    ) -> CausalConv1dState:
-        '''Allocates a zero-initialized streaming state for a new sequence.'''
+    ) -> CausalConvState:
+        '''Allocates a zero-initialized streaming state for a new sequence.
+
+        For ``dim=1`` the history buffer is allocated immediately; for
+        ``dim>1`` it is allocated lazily on the first chunk (the trailing
+        spatial shape is required to size it).
+        '''
         if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size <= 0:
             raise ValueError(f'batch_size must be a positive int, got {batch_size!r}')
         weight = self.block.conv.weight
@@ -255,63 +341,84 @@ class CausalConv1d(BasicModel):
             device = weight.device
         if dtype is None:
             dtype = weight.dtype
-        history = torch.zeros(
-            batch_size, self.in_channels, self.padding, device=device, dtype=dtype
+        history = None
+        if self.dim == 1:
+            history = torch.zeros(
+                batch_size, self.in_channels, self._padding[-1],
+                device=device, dtype=dtype,
+            )
+        return CausalConvState(
+            history=history, total=0, batch_size=batch_size,
         )
-        return CausalConv1dState(history=history, total=0)
 
     def forward(
         self,
         x: torch.Tensor,
-        state: Optional[CausalConv1dState] = None,
+        state: Optional[CausalConvState] = None,
     ) -> torch.Tensor:
         '''
         Forward pass.
 
         Args:
-            x (torch.Tensor): Input tensor. Shape: [Batch, in_channels, Seq_Len]
-            state (CausalConv1dState, optional): Streaming state. When given, the
-                input is treated as the next chunk of the same sequence and the
-                state is updated in place. When omitted, this is a stateless
-                (full-sequence) forward call.
+            x (torch.Tensor): Input tensor with shape
+                ``[Batch, in_channels, *spatial_dims]``. Its number of
+                dimensions must be ``dim + 2``.
+            state (CausalConvState, optional): Streaming state. When given, the
+                input is treated as the next chunk along the last spatial axis
+                of the same sequence and the state is updated in place. When
+                omitted, this is a stateless (full-sequence) forward call.
 
         Returns:
-            torch.Tensor: Output tensor. Shape: [Batch, out_channels, ceil(Seq_Len / stride)]
+            torch.Tensor: Output tensor ``[Batch, out_channels, *ceil(spatial_dims / stride)]``.
         '''
-        if x.ndim != 3:
-            raise ValueError(f'expected 3D input [Batch, Channels, Time], got {tuple(x.shape)}')
+        if x.ndim != self.dim + 2:
+            raise ValueError(
+                f'expected {self.dim + 2}D input '
+                f'[Batch, Channels, *Spatial], got {tuple(x.shape)}'
+            )
         if state is None:
             if x.shape[-1] == 0:
-                return x.new_empty((x.shape[0], self.out_channels, 0))
+                spatial_out = tuple(
+                    (size + s - 1) // s
+                    for size, s in zip(x.shape[2:-1], self._stride[:-1])
+                )
+                return x.new_empty(
+                    (x.shape[0], self.out_channels, *spatial_out, 0)
+                )
             out, _, _ = self._forward_chunk(x, None, 0)
             return out
-        if not isinstance(state, CausalConv1dState):
+        if not isinstance(state, CausalConvState):
             raise TypeError(
-                f'state must be CausalConv1dState, got {type(state).__name__}'
+                f'state must be CausalConvState, got {type(state).__name__}'
             )
         if state.total < 0:
             raise ValueError(f'state.total must be non-negative, got {state.total}')
+        if state.batch_size is not None and state.batch_size != x.shape[0]:
+            raise ValueError(
+                f'state batch size is {state.batch_size}, got input batch size {x.shape[0]}'
+            )
         out, new_history, new_total = self._forward_chunk(
             x, state.history, state.total
         )
-        if state.history is not None or self.padding > 0:
+        if state.history is not None or self._padding[-1] > 0:
             state.history = (
                 None if new_history is None else new_history.detach()
             )
         state.total = new_total
         return out
-    
+
     @staticmethod
     def auto_block(
-        in_channels: int, 
-        out_channels: int, 
-        step: int, 
-        kernel_size: int = 3, 
+        in_channels: int,
+        out_channels: int,
+        step: int,
+        kernel_size: int = 3,
         norm: str = None,
         activation: str = 'leaky_relu',
-        leaky_relu: float = 0.1, 
-        use_res: bool = True, 
-        dropout: float = 0.2
+        leaky_relu: float = 0.1,
+        use_res: bool = True,
+        dropout: float = 0.2,
+        dim: int = 1,
     ) -> nn.Sequential:
         '''
         Automatically builds multiple causal convolution blocks to cover the specified time steps.
@@ -329,9 +436,10 @@ class CausalConv1d(BasicModel):
             leaky_relu (float, optional): Negative slope for LeakyReLU. Defaults to 0.1.
             use_res (bool, optional): Whether to use residual connection. Defaults to True.
             dropout (float, optional): Dropout probability. Defaults to 0.2.
+            dim (int, optional): Convolution dimensionality (1, 2 or 3). Defaults to 1.
 
         Returns:
-            nn.Sequential: A sequential model containing multiple CausalConv1d layers.
+            nn.Sequential: A sequential model containing multiple CausalConv layers.
         '''
         layers, _ = calculate_causal_layer(step, kernel_size)
         model = []
@@ -339,16 +447,17 @@ class CausalConv1d(BasicModel):
             dilation = 2 ** i
             in_ch = in_channels if i == 0 else out_channels
 
-            model.append(CausalConv1d(
-                in_channels=in_ch, 
-                out_channels=out_channels, 
-                kernel_size=kernel_size, 
-                dilation=dilation, 
+            model.append(CausalConv(
+                in_channels=in_ch,
+                out_channels=out_channels,
+                kernel_size=kernel_size,
+                dilation=dilation,
                 norm=norm,
                 activation=activation,
-                leaky_relu=leaky_relu, 
-                use_res=use_res, 
-                dropout=dropout
+                leaky_relu=leaky_relu,
+                use_res=use_res,
+                dropout=dropout,
+                dim=dim,
             ))
 
         return nn.Sequential(*model)
@@ -362,7 +471,8 @@ class CausalConv1d(BasicModel):
         activation: str = 'leaky_relu',
         leaky_relu: float = 0.1,
         use_res: bool = True,
-        dropout: float = 0.2
+        dropout: float = 0.2,
+        dim: int = 1,
     ) -> nn.Sequential:
         '''
         Manually builds multiple causal convolution blocks based on the provided list of channels.
@@ -376,9 +486,10 @@ class CausalConv1d(BasicModel):
             leaky_relu (float, optional): Negative slope for LeakyReLU. Defaults to 0.1.
             use_res (bool, optional): Whether to use residual connection. Defaults to True.
             dropout (float, optional): Dropout probability. Defaults to 0.2.
+            dim (int, optional): Convolution dimensionality (1, 2 or 3). Defaults to 1.
 
         Returns:
-            nn.Sequential: A sequential model containing multiple CausalConv1d layers.
+            nn.Sequential: A sequential model containing multiple CausalConv layers.
         '''
         layers = []
         for i in range(len(num_channels)):
@@ -386,7 +497,7 @@ class CausalConv1d(BasicModel):
             in_ch = in_channels if i == 0 else num_channels[i - 1]
             out_ch = num_channels[i]
 
-            layers.append(CausalConv1d(
+            layers.append(CausalConv(
                 in_channels=in_ch,
                 out_channels=out_ch,
                 kernel_size=kernel_size,
@@ -395,34 +506,35 @@ class CausalConv1d(BasicModel):
                 activation=activation,
                 leaky_relu=leaky_relu,
                 use_res=use_res,
-                dropout=dropout
+                dropout=dropout,
+                dim=dim,
             ))
 
         return nn.Sequential(*layers)
 
 
-class CausalConvTranspose1d(BasicModel):
-    '''Causal 1D transposed convolution with optional streaming state.
+class CausalConvTranspose(BasicModel):
+    '''Causal N-D transposed convolution with optional streaming state.
 
-    The layer is the causal counterpart of a strided causal convolution: each
-    input frame at global index ``i`` expands to output positions starting at
-    ``i * stride``, and the trailing tail beyond ``input_frames * stride`` is
-    cropped. This matches the causal upsamplers used by waveform decoders
-    (for example an upsample factor ``stride`` with kernel size ``2 * stride``).
-
-    Streaming uses :class:`CausalConvTranspose1dState` to keep the last
-    ``history_frames = floor(dilation * (kernel_size - 1) / stride)`` input
-    frames, which contain all overlap needed by the following chunk. For any
-    chunking of the input frames, the concatenated streaming outputs are
-    identical to a single full-sequence call (in eval mode with deterministic
-    layers).
+    This is the causal counterpart of a strided causal convolution: each input
+    frame at global index ``i`` along the last spatial axis expands to output
+    positions starting at ``i * stride_last``, and the trailing tail beyond
+    ``input_frames * stride_last`` is cropped. The output is also cropped along
+    the preceding spatial axes to ``input_size * stride``. Streaming uses
+    :class:`CausalConvTransposeState` to keep the last
+    ``history_frames = floor(dilation_last * (kernel_last - 1) / stride_last)``
+    input frames along the last spatial axis. For any chunking of that axis
+    (with preceding spatial axes held fixed), the concatenated streaming
+    outputs are identical to a single full-sequence call (in eval mode with
+    deterministic layers).
 
     Attributes:
-        conv (nn.ConvTranspose1d): Underlying transposed convolution (weight
-            normalization is applied via parametrizations when enabled).
-        stride (int): Output stride.
-        kernel_size (int): Kernel size.
-        dilation (int): Dilation factor.
+        conv (nn.ConvTranspose1d/2d/3d): Underlying transposed convolution
+            (weight normalization via parametrizations when enabled).
+        dim (int): Convolution dimensionality (1, 2 or 3).
+        stride (int or tuple): Output stride(s).
+        kernel_size (int or tuple): Kernel size(s).
+        dilation (int or tuple): Dilation factor(s).
         history_frames (int): Number of past input frames kept in the state.
     '''
 
@@ -430,63 +542,84 @@ class CausalConvTranspose1d(BasicModel):
         self,
         in_channels: int,
         out_channels: int,
-        stride: int,
-        kernel_size: Optional[int] = None,
-        dilation: int = 1,
+        stride: Union[int, Tuple[int, ...]],
+        kernel_size: Union[int, Tuple[int, ...]] = None,
+        dilation: Union[int, Tuple[int, ...]] = 1,
         groups: int = 1,
         bias: bool = True,
         weight_norm: bool = False,
+        dim: int = 1,
     ):
         '''
-        Initializes the CausalConvTranspose1d module.
+        Initializes the CausalConvTranspose module.
 
         Args:
             in_channels (int): Number of input channels.
             out_channels (int): Number of output channels.
-            stride (int): Upsampling stride.
-            kernel_size (int, optional): Kernel size. Defaults to ``2 * stride``.
-            dilation (int, optional): Dilation factor. Defaults to 1.
+            stride (int or tuple): Upsampling stride(s).
+            kernel_size (int or tuple, optional): Kernel size(s). Defaults to
+                ``2 * stride`` per axis.
+            dilation (int or tuple, optional): Dilation factor(s). Defaults to 1.
             groups (int, optional): Number of grouped channels. Defaults to 1.
             bias (bool, optional): Whether the transposed convolution has a bias
                 term. Defaults to True.
             weight_norm (bool, optional): Whether to apply weight normalization
                 via parametrizations. Defaults to False.
+            dim (int, optional): Convolution dimensionality: 1, 2 or 3.
+                Defaults to 1.
         '''
         super().__init__()
 
-        if not isinstance(stride, int) or isinstance(stride, bool) or stride <= 0:
-            raise ValueError(f'stride must be a positive int, got {stride!r}')
+        if not isinstance(dim, int) or isinstance(dim, bool) or dim not in (1, 2, 3):
+            raise ValueError(f'dim must be 1, 2 or 3, got {dim!r}')
+
+        self.dim = dim
+        self._stride = _positive_int_tuple(stride, dim, 'stride')
         if kernel_size is None:
-            kernel_size = 2 * stride
-        if not isinstance(kernel_size, int) or isinstance(kernel_size, bool) or kernel_size <= 0:
-            raise ValueError(f'kernel_size must be a positive int, got {kernel_size!r}')
-        if not isinstance(dilation, int) or isinstance(dilation, bool) or dilation <= 0:
-            raise ValueError(f'dilation must be a positive int, got {dilation!r}')
+            self._kernel_size = tuple(2 * s for s in self._stride)
+        else:
+            self._kernel_size = _positive_int_tuple(
+                kernel_size, dim, 'kernel_size',
+            )
+        self._dilation = _positive_int_tuple(dilation, dim, 'dilation')
+        for axis, (k, s, d) in enumerate(zip(
+            self._kernel_size, self._stride, self._dilation,
+        )):
+            if d * (k - 1) + 1 < s:
+                raise ValueError(
+                    'dilation * (kernel_size - 1) + 1 must be >= stride so '
+                    'that each input frame covers its full output stride '
+                    f'(axis {axis}: dilation={d}, kernel_size={k}, '
+                    f'stride={s})'
+                )
         if not isinstance(groups, int) or isinstance(groups, bool) or groups <= 0:
             raise ValueError(f'groups must be a positive int, got {groups!r}')
-        if dilation * (kernel_size - 1) + 1 < stride:
-            raise ValueError(
-                'dilation * (kernel_size - 1) + 1 must be >= stride so that '
-                'each input frame covers its full output stride '
-                f'(got dilation={dilation}, kernel_size={kernel_size}, stride={stride})'
-            )
 
         self.in_channels = in_channels
         self.out_channels = out_channels
-        self.stride = stride
-        self.kernel_size = kernel_size
-        self.dilation = dilation
+        self.stride = self._stride[0] if dim == 1 else self._stride
+        self.kernel_size = (
+            self._kernel_size[0] if dim == 1 else self._kernel_size
+        )
+        self.dilation = (
+            self._dilation[0] if dim == 1 else self._dilation
+        )
         self.groups = groups
         self.weight_norm = bool(weight_norm)
-        self.history_frames = ((kernel_size - 1) * dilation) // stride
+        self.history_frames = (
+            (self._kernel_size[-1] - 1) * self._dilation[-1]
+        ) // self._stride[-1]
 
-        self.conv = nn.ConvTranspose1d(
+        conv_cls = (
+            nn.ConvTranspose1d, nn.ConvTranspose2d, nn.ConvTranspose3d,
+        )[dim - 1]
+        self.conv = conv_cls(
             in_channels=in_channels,
             out_channels=out_channels,
-            kernel_size=kernel_size,
-            stride=stride,
+            kernel_size=self._kernel_size,
+            stride=self._stride,
             padding=0,
-            dilation=dilation,
+            dilation=self._dilation,
             groups=groups,
             bias=bias,
         )
@@ -498,8 +631,13 @@ class CausalConvTranspose1d(BasicModel):
         batch_size: int,
         device: Optional[torch.device] = None,
         dtype: Optional[torch.dtype] = None,
-    ) -> CausalConvTranspose1dState:
-        '''Allocates a zero-initialized streaming state for a new sequence.'''
+    ) -> CausalConvTransposeState:
+        '''Allocates a zero-initialized streaming state for a new sequence.
+
+        For ``dim=1`` the history buffer is allocated immediately; for
+        ``dim>1`` it is allocated lazily on the first chunk (the trailing
+        spatial shape is required to size it).
+        '''
         if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size <= 0:
             raise ValueError(f'batch_size must be a positive int, got {batch_size!r}')
         weight = self.conv.weight
@@ -507,47 +645,65 @@ class CausalConvTranspose1d(BasicModel):
             device = weight.device
         if dtype is None:
             dtype = weight.dtype
-        history = torch.zeros(
-            batch_size, self.in_channels, self.history_frames,
-            device=device, dtype=dtype,
+        history = None
+        if self.dim == 1:
+            history = torch.zeros(
+                batch_size, self.in_channels, self.history_frames,
+                device=device, dtype=dtype,
+            )
+        return CausalConvTransposeState(
+            history=history, total=0, batch_size=batch_size,
         )
-        return CausalConvTranspose1dState(history=history)
 
     def _forward_chunk(
         self,
         x: torch.Tensor,
         history: Optional[torch.Tensor],
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-        batch, channels, length = x.shape
+        batch, channels = x.shape[0], x.shape[1]
         if channels != self.in_channels:
             raise ValueError(
                 f'expected {self.in_channels} input channels, got {channels}'
             )
+        length = x.shape[-1]
+        other_shape = x.shape[2:-1]
+        out_spatial = tuple(
+            size * stride
+            for size, stride in zip(other_shape, self._stride[:-1])
+        )
         if length == 0:
             if history is not None:
                 new_history = history
             else:
                 new_history = x.new_zeros(
-                    (batch, channels, self.history_frames)
+                    (batch, channels, *other_shape, self.history_frames)
                 )
-            return x.new_empty((batch, self.out_channels, 0)), new_history
+            return (
+                x.new_empty((batch, self.out_channels, *out_spatial, 0)),
+                new_history,
+            )
 
         frames = self.history_frames
         if frames > 0:
+            expected_history_shape = (batch, channels, *other_shape, frames)
             if history is None:
-                history = x.new_zeros((batch, channels, frames))
-            elif history.shape != (batch, channels, frames):
+                history = x.new_zeros(expected_history_shape)
+            elif tuple(history.shape) != expected_history_shape:
                 raise ValueError(
-                    f'state history shape must be {(batch, channels, frames)}, '
+                    f'state history shape must be {expected_history_shape}, '
                     f'got {tuple(history.shape)}'
                 )
             elif history.device != x.device or history.dtype != x.dtype:
                 history = history.to(device=x.device, dtype=x.dtype)
             buffer = torch.cat((history, x), dim=-1)
             full_out = self.conv(buffer)
-            start = frames * self.stride
-            end = start + length * self.stride
-            out = full_out[..., start:end]
+            stride_last = self._stride[-1]
+            start = frames * stride_last
+            end = start + length * stride_last
+            slices = [slice(None), slice(None)]
+            slices.extend(slice(0, size) for size in out_spatial)
+            slices.append(slice(start, end))
+            out = full_out[tuple(slices)]
             new_history = buffer[..., -frames:].detach()
         else:
             if history is not None and history.numel() > 0:
@@ -555,48 +711,67 @@ class CausalConvTranspose1d(BasicModel):
                     f'expected empty state history for history_frames=0, '
                     f'got {tuple(history.shape)}'
                 )
-            out = self.conv(x)[..., :length * self.stride]
+            full_out = self.conv(x)
+            slices = [slice(None), slice(None)]
+            slices.extend(slice(0, size) for size in out_spatial)
+            slices.append(slice(0, length * self._stride[-1]))
+            out = full_out[tuple(slices)]
             new_history = None
 
-        expected = length * self.stride
-        if out.shape[-1] != expected:
+        expected_shape = (
+            batch, self.out_channels, *out_spatial,
+            length * self._stride[-1],
+        )
+        if tuple(out.shape) != expected_shape:
             raise RuntimeError(
-                f'internal causal transpose chunk mismatch: expected {expected} '
-                f'output samples, got {out.shape[-1]}'
+                f'internal causal transpose chunk mismatch: expected '
+                f'{expected_shape}, got {tuple(out.shape)}'
             )
         return out, new_history
 
     def forward(
         self,
         x: torch.Tensor,
-        state: Optional[CausalConvTranspose1dState] = None,
+        state: Optional[CausalConvTransposeState] = None,
     ) -> torch.Tensor:
         '''
         Forward pass.
 
         Args:
-            x (torch.Tensor): Input frames ``[Batch, in_channels, Frames]``.
-            state (CausalConvTranspose1dState, optional): Streaming state. When
-                given, ``x`` is the next chunk of the same sequence and the
-                state is updated in place with the last ``history_frames``
-                input frames. When omitted, this is a stateless full-sequence
-                call.
+            x (torch.Tensor): Input tensor with shape
+                ``[Batch, in_channels, *spatial_dims]`` and ``dim + 2``
+                dimensions.
+            state (CausalConvTransposeState, optional): Streaming state. When
+                given, ``x`` is the next chunk along the last spatial axis of
+                the same sequence, and the state is updated in place with the
+                last ``history_frames`` input frames. When omitted, this is a
+                stateless full-sequence call.
 
         Returns:
-            torch.Tensor: Output ``[Batch, out_channels, Frames * stride]``.
+            torch.Tensor: Output
+                ``[Batch, out_channels, *spatial_dims * stride]``.
         '''
-        if x.ndim != 3:
+        if x.ndim != self.dim + 2:
             raise ValueError(
-                f'expected 3D input [Batch, Channels, Time], got {tuple(x.shape)}'
+                f'expected {self.dim + 2}D input '
+                f'[Batch, Channels, *Spatial], got {tuple(x.shape)}'
             )
         if state is None:
             out, _ = self._forward_chunk(x, None)
             return out
-        if not isinstance(state, CausalConvTranspose1dState):
+        if not isinstance(state, CausalConvTransposeState):
             raise TypeError(
-                f'state must be CausalConvTranspose1dState, '
+                f'state must be CausalConvTransposeState, '
                 f'got {type(state).__name__}'
+            )
+        if state.total < 0:
+            raise ValueError(f'state.total must be non-negative, got {state.total}')
+        if state.batch_size is not None and state.batch_size != x.shape[0]:
+            raise ValueError(
+                f'state batch size {state.batch_size} does not match input '
+                f'batch size {x.shape[0]}'
             )
         out, new_history = self._forward_chunk(x, state.history)
         state.history = None if new_history is None else new_history.detach()
+        state.total += x.shape[-1]
         return out

@@ -43,7 +43,7 @@ codon/
 │   ├── mlp.py           # MLP (with SwiGLU)
 │   ├── conv/            # Convolution building blocks
 │   │   ├── block.py         # ConvBlock
-│   │   ├── causal.py        # CausalConv1d, calculate_causal_layer
+│   │   ├── causal.py        # CausalConv / CausalConvTranspose (1D/2D/3D), calculate_causal_layer
 │   │   ├── depthwise.py     # DepthwiseSeparableConv
 │   │   ├── residual.py      # ResBasicBlock
 │   │   ├── se.py            # SEBlock (1D/2D/3D)
@@ -152,7 +152,7 @@ codon/
   - [Stack](block/stack.md) - Generic sequential layer stack with heterogeneous layers, KV caches and stateful residuals
   - [Engram](block/engram.md) - Conditional memory via N-gram lookup: tokenizer compression, gated depthwise conv, sharded tables, host offload, streaming decode
   - [MLP](block/mlp.md) - MLP and SwiGLU
-  - [Convolution](block/conv.md) - CausalConv1d, ConvBlock, DepthwiseSeparableConv, SEBlock, SERes2Block
+  - [Convolution](block/conv.md) - CausalConv / CausalConvTranspose (1D/2D/3D), ConvBlock, DepthwiseSeparableConv, SEBlock, SERes2Block
   - [Pooling](block/pooling.md) - AttentiveStatisticsPooling (mean/std attention pooling for ECAPA-TDNN)
   - [Pixel Shuffle](block/pixelshuffle.md) - PixelShuffleUpSample / UnPixelShuffleDownSample
   - [Embedding](block/embedding.md) - SinusoidalEmbedding / RotaryEmbedding / Timestep embeddings

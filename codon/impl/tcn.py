@@ -1,5 +1,5 @@
 from codon import *
-from codon.block.conv import CausalConv1d, calculate_causal_layer
+from codon.block.conv import CausalConv, calculate_causal_layer
 
 
 class TemporalConvNet(BasicModel):
@@ -32,7 +32,7 @@ class TemporalConvNet(BasicModel):
             kernel_size (int, optional): Kernel size. Defaults to 3.
             dropout (float, optional): Dropout probability. Defaults to 0.2.
             use_res (bool, optional): Whether to use residual connections. Defaults to True.
-            norm (str, optional): Normalization type (passed to CausalConv1d/ConvBlock). Defaults to None.
+            norm (str, optional): Normalization type (passed to CausalConv/ConvBlock). Defaults to None.
             activation (str, optional): Activation function type. Defaults to 'leaky_relu'.
             leaky_relu (float, optional): Negative slope for LeakyReLU. Defaults to 0.1.
             channel_first (bool, optional): Whether input is (Batch, Channels, Seq_Len). Defaults to True.
@@ -44,7 +44,7 @@ class TemporalConvNet(BasicModel):
         self.dropout = dropout
         self.channel_first = channel_first
         
-        self.network = CausalConv1d.manual_block(
+        self.network = CausalConv.manual_block(
             in_channels=in_channels,
             num_channels=num_channels,
             kernel_size=kernel_size,

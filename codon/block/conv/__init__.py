@@ -4,10 +4,10 @@
 '''
 from .block import ConvBlock
 from .causal import (
-    CausalConv1d,
-    CausalConv1dState,
-    CausalConvTranspose1d,
-    CausalConvTranspose1dState,
+    CausalConv,
+    CausalConvState,
+    CausalConvTranspose,
+    CausalConvTransposeState,
     calculate_causal_layer,
 )
 from .depthwise import DepthwiseSeparableConv
@@ -17,10 +17,10 @@ from .seres2 import SERes2Block, SERes2NetBlock
 
 __all__ = [
     'ConvBlock',
-    'CausalConv1d',
-    'CausalConv1dState',
-    'CausalConvTranspose1d',
-    'CausalConvTranspose1dState',
+    'CausalConv',
+    'CausalConvState',
+    'CausalConvTranspose',
+    'CausalConvTransposeState',
     'calculate_causal_layer',
     'DepthwiseSeparableConv',
     'ResBasicBlock',
