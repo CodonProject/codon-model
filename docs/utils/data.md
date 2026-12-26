@@ -383,6 +383,77 @@ follow the `ImageDataset` conventions. Call `close()` (or use the dataset as a
 context manager) when finished with direct-mode archives to release cached TAR
 handles.
 
+### TarAudioDataset / TarAudioIterableDataset
+
+Audio archives use the same archive helpers and cache/mode semantics:
+
+```python
+from codon.data.audio import (
+    AudioDataset, AudioToWaveform, TarAudioDataset, TarAudioIterableDataset,
+)
+
+# Map-style random access; AudioDataset auto-detects archives as well.
+dataset = AudioDataset(
+    './data/audio.tar.gz',
+    sample_rate=16000,
+    transforms=AudioToWaveform(sample_rate=16000, duration=1.0),
+    manifest_path='./data/items.lst',   # Wenet-style file list works
+)
+
+# Single-pass streaming over compressed archives (no disk extraction):
+stream = TarAudioIterableDataset(
+    './data/audio.tar.gz',
+    sample_rate=16000,
+    transforms=AudioToWaveform(sample_rate=16000, duration=1.0),
+    shuffle_buffer=256,
+)
+for item in stream:
+    ...
+```
+
+```python
+TarAudioDataset(
+    path,                          # archive, archive dir, glob, or sequence
+    transforms=None,
+    sample_rate=None,
+    mono=True,
+    extensions=None,               # default audio extensions
+    classes=None,
+    manifest_path=None,
+    return_path=False,
+    loader=None,
+    manifest_format=None,          # 'csv' / 'tsv' / 'jsonl' / 'filelist'
+    mode='auto',                   # 'auto' / 'extract' / 'direct'
+    cache_dir=None,
+    skip_missing=True,
+)
+
+TarAudioIterableDataset(
+    path, transforms=None, sample_rate=None, mono=True, extensions=None,
+    classes=None, manifest_path=None, return_path=False, loader=None,
+    manifest_format=None, skip_missing=True, shuffle_buffer=0, seed=None,
+)
+```
+
+`TarAudioDataset` accepts `manifest_path` / `manifest_format`, `classes`,
+`mode`, `cache_dir`, `skip_missing`, `return_path=True` (returns archive member
+paths), and can be constructed directly or through `AudioDataset(archive, ...)`.
+`TarAudioIterableDataset` decompresses each archive once, splits archives across
+DataLoader workers, and supports `shuffle_buffer` for streaming shuffles. Both
+support CSV/TSV/JSONL lists and whitespace-delimited file lists whose rows may
+contain `utt_id wav_path txt_path` (the first media-like path is used; missing
+members are skipped).
+
+Audio loading uses prefix decoding when a fixed-length waveform transform is
+present: `AudioDataset` / `TarAudioDataset` / `TarAudioIterableDataset` detect a
+non-random-crop `AudioToWaveform` as the first transform and pass
+`num_samples=...` to `load_audio` (or to the archive decoder). WAV and soundfile
+backends then read only the needed prefix when no resampling is required; if
+resampling is needed the full waveform is decoded and the tensor is trimmed after
+resampling. `WaveformToMel` caches the STFT window and mel filter bank and runs
+the equivalent STFT + matmul directly (same result as torchaudio
+`MelSpectrogram`), avoiding repeated transform dispatch in the hot path.
+
 ---
 
 ### ParquetImageDataset

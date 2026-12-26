@@ -5,7 +5,13 @@ from .tinycorpus import (
     detect_dataset_type, resolve_dataset_type,
 )
 from .image    import (
+    ImageDataset, ParquetImageDataset, TarImageDataset,
     ImageDatasetItem, ImageRecord, load_image,
+)
+from .audio    import (
+    AudioDataset, TarAudioDataset, TarAudioIterableDataset,
+    AudioItem, AudioToWaveform, WaveformToMel,
+    load_audio, collate_audio_items,
 )
 from .chunked  import ChunkedTokenStream
 
@@ -41,6 +47,14 @@ __all__ = [
     'ImageDatasetItem',
     'ImageRecord',
     'load_image',
+    'AudioDataset',
+    'TarAudioDataset',
+    'TarAudioIterableDataset',
+    'AudioItem',
+    'AudioToWaveform',
+    'WaveformToMel',
+    'load_audio',
+    'collate_audio_items',
     'ChunkedTokenStream',
     'DataViewer',
     'preview_fields'

@@ -720,6 +720,22 @@ pipeline.train(dataset, num_epochs=10, use_amp=True)
 
 `AudioDataset` 支持三种目录布局：类别文件夹（`root/<class>/*.wav`，自动生成 `classes`）、
 平铺目录（无标签）以及 CSV/TSV/JSONL manifest（含 `audio`/`path` 与可选 `label` 列）。
+也支持直接读取 TAR 归档（`.tar`、`.tar.gz`/`.tgz` 等）：`AudioDataset('data/audio.tar.gz', ...)`
+会自动返回 `TarAudioDataset`，压缩包首次使用时解压到 `<归档目录>/.codon_cache/archives/`
+并按路径/大小/mtime/扩展名缓存；也可以用 `mode='direct'` 直接随机读取未压缩 `.tar`。
+manifest 路径支持相对/前缀路径（精确路径、后缀或唯一 basename 匹配），Wenet 风格
+`utt_id wav_path txt_path` 的 `.lst` 列表也可直接使用，缺失成员默认跳过
+（`skip_missing=True`）。需要单遍流式读取压缩包时使用 `TarAudioIterableDataset`：
+
+```python
+from codon.data.audio import AudioDataset, TarAudioIterableDataset, AudioToWaveform
+
+waveform = AudioToWaveform(sample_rate=16000, duration=1.0)
+dataset = AudioDataset('./data/audio.tar.gz', sample_rate=16000, transforms=waveform)
+stream = TarAudioIterableDataset('./data/audio.tar.gz', sample_rate=16000,
+                                 transforms=waveform, shuffle_buffer=256)
+```
+
 常用组合：
 
 ```python
@@ -737,9 +753,11 @@ dataset = AudioDataset('./data/audio', sample_rate=44100, transforms=[
 ])
 ```
 
-`AudioToWaveform` 负责单声道/定长（短补零、长截断），`WaveformToMel` 懒加载 torchaudio
-的 MelSpectrogram 并输出 `log10(clamp(mel, min=1e-10))`，不足 `max_frames` 以 `-10` 补齐。
+`AudioToWaveform` 负责单声道/定长（短补零、长截断），`WaveformToMel` 缓存 torchaudio
+的 MelSpectrogram 组件并输出 `log10(clamp(mel, min=1e-10))`，不足 `max_frames` 以 `-10` 补齐。
 `collate_audio_items` 会把 batch 整理为 `AudioItem(audio=[B,C,T], label=[B]|None, path=None)`。
+当 transform 列表中首个变换为固定裁剪的 `AudioToWaveform` 时，音频数据集只解码所需
+前缀样本（`load_audio(..., num_samples=N)`），避免对长音频做无用的全量解码。
 
 ### CLI
 
