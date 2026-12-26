@@ -284,6 +284,7 @@ CausalConvTranspose(
 | kernel_size | int or tuple | Kernel size(s) |
 | dilation | int or tuple | Dilation factor(s) |
 | history_frames | int | `floor(dilation_last * (kernel_size_last - 1) / stride_last)`; number of past input frames along the last spatial axis cached by the streaming state |
+| output_overlap | int | `dilation_last * (kernel_size_last - 1) - (stride_last - 1)`; number of output samples from already consumed frames that spill into the next chunk |
 
 #### forward()
 
@@ -317,14 +318,20 @@ with torch.no_grad():
 ```
 
 `CausalConvTransposeState.history` caches the last `history_frames` input
-frames; `reset()` clears it, `to(device=..., dtype=...)` moves it, and
+frames for inspection, while `CausalConvTransposeState.tail` caches the
+`output_overlap` future output samples contributed by already consumed
+frames. Streaming convolves only the new chunk and folds in `tail`, instead
+of re-running the transposed convolution on `history + x`, which avoids
+recomputing `history_frames * stride_last` output samples per chunk.
+`reset()` clears both caches, `to(device=..., dtype=...)` moves them, and
 `total` counts consumed input frames along the last spatial axis. For
 `dim > 1`, streaming chunks are split along the **last** spatial axis
 (e.g. width for 2D inputs); preceding spatial axes must keep the same size in
 every chunk, and the history shape is
 `[Batch, in_channels, *other_spatial, history_frames]` (allocated lazily on
-the first streaming call). Streaming equivalence assumes deterministic layers
-(use `eval()` with BatchNorm/Dropout).
+the first streaming call) and the tail shape is
+`[Batch, out_channels, *out_spatial, output_overlap]`. Streaming equivalence
+assumes deterministic layers (use `eval()` with BatchNorm/Dropout).
 
 ```python
 from codon.block import CausalConvTranspose

@@ -361,6 +361,33 @@ class TestCausalConvTransposeChunk(unittest.TestCase):
         self.assertIs(state.reset(), state)
         self.assertIs(state.to(device='cpu'), state)
 
+    def test_state_tail_tracking(self):
+        torch.manual_seed(5)
+        conv = CausalConvTranspose(
+            2, 3, stride=2, kernel_size=4, weight_norm=False,
+        ).eval()
+        self.assertEqual(conv.output_overlap, 2)
+        state = conv.init_state(1)
+        self.assertEqual(tuple(state.tail.shape), (1, 3, 2))
+        self.assertEqual(int(torch.count_nonzero(state.tail)), 0)
+        x = torch.randn(1, 2, 5)
+        with torch.no_grad():
+            first = conv(x[..., :2], state=state)
+            self.assertEqual(state.total, 2)
+            self.assertGreater(int(torch.count_nonzero(state.tail)), 0)
+            empty = conv(x[..., 2:2], state=state)
+            self.assertEqual(empty.shape[-1], 0)
+            rest = conv(x[..., 2:], state=state)
+            actual = torch.cat((first, rest), dim=-1)
+            self.assertLess((actual - conv(x)).abs().max().item(), 1e-5)
+        state.reset()
+        self.assertEqual(state.total, 0)
+        self.assertEqual(int(torch.count_nonzero(state.history)), 0)
+        self.assertEqual(int(torch.count_nonzero(state.tail)), 0)
+        moved = conv.init_state(1)
+        self.assertIs(moved.to(device='cpu', dtype=torch.float64), moved)
+        self.assertEqual(moved.tail.dtype, torch.float64)
+
 
 class TestCausalConvTransposeND(unittest.TestCase):
     def test_dim2_matches_reference_and_streaming(self):

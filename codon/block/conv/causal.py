@@ -48,15 +48,24 @@ class CausalConvTransposeState:
             and is allocated lazily on the first streaming call.
         total (int): Number of input frames consumed along the last spatial axis.
         batch_size (int, optional): Batch size recorded by ``init_state``.
+        tail (torch.Tensor, optional): Cached future overlap of already
+            consumed frames, shape
+            ``[Batch, out_channels, *out_spatial, output_overlap]``. It lets
+            streaming run the transposed convolution only on the new chunk
+            instead of recomputing it on the cached history as well. Allocated
+            lazily for ``dim > 1``.
     '''
     history: Optional[torch.Tensor] = None
     total: int = 0
     batch_size: Optional[int] = None
+    tail: Optional[torch.Tensor] = None
 
     def reset(self) -> 'CausalConvTransposeState':
         '''Resets the state to the beginning of a sequence.'''
         if self.history is not None:
             self.history.zero_()
+        if self.tail is not None:
+            self.tail.zero_()
         self.total = 0
         return self
 
@@ -65,6 +74,8 @@ class CausalConvTransposeState:
         '''Moves the cached history to a device / dtype.'''
         if self.history is not None:
             self.history = self.history.to(device=device, dtype=dtype)
+        if self.tail is not None:
+            self.tail = self.tail.to(device=device, dtype=dtype)
         return self
 
 
@@ -537,6 +548,9 @@ class CausalConvTranspose(BasicModel):
         kernel_size (int or tuple): Kernel size(s).
         dilation (int or tuple): Dilation factor(s).
         history_frames (int): Number of past input frames kept in the state.
+        output_overlap (int): Number of output samples produced by already
+            consumed frames that spill past the current chunk boundary
+            (``dilation_last * (kernel_size_last - 1) - (stride_last - 1)``).
     '''
 
     def __init__(
@@ -610,6 +624,10 @@ class CausalConvTranspose(BasicModel):
         self.history_frames = (
             (self._kernel_size[-1] - 1) * self._dilation[-1]
         ) // self._stride[-1]
+        self.output_overlap = (
+            (self._kernel_size[-1] - 1) * self._dilation[-1]
+            - (self._stride[-1] - 1)
+        )
 
         conv_cls = (
             nn.ConvTranspose1d, nn.ConvTranspose2d, nn.ConvTranspose3d,
@@ -652,15 +670,18 @@ class CausalConvTranspose(BasicModel):
                 batch_size, self.in_channels, self.history_frames,
                 device=device, dtype=dtype,
             )
+        tail = None
+        if self.dim == 1 and self.output_overlap > 0:
+            tail = torch.zeros(
+                batch_size, self.out_channels, self.output_overlap,
+                device=device, dtype=dtype,
+            )
         return CausalConvTransposeState(
-            history=history, total=0, batch_size=batch_size,
+            history=history, total=0, batch_size=batch_size, tail=tail,
         )
 
-    def _forward_chunk(
-        self,
-        x: torch.Tensor,
-        history: Optional[torch.Tensor],
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    def _forward_stateless(self, x: torch.Tensor) -> torch.Tensor:
+        '''Full-sequence forward without streaming state.'''
         batch, channels = x.shape[0], x.shape[1]
         if channels != self.in_channels:
             raise ValueError(
@@ -673,18 +694,53 @@ class CausalConvTranspose(BasicModel):
             for size, stride in zip(other_shape, self._stride[:-1])
         )
         if length == 0:
-            if history is not None:
-                new_history = history
-            else:
-                new_history = x.new_zeros(
-                    (batch, channels, *other_shape, self.history_frames)
-                )
-            return (
-                x.new_empty((batch, self.out_channels, *out_spatial, 0)),
-                new_history,
+            return x.new_empty((batch, self.out_channels, *out_spatial, 0))
+        out = self.conv(x)
+        if self.dim > 1:
+            for axis, size in enumerate(out_spatial, start=2):
+                out = out.narrow(axis, 0, size)
+        out = out.narrow(-1, 0, length * self._stride[-1])
+        expected_shape = (
+            batch, self.out_channels, *out_spatial,
+            length * self._stride[-1],
+        )
+        if tuple(out.shape) != expected_shape:
+            raise RuntimeError(
+                'internal causal transpose chunk mismatch: expected '
+                f'{expected_shape}, got {tuple(out.shape)}'
             )
+        return out
 
+    def _forward_chunk_stream(
+        self,
+        x: torch.Tensor,
+        history: Optional[torch.Tensor],
+        tail: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        '''One streaming chunk using the cached future overlap.
+
+        Instead of re-running the transposed convolution on the cached input
+        history, it runs only on the new chunk and adds the cached ``tail`` of
+        previous frames at the chunk start. The new tail is the chunk's own
+        future overlap plus the unconsumed remainder of the old tail.
+        '''
+        batch, channels = x.shape[0], x.shape[1]
+        if channels != self.in_channels:
+            raise ValueError(
+                f'expected {self.in_channels} input channels, got {channels}'
+            )
+        length = x.shape[-1]
+        other_shape = x.shape[2:-1]
+        out_spatial = tuple(
+            size * stride
+            for size, stride in zip(other_shape, self._stride[:-1])
+        )
         frames = self.history_frames
+        overlap = self.output_overlap
+        stride_last = self._stride[-1]
+
+        # Keep ``history`` for state inspection and compatibility; the
+        # streaming computation itself uses the cached output ``tail``.
         if frames > 0:
             expected_history_shape = (batch, channels, *other_shape, frames)
             if history is None:
@@ -696,39 +752,104 @@ class CausalConvTranspose(BasicModel):
                 )
             elif history.device != x.device or history.dtype != x.dtype:
                 history = history.to(device=x.device, dtype=x.dtype)
-            buffer = torch.cat((history, x), dim=-1)
-            full_out = self.conv(buffer)
-            stride_last = self._stride[-1]
-            start = frames * stride_last
-            end = start + length * stride_last
-            slices = [slice(None), slice(None)]
-            slices.extend(slice(0, size) for size in out_spatial)
-            slices.append(slice(start, end))
-            out = full_out[tuple(slices)]
-            new_history = buffer[..., -frames:].detach()
+        elif history is not None and history.numel() > 0:
+            raise ValueError(
+                'expected empty state history for history_frames=0, '
+                f'got {tuple(history.shape)}'
+            )
         else:
-            if history is not None and history.numel() > 0:
+            history = None
+
+        if overlap > 0:
+            expected_tail_shape = (
+                batch, self.out_channels, *out_spatial, overlap,
+            )
+            if tail is None:
+                tail = x.new_zeros(expected_tail_shape)
+            elif tuple(tail.shape) != expected_tail_shape:
                 raise ValueError(
-                    f'expected empty state history for history_frames=0, '
-                    f'got {tuple(history.shape)}'
+                    f'state tail shape must be {expected_tail_shape}, '
+                    f'got {tuple(tail.shape)}'
                 )
-            full_out = self.conv(x)
-            slices = [slice(None), slice(None)]
-            slices.extend(slice(0, size) for size in out_spatial)
-            slices.append(slice(0, length * self._stride[-1]))
-            out = full_out[tuple(slices)]
+            elif tail.device != x.device or tail.dtype != x.dtype:
+                tail = tail.to(device=x.device, dtype=x.dtype)
+        else:
+            if tail is not None and tail.numel() > 0:
+                raise ValueError(
+                    'expected empty state tail for output_overlap=0, '
+                    f'got {tuple(tail.shape)}'
+                )
+            tail = None
+
+        if length == 0:
+            return (
+                x.new_empty((batch, self.out_channels, *out_spatial, 0)),
+                history if frames > 0 else None,
+                tail,
+            )
+
+        if frames > 0:
+            if length >= frames:
+                new_history = x[..., length - frames:]
+            else:
+                new_history = torch.cat(
+                    (history[..., length:], x), dim=-1,
+                )
+        else:
             new_history = None
 
+        full_out = self.conv(x)
+        if self.dim > 1:
+            for axis, size in enumerate(out_spatial, start=2):
+                full_out = full_out.narrow(axis, 0, size)
+        out_len = length * stride_last
+
+        if overlap == 0:
+            new_tail = None
+            out = full_out.narrow(-1, 0, out_len)
+        else:
+            if full_out.shape[-1] != out_len + overlap:
+                raise RuntimeError(
+                    'internal causal transpose chunk mismatch: expected last '
+                    f'axis {out_len + overlap}, got {full_out.shape[-1]}'
+                )
+            bias = getattr(self.conv, 'bias', None)
+            bias_view = (
+                None if bias is None
+                else bias.view(1, -1, *([1] * self.dim))
+            )
+            if out_len >= overlap:
+                out = full_out.narrow(-1, 0, out_len).clone()
+                out[..., :overlap] = out[..., :overlap] + tail
+                new_tail = (
+                    full_out.narrow(-1, out_len, overlap) - bias_view
+                    if bias_view is not None
+                    else full_out.narrow(-1, out_len, overlap).clone()
+                )
+            else:
+                out = (
+                    full_out.narrow(-1, 0, out_len)
+                    + tail.narrow(-1, 0, out_len)
+                )
+                new_tail = (
+                    full_out.narrow(-1, out_len, overlap) - bias_view
+                    if bias_view is not None
+                    else full_out.narrow(-1, out_len, overlap).clone()
+                )
+                remaining = overlap - out_len
+                new_tail[..., :remaining] = (
+                    new_tail[..., :remaining] + tail[..., out_len:]
+                )
+
         expected_shape = (
-            batch, self.out_channels, *out_spatial,
-            length * self._stride[-1],
+            batch, self.out_channels, *out_spatial, out_len,
         )
         if tuple(out.shape) != expected_shape:
             raise RuntimeError(
-                f'internal causal transpose chunk mismatch: expected '
+                'internal causal transpose chunk mismatch: expected '
                 f'{expected_shape}, got {tuple(out.shape)}'
             )
-        return out, new_history
+        return out, new_history, new_tail
 
     def forward(
         self,
@@ -742,11 +863,14 @@ class CausalConvTranspose(BasicModel):
             x (torch.Tensor): Input tensor with shape
                 ``[Batch, in_channels, *spatial_dims]`` and ``dim + 2``
                 dimensions.
-            state (CausalConvTransposeState, optional): Streaming state. When
-                given, ``x`` is the next chunk along the last spatial axis of
-                the same sequence, and the state is updated in place with the
-                last ``history_frames`` input frames. When omitted, this is a
-                stateless full-sequence call.
+        state (CausalConvTransposeState, optional): Streaming state. When
+            given, ``x`` is the next chunk along the last spatial axis of
+            the same sequence, and the state is updated in place with the
+            last ``history_frames`` input frames and the cached output
+            overlap. Streaming runs the transposed convolution only on ``x``
+            and adds the cached overlap, avoiding recomputation of the
+            history frames. When omitted, this is a stateless full-sequence
+            call.
 
         Returns:
             torch.Tensor: Output
@@ -758,8 +882,7 @@ class CausalConvTranspose(BasicModel):
                 f'[Batch, Channels, *Spatial], got {tuple(x.shape)}'
             )
         if state is None:
-            out, _ = self._forward_chunk(x, None)
-            return out
+            return self._forward_stateless(x)
         if not isinstance(state, CausalConvTransposeState):
             raise TypeError(
                 f'state must be CausalConvTransposeState, '
@@ -772,7 +895,10 @@ class CausalConvTranspose(BasicModel):
                 f'state batch size {state.batch_size} does not match input '
                 f'batch size {x.shape[0]}'
             )
-        out, new_history = self._forward_chunk(x, state.history)
+        out, new_history, new_tail = self._forward_chunk_stream(
+            x, state.history, state.tail,
+        )
         state.history = None if new_history is None else new_history.detach()
+        state.tail = None if new_tail is None else new_tail.detach()
         state.total += x.shape[-1]
         return out
