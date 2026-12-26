@@ -29,6 +29,8 @@ class ImageConfig(CompileMixin, CheckpointMixin, OptimizerMixin):
     image_size: int = field(default=224)
     value_range: str = field(default='-11', description="Image value range: '-11' for [-1, 1] or '01' for [0, 1].")
     num_workers: int = field(default=0)
+    persistent_workers: bool = field(default=True)
+    prefetch_factor: int = field(default=2)
     batch_size: int = field(default=32)
     eval_every_epochs: Optional[int] = field(default=None)
 

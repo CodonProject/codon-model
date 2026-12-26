@@ -176,3 +176,34 @@ class AudioThroughputTest(unittest.TestCase):
         self.assertEqual([item.label for item in items], [0, 1])
         self.assertEqual(len(counter.calls), 2)
 
+    def test_pipeline_loader_persistent_workers_and_reuse(self) -> None:
+        config = SimpleNamespace(
+            device='cpu', seed=None, use_progress=False, save_every_steps=0,
+            learning_rate=0.0, max_steps=None, batch_size=2, num_workers=2,
+            persistent_workers=True, prefetch_factor=3, use_ema=False, compiled=False,
+        )
+        pipeline = _DummyPipeline(config)
+        dataset = _IndexDataset()
+        loader = pipeline._make_loader(dataset, shuffle=True)
+        self.assertIsInstance(loader, DataLoader)
+        self.assertTrue(loader.persistent_workers)
+        self.assertEqual(loader.prefetch_factor, 3)
+        epochs = pipeline.iterate_epochs(dataset)
+        self.assertIs(next(epochs), next(epochs))
+
+        stream_loader = pipeline._make_loader(_StreamDataset(), shuffle=True)
+        self.assertIsInstance(stream_loader, DataLoader)
+        self.assertEqual(stream_loader.prefetch_factor, 3)
+
+        config.persistent_workers = False
+        disabled = pipeline._make_loader(dataset, shuffle=True)
+        self.assertFalse(disabled.persistent_workers)
+
+        config.num_workers = 0
+        single = pipeline._make_loader(dataset, shuffle=True)
+        self.assertFalse(single.persistent_workers)
+        self.assertIsNone(single.prefetch_factor)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

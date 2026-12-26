@@ -29,6 +29,8 @@ class AudioConfig(CompileMixin, CheckpointMixin, OptimizerMixin):
     sample_rate: int = field(default=16000)
     duration: float = field(default=1.0, description='Training clip duration in seconds.')
     num_workers: int = field(default=0)
+    persistent_workers: bool = field(default=True)
+    prefetch_factor: int = field(default=2)
     batch_size: int = field(default=16)
     eval_every_epochs: Optional[int] = field(default=None)
 

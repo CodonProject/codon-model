@@ -1,6 +1,6 @@
 from codon import *
 
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, IterableDataset
 
 from codon.config import BasicConfig
 from codon.pipeline.base import BasicPipeline, resolve_compile_mode
@@ -256,6 +256,17 @@ class TaskPipelineBase(BasicPipeline):
             return dataset
         if isinstance(dataset, torch.utils.data.Dataset):
             num_workers = int(getattr(self.config, 'num_workers', 0) or 0)
+            if isinstance(dataset, IterableDataset):
+                shuffle = False
+            persistent_workers = (
+                bool(getattr(self.config, 'persistent_workers', True))
+                and num_workers > 0
+            )
+            prefetch_factor = None
+            if num_workers > 0:
+                prefetch_factor = int(getattr(self.config, 'prefetch_factor', 2) or 2)
+                if prefetch_factor <= 0:
+                    prefetch_factor = 2
             return DataLoader(
                 dataset,
                 batch_size=int(getattr(self.config, 'batch_size', 1) or 1),
@@ -263,6 +274,8 @@ class TaskPipelineBase(BasicPipeline):
                 num_workers=num_workers,
                 collate_fn=getattr(self, '_collate_fn', None),
                 pin_memory=(self.device.type == 'cuda'),
+                persistent_workers=persistent_workers,
+                prefetch_factor=prefetch_factor,
             )
         return dataset
 
@@ -271,9 +284,15 @@ class TaskPipelineBase(BasicPipeline):
         return iter(loader)
 
     def iterate_epochs(self, dataset: Any) -> Iterator[Iterator[Any]]:
-        if isinstance(dataset, (DataLoader, torch.utils.data.Dataset)):
+        if isinstance(dataset, DataLoader):
             while True:
-                yield self._make_loader(dataset, shuffle=True)
+                yield dataset
+        elif isinstance(dataset, torch.utils.data.Dataset):
+            # Reuse one loader across epochs so persistent workers are kept
+            # alive instead of paying worker startup cost every epoch.
+            loader = self._make_loader(dataset, shuffle=True)
+            while True:
+                yield loader
         else:
             while True:
                 yield dataset

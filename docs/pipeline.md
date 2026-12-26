@@ -680,7 +680,7 @@ pipeline.train(dataset, num_epochs=10, use_amp=True)
 
 | 任务 | 配置类 | 说明 |
 |------|--------|------|
-| 公共 | `ImageConfig` | `compiled`、优化器 / scheduler、`use_ema`、`ema_decay`、`batch_size`、`value_range`、`num_workers`、`ckpt_dir` |
+| 公共 | `ImageConfig` | `compiled`、优化器 / scheduler、`use_ema`、`ema_decay`、`batch_size`、`value_range`、`num_workers`、`persistent_workers`、`prefetch_factor`、`ckpt_dir` |
 | 分类 | `ImageClassificationConfig` | `backbone`、`backbone_kwargs`、`num_classes`、`feature_dim`、`dropout` |
 | 自编码 | `ImageAutoencoderConfig` | `autoencoder_type`、`autoencoder_kwargs` / `model_kwargs`、`recon_loss`、`recon_weight`、`quant_weight`、`perceptual_weight`、`adv_weight` |
 | 扩散 | `ImageDiffusionConfig` | `mode` (`pixel` / `latent`)、`diffusion_type` (`ddpm` / `flow`)、`num_train_timesteps`、`dit_kwargs`、`repa_weight`、`repa_depth`、`eval_guidance_scale`、`eval_num_steps` |
@@ -693,6 +693,9 @@ pipeline.train(dataset, num_epochs=10, use_amp=True)
   与冻结 DINOv3ViT 特征做负余弦对齐；`repa_encoder_kwargs` 透传给编码器构造。
 * `compiled` / `compile_mode` / `use_amp` / `grad_accum_steps` 与文本管线一致；
   `ckpt_dir` 下自动保存 `last.pt` / `final.pt`，`resume_from` 或 `train()` 自动恢复。
+* `num_workers > 0` 时默认复用 DataLoader 及其 worker（`persistent_workers=True`），
+  `prefetch_factor` 默认 2；`IterableDataset`（如 `TarAudioIterableDataset`）会自动
+  关闭 shuffle。`persistent_workers=False` 可以恢复为每个 epoch 新建 worker。
 
 旧的 `codon.kit.train.vision.auto_vision_train` 已移除，请使用
 `ImageAutoencoderPipeline`（训练步 / 梯度累积 / 检查点 / EMA / 评估均已内置）。
@@ -828,7 +831,7 @@ pipeline.train(dataset, num_epochs=10)
 
 | 任务 | 配置类 | 说明 |
 |------|--------|------|
-| 公共 | `AudioConfig` | `compiled`、优化器 / scheduler、`grad_accum_steps`、`use_ema` / `ema_decay` / `eval_use_ema`、`sample_rate`、`duration`、`batch_size`、`num_workers`、`ckpt_dir` |
+| 公共 | `AudioConfig` | `compiled`、优化器 / scheduler、`grad_accum_steps`、`use_ema` / `ema_decay` / `eval_use_ema`、`sample_rate`、`duration`、`batch_size`、`num_workers`、`persistent_workers`、`prefetch_factor`、`ckpt_dir` |
 | 分类 | `AudioClassificationConfig` | `encoder` (`whisper_tiny` / `ecapa_tdnn`)、`encoder_kwargs`、`num_classes`、`feature_dim`、`dropout`、`classifier_head` (`linear` / `cosine` / `aam`)、`aam_margin`、`aam_scale`、`pretrained`、`num_mel_bins`、`max_frames`、`n_fft`、`hop_length` |
 | 自编码 | `AudioAutoencoderConfig` | `autoencoder_type='dac'`、`model_kwargs`、`recon_loss` (`l1` / `l2` / `mse`)、`recon_weight`、`quant_weight` |
 | 扩散 | `AudioDiffusionConfig` | `mode` (`latent` / `waveform`)、`diffusion_type` (`ddpm` / `flow`)、`patch_size`、`num_classes`、`class_dropout_prob`、`autoencoder_type` / `autoencoder_kwargs`、`dit_kwargs`、`num_train_timesteps`、`beta_schedule`、`repa_weight`、`repa_depth`、`repa_encoder*`、`latent_scaling_factor`、`eval_guidance_scale` / `eval_num_steps` / `eval_num_samples` |
