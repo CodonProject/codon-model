@@ -711,7 +711,8 @@ pipeline.train(dataset, num_epochs=10, use_amp=True)
   log-mel，默认未加载远程权重，可通过 `pretrained=True`（或 CLI `--pretrained`）调用
   `from_remote()`（ECAPA-TDNN 会加载 SpeechBrain `spkrec-ecapa-voxceleb` 权重并自动
   remap key）；分类头支持 `linear`、`cosine`、`aam`（AAM-Softmax，可配 margin/scale）；
-* **autoencoder**：DAC 音频自编码器重建 + 量化损失（阶段一不做音频 GAN）；
+* **autoencoder**：音频自编码器重建（`autoencoder_type='dac'` 另含量化损失；
+  `autoencoder_type='causal_audio_vae'` 训练 42M CausalAudioVAE）；
 * **diffusion**：DiT 音频扩散，支持 `mode='waveform'` / `'latent'`（latent 模式用冻结的
   DAC 编码），`diffusion_type='ddpm'` / `'flow'`，采样支持 CFG，可选 WhisperTiny REPA。
 
@@ -778,6 +779,11 @@ python start/audio.py --task classification --data ./data/speech --encoder ecapa
 python start/audio.py --task autoencoder --data ./data/audio \
     --recon-loss l1 --recon-weight 1 --quant-weight 1 --epochs 10
 
+# CausalAudioVAE 自编码器（默认 16kHz / 1s；--random-crop 随机裁剪长音频）
+python start/audio.py --task autoencoder --data ./data/audio \
+    --autoencoder-type causal_audio_vae --sample-rate 16000 --random-crop \
+    --epochs 10 --batch-size 16
+
 # 波形空间 flow matching
 python start/audio.py --task diffusion --data ./data/audio --mode waveform \
     --diffusion-type flow --dit-kwargs '{"hidden_size":256,"depth":6,"num_heads":8}'
@@ -833,10 +839,10 @@ pipeline.train(dataset, num_epochs=10)
 |------|--------|------|
 | 公共 | `AudioConfig` | `compiled`、优化器 / scheduler、`grad_accum_steps`、`use_ema` / `ema_decay` / `eval_use_ema`、`sample_rate`、`duration`、`batch_size`、`num_workers`、`persistent_workers`、`prefetch_factor`、`ckpt_dir` |
 | 分类 | `AudioClassificationConfig` | `encoder` (`whisper_tiny` / `ecapa_tdnn`)、`encoder_kwargs`、`num_classes`、`feature_dim`、`dropout`、`classifier_head` (`linear` / `cosine` / `aam`)、`aam_margin`、`aam_scale`、`pretrained`、`num_mel_bins`、`max_frames`、`n_fft`、`hop_length` |
-| 自编码 | `AudioAutoencoderConfig` | `autoencoder_type='dac'`、`model_kwargs`、`recon_loss` (`l1` / `l2` / `mse`)、`recon_weight`、`quant_weight` |
+| 自编码 | `AudioAutoencoderConfig` | `autoencoder_type` (`dac` / `causal_audio_vae`)、`model_kwargs`、`recon_loss` (`l1` / `l2` / `mse`)、`recon_weight`、`quant_weight` |
 | 扩散 | `AudioDiffusionConfig` | `mode` (`latent` / `waveform`)、`diffusion_type` (`ddpm` / `flow`)、`patch_size`、`num_classes`、`class_dropout_prob`、`autoencoder_type` / `autoencoder_kwargs`、`dit_kwargs`、`num_train_timesteps`、`beta_schedule`、`repa_weight`、`repa_depth`、`repa_encoder*`、`latent_scaling_factor`、`eval_guidance_scale` / `eval_num_steps` / `eval_num_samples` |
 
-* 默认采样率 / 时长：分类 `16kHz / 30s`，自编码与 latent 扩散 `44.1kHz / 1s`，波形扩散默认
+* 默认采样率 / 时长：分类 `16kHz / 30s`，自编码与 latent 扩散 `44.1kHz / 1s`（`causal_audio_vae` 自编码默认 `16kHz`），波形扩散默认
   `16kHz / 1s`（均可在配置或 CLI 中覆盖）；分类 `num_classes` 缺失时 CLI 会用
   `dataset.classes` 数量自动填充。
 * 分类头：`linear` 为普通线性层；`cosine` 为无 margin 的缩放余弦头；`aam` 为

@@ -40,6 +40,9 @@ def build_audio_autoencoder(autoencoder_type: str, kwargs: Any = None):
     if name == 'dac':
         from codon.impl.dac import DAC
         return DAC(**params)
+    if name in ('causal_audio_vae', 'causal-audio-vae'):
+        from codon.block.vae import CausalAudioVAE
+        return CausalAudioVAE(**params)
     raise ValueError(f'unsupported audio autoencoder type: {autoencoder_type!r}')
 
 

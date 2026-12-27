@@ -172,6 +172,15 @@ class TestAudioData(AudioTestBase):
 
 
 class TestAudioAutoencoderPipeline(AudioTestBase):
+    def test_causal_audio_vae_builder(self) -> None:
+        from codon.block.vae import CausalAudioVAE
+        from codon.pipeline.audio.common import build_audio_autoencoder
+
+        model = build_audio_autoencoder('causal_audio_vae', {'sample_rate': 16000})
+        self.assertIsInstance(model, CausalAudioVAE)
+        self.assertEqual(model.hop_length, 320)
+        self.assertEqual(model.parameter_counts()['total'], 42_000_000)
+
     def test_dac_autoencoder_train_eval_and_reconstruct(self) -> None:
         model_kwargs = {
             'encoder_dim': 4,

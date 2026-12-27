@@ -8,7 +8,7 @@ import math
 
 
 class AudioAutoencoderPipeline(AudioPipelineBase):
-    '''Train an audio autoencoder (currently DAC) with reconstruction + quantization losses.'''
+    '''Train an audio autoencoder (DAC or CausalAudioVAE) with reconstruction (+ quantization) losses.'''
 
     def __init__(
         self,

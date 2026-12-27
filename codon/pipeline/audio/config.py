@@ -39,7 +39,9 @@ class AudioConfig(CompileMixin, CheckpointMixin, OptimizerMixin):
 class AudioAutoencoderConfig(AudioConfig):
     sample_rate: int = field(default=44100)
     duration: float = field(default=1.0)
-    autoencoder_type: str = field(default='dac', description="Audio autoencoder family (currently 'dac').")
+    autoencoder_type: str = field(
+        default='dac', description="Audio autoencoder family ('dac' or 'causal_audio_vae')."
+    )
     model_kwargs: Any = field(default_factory=dict)
     recon_loss: str = field(default='l1', description="Reconstruction loss: 'l1', 'l2' or 'mse'.")
     recon_weight: float = field(default=1.0)

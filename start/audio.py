@@ -162,6 +162,10 @@ def main() -> None:
     if sample_rate is None:
         if args.task == 'classification' or (args.task == 'diffusion' and args.mode == 'waveform'):
             sample_rate = 16000
+        elif args.task == 'autoencoder' and args.autoencoder_type.lower() in (
+            'causal_audio_vae', 'causal-audio-vae'
+        ):
+            sample_rate = 16000
         else:
             sample_rate = 44100
     if duration is None:
