@@ -45,6 +45,7 @@
 
 - `params.py`：解析参数量公式、默认配置、`find_encoder_configs` / `find_decoder_configs` 搜索。
 - `model.py`：基于 `codon.block` 组件的 PyTorch 原型实现（encoder / decoder / wrapper）。
+- `train.py`：直接训练 `research.model.CausalAudioVAE` 的独立 PyTorch 训练脚本（不依赖 `codon.pipeline`）。
 - `verify_params.py`：用真实 `nn.Module` 计数并做最小前向形状检查。
 - `search_params.py`：打印精确配置与候选项。
 
@@ -126,6 +127,43 @@ encoder == 24,000,000
 decoder == 18,000,000
 total   == 42,000,000
 ```
+
+## 直接训练（`research/train.py`）
+
+`research/train.py` 直接调用 `research.model.CausalAudioVAE.forward` 做
+`waveform -> reconstruction -> L1/MSE` 训练，不经过 `codon.pipeline`。默认读取
+`D:\Datasets\Wenet_Sub`，也可以用 `--data` 指定目录、`tar.gz` 归档或 manifest 数据根目录。
+
+```powershell
+# 默认配置：1000 步，micro-batch 4 × grad_accum 4（等效 batch 16），bf16 AMP
+python research\train.py
+
+# 指定数据和输出目录
+python research\train.py --data D:\Datasets\Wenet_Sub `
+    --output-dir research\checkpoints\direct `
+    --max-steps 1000 --batch-size 4 --grad-accum 4 --save-every 250
+
+# 从本脚本的检查点恢复（继续 step / optimizer / scheduler / scaler / RNG）
+python research\train.py --resume research\checkpoints\direct\last.pt
+
+# 只加载已有权重（例如之前 audio pipeline 训练出的检查点），优化器重新开始
+python research\train.py --init-from research\checkpoints\wenet_causal_audio_vae\last.pt `
+    --output-dir research\checkpoints\direct_from_pipeline
+```
+
+常用参数：
+
+- 数据：`--sample-rate 16000 --duration 1.0 --random-crop/--no-random-crop`
+- 训练：`--max-steps`、`--batch-size`（单次前向大小）、`--grad-accum`（累积次数，等效 batch = 两者乘积）、`--lr`、`--weight-decay`、`--warmup-steps`、`--min-lr-ratio`、`--grad-clip`
+- 精度/设备：`--amp/--no-amp`、`--amp-dtype bf16|fp16`、`--device auto|cpu|cuda:0`
+- 保存：`--output-dir`（默认 `research/checkpoints/direct`）、`--save-every 250`、`--keep-last 3`、`--log-every 10`
+- 结构覆盖：`--encoder-config '{"num_layers":14}'`、`--decoder-config '{"final_bias":false}'`（JSON 覆盖默认配置）
+
+保存文件：`last.pt`（最近一次）、`step_XXXXXXX.pt`（周期检查点，保留最近 `--keep-last` 个）、
+`final.pt`（训练结束）以及中断时的 `interrupted.pt`。检查点格式包含模型、优化器、scheduler、
+scaler、RNG 状态、step/epoch、当前配置和 loss；`--init-from` 也支持从 audio pipeline 的
+`payload['model']` 读取权重。首次访问 `Wenet_Sub` 时数据集会自动解压两个 `tar.gz` 到
+`.codon_cache`，需要预留数分钟和磁盘空间。
 
 ## 备注
 
