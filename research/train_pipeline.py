@@ -49,6 +49,7 @@ from pathlib import Path
 from typing import Optional
 
 import torch
+import torch.nn.functional as F
 from tqdm import tqdm
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -352,23 +353,37 @@ class MelSampleCallback(Callback):
         if audio.ndim == 2:
             audio = audio.unsqueeze(0)
         use_ema = bool(getattr(pipeline.config, "eval_use_ema", True))
-        with torch.no_grad(), pipeline._ema_context(use_ema):
-            output = pipeline.model(audio, sample_rate=self.sample_rate)
+        was_training = pipeline.model.training
+        pipeline.model.eval()
+        try:
+            with torch.no_grad(), pipeline._ema_context(use_ema):
+                output = pipeline.model(audio, sample_rate=self.sample_rate)
+        finally:
+            pipeline.model.train(was_training)
         reconstructed = output.reconstruction.detach().to("cpu", torch.float32)
         original = audio[:1].detach().to("cpu", torch.float32)
         length = min(original.shape[-1], reconstructed.shape[-1])
         original = original[..., :length]
         reconstructed = reconstructed[..., :length]
-        signal = original.pow(2).mean()
-        noise = (reconstructed - original).pow(2).mean()
+        shift = max(0, int(getattr(pipeline.model, "hop_length", 0) or 0))
+        aligned_original = original
+        aligned_reconstructed = reconstructed
+        if shift > 0 and length > shift:
+            aligned_original = original[..., :-shift]
+            aligned_reconstructed = reconstructed[..., shift:]
+            # Shift the reconstruction back onto the original timeline so the
+            # two wav files line up sample-for-sample when listened to together.
+            reconstructed = F.pad(aligned_reconstructed, (0, shift))
+        signal = aligned_original.pow(2).mean()
+        noise = (aligned_reconstructed - aligned_original).pow(2).mean()
         snr = float(10.0 * torch.log10((signal / (noise + 1e-8)).clamp(min=1e-8)))
         sample_dir = self.directory / f"step_{step:08d}"
         _write_wav(sample_dir / "original.wav", original[0], self.sample_rate)
         _write_wav(sample_dir / "reconstructed.wav", reconstructed[0], self.sample_rate)
         _save_mel_comparison(
             sample_dir / "mel_comparison.png",
-            original[0],
-            reconstructed[0],
+            aligned_original[0],
+            aligned_reconstructed[0],
             sample_rate=self.sample_rate,
             step=step,
             snr=snr,
@@ -405,7 +420,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="randomly crop long clips instead of taking their head",
     )
     parser.add_argument("--batch-size", type=int, default=4, help="micro-batch size per forward pass")
-    parser.add_argument("--grad-accum", type=int, default=4, help="gradient accumulation steps")
+    parser.add_argument(
+        "--grad-accum",
+        type=int,
+        default=4,
+        help="gradient accumulation steps (effective batch = batch-size * grad-accum)",
+    )
     parser.add_argument(
         "--epochs",
         type=int,
@@ -422,7 +442,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--steps-per-epoch",
         type=int,
         default=None,
-        help="optimizer steps per pass over the data (default: one full pass = ceil(len(dataset)/batch_size))",
+        help="optimizer steps per pass over the data "
+        "(default: one full pass = ceil(len(dataset)/(batch_size*grad_accum)))",
     )
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--persistent-workers", action=argparse.BooleanOptionalAction, default=True)
@@ -547,6 +568,8 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise SystemExit(f"--sample-index must be non-negative, got {args.sample_index}")
     if args.steps_per_epoch is not None and args.steps_per_epoch <= 0:
         raise SystemExit(f"--steps-per-epoch must be positive, got {args.steps_per_epoch}")
+    if args.schedule_steps is not None and args.schedule_steps <= 0:
+        raise SystemExit(f"--schedule-steps must be positive, got {args.schedule_steps}")
     if args.num_workers > 0 and args.prefetch_factor <= 0:
         raise SystemExit(f"--prefetch-factor must be positive, got {args.prefetch_factor}")
     if not 0.0 <= args.min_lr_ratio <= 1.0:
@@ -577,6 +600,46 @@ def _resolve_end_epoch(
     if args.max_steps is not None:
         return start_epoch + math.ceil((args.max_steps - start_step) / steps_per_epoch)
     return start_epoch + UNLIMITED_EPOCHS
+
+
+def _resolve_effective_batch_size(args: argparse.Namespace) -> int:
+    """Effective optimizer-step batch: micro-batch times gradient accumulation."""
+    return int(args.batch_size) * int(args.grad_accum)
+
+
+def _resolve_steps_per_epoch(args: argparse.Namespace, dataset_len: Optional[int]) -> int:
+    """Optimizer steps per pass, based on the effective (accumulated) batch size."""
+    effective_batch_size = _resolve_effective_batch_size(args)
+    batches_per_epoch = (
+        max(1, math.ceil(dataset_len / effective_batch_size)) if dataset_len is not None else None
+    )
+    if args.steps_per_epoch is not None:
+        steps_per_epoch = args.steps_per_epoch
+        if batches_per_epoch is not None:
+            steps_per_epoch = min(steps_per_epoch, batches_per_epoch)
+    elif batches_per_epoch is not None:
+        steps_per_epoch = batches_per_epoch
+    else:
+        raise SystemExit(
+            "the dataset does not define __len__; pass --steps-per-epoch to set the "
+            "number of optimizer steps per pass"
+        )
+    if steps_per_epoch <= 0:
+        raise SystemExit("steps per epoch must be positive")
+    return int(steps_per_epoch)
+
+
+def _resolve_schedule_steps(args: argparse.Namespace, steps_per_epoch: int) -> int:
+    """Horizon of the warmup+cosine schedule; always bounded so warmup is applied."""
+    if args.schedule_steps is not None:
+        return int(args.schedule_steps)
+    if args.max_steps is not None and args.epochs is not None:
+        return min(args.max_steps, args.epochs * steps_per_epoch)
+    if args.max_steps is not None:
+        return args.max_steps
+    if args.epochs is not None:
+        return args.epochs * steps_per_epoch
+    return DEFAULT_SCHEDULE_STEPS
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -649,35 +712,22 @@ def main(argv: Optional[list[str]] = None) -> int:
                 f"could not load the sample clip at --sample-index {args.sample_index}: {exc}"
             ) from exc
 
-    batches_per_epoch = (
-        max(1, math.ceil(dataset_len / args.batch_size)) if dataset_len is not None else None
-    )
-    if args.steps_per_epoch is not None:
-        steps_per_epoch = args.steps_per_epoch
-        if batches_per_epoch is not None:
-            steps_per_epoch = min(steps_per_epoch, batches_per_epoch)
-    elif batches_per_epoch is not None:
-        steps_per_epoch = batches_per_epoch
-    else:
-        raise SystemExit(
-            "the dataset does not define __len__; pass --steps-per-epoch to set the "
-            "number of optimizer steps per pass"
-        )
-    if steps_per_epoch <= 0:
-        raise SystemExit("steps per epoch must be positive")
+    effective_batch_size = _resolve_effective_batch_size(args)
+    steps_per_epoch = _resolve_steps_per_epoch(args, dataset_len)
 
-    # Scheduler horizon: warmup + cosine needs a total step count.  It is the
-    # --max-steps cap when given, otherwise the step count implied by --epochs.
-    # With neither bound the run is unlimited and the pipeline keeps a constant
-    # learning rate (no warmup/cosine schedule).
+    # Run bound used only for the progress-bar total; None means unlimited.
     if args.max_steps is not None and args.epochs is not None:
-        schedule_steps = min(args.max_steps, args.epochs * steps_per_epoch)
+        run_steps = min(args.max_steps, args.epochs * steps_per_epoch)
     elif args.max_steps is not None:
-        schedule_steps = args.max_steps
+        run_steps = args.max_steps
     elif args.epochs is not None:
-        schedule_steps = args.epochs * steps_per_epoch
+        run_steps = args.epochs * steps_per_epoch
     else:
-        schedule_steps = None
+        run_steps = None
+    # The pipeline creates its warmup+cosine scheduler only when max_steps is
+    # set, so pass the schedule horizon even for unlimited runs. Training is
+    # still only bounded by --epochs / StopAtStep (--max-steps).
+    schedule_steps = _resolve_schedule_steps(args, steps_per_epoch)
 
     # Console output is produced only by callbacks registered below: the
     # framework's own ProgressBar / AutoCheckpoint are disabled in the config
@@ -795,11 +845,12 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     max_steps_text = "unlimited" if args.max_steps is None else str(args.max_steps)
     epochs_text = "unlimited" if args.epochs is None else str(args.epochs)
-    schedule_text = "constant" if schedule_steps is None else f"cosine({schedule_steps})"
+    schedule_text = f"warmup({args.warmup_steps})+cosine({schedule_steps})"
     dataset_text = dataset_len if dataset_len is not None else "unknown"
     sample_text = f" | sample every {args.sample_every}" if args.sample_every > 0 else ""
     print(
-        f"train: {dataset_text} clips | batch {args.batch_size} x accum {args.grad_accum} | "
+        f"train: {dataset_text} clips | batch {args.batch_size} x accum {args.grad_accum} "
+        f"(effective {effective_batch_size}) | "
         f"steps/epoch {steps_per_epoch} | epochs {epochs_text} | max steps {max_steps_text} | "
         f"lr {schedule_text} | device {device}{sample_text}",
         flush=True,

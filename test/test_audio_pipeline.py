@@ -477,20 +477,43 @@ class TestResearchPipelineAdapter(AudioTestBase):
 
 
     def test_parser_has_no_default_step_limit(self) -> None:
-        from research.train_pipeline import UNLIMITED_EPOCHS, _resolve_end_epoch, build_parser
+        from research.train_pipeline import (
+            DEFAULT_SCHEDULE_STEPS,
+            UNLIMITED_EPOCHS,
+            _resolve_effective_batch_size,
+            _resolve_end_epoch,
+            _resolve_schedule_steps,
+            _resolve_steps_per_epoch,
+            build_parser,
+        )
 
         defaults = build_parser().parse_args([])
         self.assertIsNone(defaults.max_steps)
         self.assertIsNone(defaults.epochs)
+        self.assertIsNone(defaults.schedule_steps)
         self.assertEqual(defaults.log_every, 0)
         self.assertEqual(defaults.sample_every, 500)
         self.assertEqual(defaults.sample_index, 0)
+        # --batch-size is the micro-batch; the pipeline receives the effective
+        # accumulated batch and splits it into grad_accum forward chunks.
+        self.assertEqual(_resolve_effective_batch_size(defaults), 16)
+        self.assertEqual(_resolve_steps_per_epoch(defaults, 1600), 100)
+        self.assertEqual(_resolve_steps_per_epoch(defaults, 1), 1)
+        capped = build_parser().parse_args(['--steps-per-epoch', '250'])
+        self.assertEqual(_resolve_steps_per_epoch(capped, 1600), 100)
+        shorter = build_parser().parse_args(['--steps-per-epoch', '50'])
+        self.assertEqual(_resolve_steps_per_epoch(shorter, 1600), 50)
+        # Unlimited runs still get warmup + cosine over a finite default horizon.
+        self.assertEqual(_resolve_schedule_steps(defaults, 100), DEFAULT_SCHEDULE_STEPS)
         from research.train_pipeline import _validate_args
 
         invalid = build_parser().parse_args([])
         invalid.sample_every = -1
         with self.assertRaises(SystemExit):
             _validate_args(invalid)
+        invalid_schedule = build_parser().parse_args(['--schedule-steps', '0'])
+        with self.assertRaises(SystemExit):
+            _validate_args(invalid_schedule)
         self.assertEqual(
             _resolve_end_epoch(defaults, start_epoch=2, start_step=5, steps_per_epoch=3),
             2 + UNLIMITED_EPOCHS,
@@ -500,10 +523,14 @@ class TestResearchPipelineAdapter(AudioTestBase):
         self.assertEqual(
             _resolve_end_epoch(bounded, start_epoch=0, start_step=0, steps_per_epoch=3), 2
         )
+        self.assertEqual(_resolve_schedule_steps(bounded, 3), 6)
         steps_only = build_parser().parse_args(['--max-steps', '10'])
         self.assertEqual(
             _resolve_end_epoch(steps_only, start_epoch=0, start_step=0, steps_per_epoch=3), 4
         )
+        self.assertEqual(_resolve_schedule_steps(steps_only, 3), 10)
+        scheduled = build_parser().parse_args(['--schedule-steps', '50'])
+        self.assertEqual(_resolve_schedule_steps(scheduled, 3), 50)
 
     def test_quiet_progress_and_checkpoint_callbacks(self) -> None:
         import contextlib
@@ -647,6 +674,93 @@ class TestResearchPipelineAdapter(AudioTestBase):
                     self.assertEqual(handle.getnchannels(), 1)
                     self.assertEqual(handle.getframerate(), 16000)
                     self.assertEqual(handle.getnframes(), 800)
+
+    def test_research_pipeline_scores_aligned_reconstruction(self) -> None:
+        import math
+
+        from research.model import align_reconstruction
+        from research.train_pipeline import (
+            PipelineCausalAudioVAE,
+            ResearchAudioAutoencoderPipeline,
+        )
+
+        recon = torch.arange(10.0).reshape(1, 1, 10)
+        target = torch.arange(10.0, 20.0).reshape(1, 1, 10)
+        aligned_recon, aligned_target = align_reconstruction(recon, target, 3)
+        self.assertEqual(aligned_recon.shape, (1, 1, 7))
+        self.assertTrue(torch.equal(aligned_recon, recon[..., 3:]))
+        self.assertTrue(torch.equal(aligned_target, target[..., :-3]))
+        short = torch.ones(1, 1, 4)
+        self.assertIs(align_reconstruction(short, short, 4)[0], short)
+        with self.assertRaises(ValueError):
+            align_reconstruction(torch.ones(1, 1, 4), torch.ones(1, 1, 5), 2)
+
+        encoder_config = {
+            'input_channels': 1,
+            'stem_channels': (8, 16),
+            'model_dim': 32,
+            'num_layers': 2,
+            'num_heads': 2,
+            'swiglu_hidden': 64,
+            'latent_dim': 8,
+            'kernel_size': 3,
+            'strides': (4, 4, 4),
+            'window_size': 8,
+        }
+        decoder_config = {
+            'latent_dim': 8,
+            'model_dim': 32,
+            'up_channels': (32, 16, 8),
+            'num_res_blocks': (1, 1, 1),
+            'strides': (4, 4, 4),
+            'kernel_size': 3,
+            'final_kernel_size': 3,
+            'output_channels': 1,
+            'final_bias': True,
+        }
+        adapter = PipelineCausalAudioVAE(
+            encoder_config=encoder_config,
+            decoder_config=decoder_config,
+            sample_rate=16000,
+        )
+        config = AudioAutoencoderConfig(
+            autoencoder_type='causal_audio_vae',
+            model_kwargs={},
+            sample_rate=16000,
+            duration=0.05,
+            batch_size=2,
+            use_ema=False,
+            use_progress=False,
+            save_every_steps=0,
+            ckpt_dir=str(self.ckpt_dir),
+            device='cpu',
+            seed=0,
+        )
+        pipeline = ResearchAudioAutoencoderPipeline(config, model=adapter, callbacks=[])
+        self.assertEqual(pipeline._alignment_shift(), 64)
+        long_recon = torch.arange(200.0).reshape(1, 1, 200)
+        long_target = torch.arange(200.0, 400.0).reshape(1, 1, 200)
+        pair = pipeline._aligned_pair(long_recon, long_target)
+        self.assertEqual(pair[0].shape[-1], 136)
+        self.assertTrue(torch.equal(pair[0], long_recon[..., 64:]))
+        self.assertTrue(torch.equal(pair[1], long_target[..., :-64]))
+
+        audio = torch.randn(2, 1, 800)
+        output = adapter(audio, sample_rate=16000)
+        expected = torch.nn.functional.l1_loss(
+            *align_reconstruction(output.reconstruction, audio, adapter.hop_length)
+        )
+        actual = pipeline._recon_loss(output.reconstruction, audio)
+        self.assertTrue(torch.allclose(actual, expected))
+
+        metrics = pipeline.train(self.make_dataset(duration=0.05), num_epochs=1, steps_per_epoch=2)
+        self.assertIn('loss/train', metrics)
+        self.assertIn('loss/recon', metrics)
+        eval_metrics = pipeline.evaluate(self.make_dataset(duration=0.05))
+        self.assertIn('loss/eval', eval_metrics)
+        self.assertIn('snr/eval', eval_metrics)
+        self.assertTrue(math.isfinite(eval_metrics['loss/eval']))
+        self.assertTrue(math.isfinite(eval_metrics['snr/eval']))
 
 
 class TestAudioConfigAndCli(unittest.TestCase):

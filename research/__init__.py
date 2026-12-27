@@ -1,4 +1,4 @@
-"""Parameter-budget research prototypes for causal audio models."""
+"""Parameter-budget research prototypes for audio and image models."""
 
 from .model import (
     CausalAudioDecoderState,
@@ -8,6 +8,7 @@ from .model import (
     CausalAudioVAE,
     CausalAudioVAEState,
     CausalUpsampleState,
+    align_reconstruction,
     count_parameters,
 )
 from .params import (
@@ -25,6 +26,7 @@ __all__ = [
     "CausalAudioVAEEncoder",
     "CausalAudioEncoderState",
     "CausalUpsampleState",
+    "align_reconstruction",
     "DEFAULT_DECODER_CONFIG",
     "DEFAULT_ENCODER_CONFIG",
     "count_parameters",

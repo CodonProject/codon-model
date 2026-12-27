@@ -38,6 +38,13 @@ DEFAULT_DECODER_CONFIG: Dict[str, object] = {
     "final_bias": False,
 }
 
+WIDE_DECODER_CONFIG = {
+    **DEFAULT_DECODER_CONFIG,
+    "model_dim": 896,
+    "up_channels": (896, 672, 480, 320),
+}
+
+
 ENCODER_TARGET = 24_000_000
 DECODER_TARGET = 18_000_000
 TOTAL_TARGET = ENCODER_TARGET + DECODER_TARGET
