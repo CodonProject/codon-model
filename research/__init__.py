@@ -1,5 +1,6 @@
 """Parameter-budget research prototypes for audio and image models."""
 
+from .image_vae import ImagePosterior, TinyImageVAE
 from .speaker import SpeakerAudioVAE, SpeakerEmbedder
 from .model import (
     CausalAudioDecoderState,
@@ -20,6 +21,8 @@ from .params import (
 )
 
 __all__ = [
+    "ImagePosterior",
+    "TinyImageVAE",
     "SpeakerEmbedder",
     "SpeakerAudioVAE",
     "CausalAudioVAE",

@@ -300,6 +300,22 @@ with torch.inference_mode():
 
 每个新会话重新创建 state。输出与已有 VAE 同样需要考虑一帧延迟，训练对齐请使用 align_reconstruction。基础版含说话人编码器和条件投影共 44,534,976 个参数，保留 REPA 头时为 44,608,704。当前 wide 版加上这些模块会超过 50M，包装器会报错。
 
+## Tiny Image VAE
+
+[TinyImageVAE](image_vae.py) 独立于音频模型，共 26,243,523 个参数。输入是范围 [-1,1] 的 RGB 张量，空间压缩倍率为 16。编码器和解码器各有 4 个双向局部注意力块，窗口为 8×8。图像边缘自动补齐，解码端使用双线性插值加卷积并裁回原尺寸。训练时默认采样，eval 模式默认使用后验均值。
+
+```python
+from research import TinyImageVAE
+import torch.nn.functional as F
+
+model = TinyImageVAE().to(images.device)
+recon, posterior = model(images)
+loss = F.l1_loss(recon, images) + 1e-4 * posterior.kl()
+loss.backward()
+```
+
+这里的 KL 是所有潜变量元素的平均值，权重仅为示例。单独调用 model.encode(images).mean 得到连续特征。256×256 输入对应 [B,32,16,16]，通过 flatten(2).transpose(1,2) 可转为 256 个 32 维向量。非 16 整数倍的图片单独解码时需传入 model.decode(z, output_size=images.shape[-2:])。
+
 ## 说话人弱监督试验
 
 在仓库根目录执行以下命令，输出目录须为新目录。要求分片 2、3 已生成完整 WAV 缓存。脚本只训练参考编码器和四级 AdaLN，基础模型使用已冻结的 EMA 权重。
@@ -318,5 +334,21 @@ from research.train_speaker import load_pilot
 
 folder = Path("research/checkpoints/speaker_pilot")
 model = load_pilot(folder / "hybrid_step_24750.pt", folder / "speaker.pt", "cuda")
+```
+
+## 用 ImageAutoencoderPipeline 训练 Tiny Image VAE
+
+在仓库根目录运行。需要 PyTorch、PyArrow、NumPy 和 Pillow。train_image.py 使用 codon.pipeline.image.ImageAutoencoderPipeline，默认不启用判别器、感知网络和 EMA。--ema 可开启滑动平均并使用 EMA 做验证，续训时保持该开关一致。脚本读取 data 下的 Parquet 内嵌图片，训练集按 8 个行组混洗，随机裁剪和水平翻转。固定验证样本按行号等距取样并做中心裁剪。test 分片不会用于选模型。
+
+```powershell
+python research/train_image.py --data D:\Datasets\mini_image --output research/checkpoints/image_new --size 256 --batch-size 1 --grad-accum 4 --steps 20000
+```
+
+支持 BF16 的 CUDA 设备自动启用混合精度。损失包含像素 L1、边缘差分 L1、四倍降采样 L1 和逐渐增加的 KL。默认每 500 步及本次最后一步计算固定验证样本的平均 PSNR，保存左原图右重建的 PNG 和 validation.jsonl。best.pt 只含验证分数最高的模型及步数等信息，last.pt 是 Pipeline 检查点，含模型、优化器、调度器、随机状态和数据游标。--batch-size 为单个微批次大小，乘以 --grad-accum 得到实际每步处理的图片数。可用 --stop-at 500 在不改变 20,000 步调度计划的情况下提前保存并结束。Ctrl+C 产生 interrupted.pt。--resume 用于本脚本的 Pipeline 检查点。旧版独立脚本的 last.pt 或 best.pt 请使用 --init-from 初始化权重并指定新输出目录，优化器和步数会重新开始。
+
+从本地 image 目录的第 500 步继续训练：
+
+```powershell
+python research/train_image.py --data D:\Datasets\mini_image --output research/checkpoints/image --resume research/checkpoints/image/last.pt --steps 20000 --eval-every 100
 ```
 
