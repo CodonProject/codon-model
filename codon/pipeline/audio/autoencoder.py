@@ -54,6 +54,9 @@ class AudioAutoencoderPipeline(AudioPipelineBase):
         scheduler = self._make_scheduler(optimizer)
         return {'main': optimizer}, {'main': scheduler}
 
+    def _extra_training_losses(self, output, batch, chunk):
+        return {}
+
     def train_step(self, batch: Any) -> Dict[str, float]:
         audio, _ = self._batch_inputs(batch)
         batch_size = audio.shape[0]
@@ -75,6 +78,9 @@ class AudioAutoencoderPipeline(AudioPipelineBase):
             recon = self._recon_loss(output.reconstruction, chunk_audio)
             quant = self._quant_loss(output)
             total = recon_weight * recon + quant_weight * quant
+            for name, extra in self._extra_training_losses(output, batch, chunk).items():
+                total = total + extra
+                metrics[name] = metrics.get(name, 0.0) + float(extra.detach().item()) * weight
             (total * weight).backward()
             metrics['loss/train'] += float(total.detach().item()) * weight
             metrics['loss/recon'] += float(recon.detach().item()) * weight

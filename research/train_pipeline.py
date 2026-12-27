@@ -71,12 +71,21 @@ from codon.pipeline.base import PipelinePhase
 from codon.pipeline.callback import Callback
 from codon.pipeline.callbacks import AutoCheckpoint, ProgressBar
 from codon.utils import seed_everything
-from research.model import CausalAudioVAE, CausalAudioVAEOutput
-from research.params import DEFAULT_DECODER_CONFIG, DEFAULT_ENCODER_CONFIG
+from research.repa import WenetPairs, add_repa_options, setup_teacher, training_losses
+from research.losses import add_audio_options, configure_audio, spectral_loss, stage_scale, check_audio_budget
+from research.model import CausalAudioVAE, CausalAudioVAEOutput, align_reconstruction
+from research.params import DEFAULT_DECODER_CONFIG, DEFAULT_ENCODER_CONFIG, WIDE_DECODER_CONFIG
 from research.train import extract_model_state_dict, parse_json_mapping, resolve_device
 
 # Epoch count handed to the pipeline when training has neither --epochs nor --max-steps.
 UNLIMITED_EPOCHS = 2**31 - 1
+# Default horizon for linear warmup + cosine decay when the run has no
+# --epochs / --max-steps bound. A short (1000-step) cosine decays lr to
+# min_lr_ratio long before the 42M model leaves its initial silence plateau,
+# so the unbounded default uses a long horizon and effectively holds lr near
+# its maximum during early training. After this horizon lr stays at
+# min_lr_ratio * lr.
+DEFAULT_SCHEDULE_STEPS = 100_000
 
 
 class PipelineCausalAudioVAE(CausalAudioVAE):
@@ -105,6 +114,100 @@ class PipelineCausalAudioVAE(CausalAudioVAE):
             latent=latent,
             aux={"length": original_length, "frames": latent.shape[-1]},
         )
+
+
+class ResearchAudioAutoencoderPipeline(AudioAutoencoderPipeline):
+    """AudioAutoencoderPipeline that scores the causal model's one-hop delay.
+
+    The encoder emits latent frame ``j`` at input position ``j * hop_length``
+    and decoder output block ``j`` only sees latent frames ``<= j``.  Output
+    block ``j`` therefore reconstructs input block ``j - 1``: the model output
+    lags the target by one hop.  This pipeline compares the aligned segments
+    ``reconstruction[..., hop:]`` and ``target[..., :-hop]`` in the loss and
+    in ``snr/eval``.
+    """
+
+    teacher = None
+
+    training_args = None
+
+    def _extra_state_payload(self):
+        extra = super()._extra_state_payload()
+        if self.training_args is not None:
+            extra["research_args"] = vars(self.training_args).copy()
+        if self.teacher is not None:
+            extra["repa_state"] = self.teacher.state_dict()
+        return extra
+
+    def _load_extra_payload(self, payload):
+        super()._load_extra_payload(payload)
+        if self.teacher is not None and "repa_state" in payload:
+            self.teacher.load_state_dict(payload["repa_state"])
+
+    def train_step(self, batch):
+        if self.training_args is not None:
+            scale = stage_scale(self.training_args, self.state.global_step)
+            self._model.latent_noise = scale * self.training_args.latent_noise
+        return super().train_step(batch)
+
+    def _extra_training_losses(self, output, batch, chunk):
+        if self.training_args is None:
+            return {}
+        scale = stage_scale(self.training_args, self.state.global_step)
+        texts = batch["text"][chunk] if self.teacher else None
+        return training_losses(self._model, self.teacher, output.latent, texts, self.training_args, scale)
+
+    def _alignment_shift(self) -> int:
+        return max(0, int(getattr(self._model, "hop_length", 0) or 0))
+
+    def _aligned_pair(
+        self,
+        reconstruction: torch.Tensor,
+        target: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return align_reconstruction(reconstruction, target, self._alignment_shift())
+
+    def _recon_loss(self, reconstruction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        reconstruction, target = self._aligned_pair(reconstruction, target)
+        loss = super()._recon_loss(reconstruction, target)
+        weight = getattr(self, "spectral_weight", 0.0)
+        if weight:
+            loss = loss + weight * spectral_loss(reconstruction, target)
+        return loss
+
+    def evaluate(self, dataset=None) -> dict[str, float]:
+        if dataset is None:
+            return {}
+        was_training = self._model.training
+        self._model.eval()
+        total_loss = 0.0
+        total_snr = 0.0
+        total = 0
+        use_ema = bool(getattr(self.config, "eval_use_ema", True))
+        recon_weight = float(getattr(self.config, "recon_weight", 1.0))
+        quant_weight = float(getattr(self.config, "quant_weight", 1.0))
+        with torch.no_grad(), self._ema_context(use_ema):
+            for batch in self._iter_batches(dataset, shuffle=False):
+                audio, _ = self._batch_inputs(batch)
+                output = self._model(audio, sample_rate=self.config.sample_rate)
+                recon = self._recon_loss(output.reconstruction, audio)
+                quant = self._quant_loss(output)
+                loss = recon_weight * recon + quant_weight * quant
+                aligned_recon, aligned_audio = self._aligned_pair(
+                    output.reconstruction, audio
+                )
+                signal = aligned_audio.pow(2).mean()
+                noise = (aligned_recon - aligned_audio).pow(2).mean()
+                snr = 10.0 * torch.log10((signal / (noise + 1e-8)).clamp(min=1e-8))
+                count = int(audio.shape[0])
+                total_loss += float(loss.detach().item()) * count
+                total_snr += float(snr.detach().item()) * count
+                total += count
+        self._model.train(was_training)
+        return {
+            "loss/eval": total_loss / max(1, total),
+            "snr/eval": total_snr / max(1, total),
+        }
 
 
 class StopAtStep(Callback):
@@ -458,7 +561,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--weight-decay", type=float, default=0.05)
     parser.add_argument("--warmup-steps", type=int, default=100)
     parser.add_argument("--min-lr-ratio", type=float, default=0.1)
+    parser.add_argument(
+        "--schedule-steps",
+        type=int,
+        default=None,
+        help="horizon of linear warmup + cosine decay in optimizer steps; default: "
+        "--max-steps if given, else --epochs * steps_per_epoch, "
+        f"else {DEFAULT_SCHEDULE_STEPS}",
+    )
     parser.add_argument("--grad-clip", type=float, default=1.0)
+    parser.add_argument("--decoder-size", choices=("base", "wide"), default="base")
+    add_audio_options(parser)
+    add_repa_options(parser)
     parser.add_argument("--recon-loss", choices=("l1", "l2", "mse"), default="l1")
     parser.add_argument(
         "--amp",
@@ -655,13 +769,17 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     device = resolve_device(args.device)
     encoder_config = parse_json_mapping(args.encoder_config, "encoder", DEFAULT_ENCODER_CONFIG)
-    decoder_config = parse_json_mapping(args.decoder_config, "decoder", DEFAULT_DECODER_CONFIG)
+    decoder_config = parse_json_mapping(args.decoder_config, "decoder", WIDE_DECODER_CONFIG if args.decoder_size == "wide" else DEFAULT_DECODER_CONFIG)
 
     model = PipelineCausalAudioVAE(
         encoder_config=encoder_config,
         decoder_config=decoder_config,
         sample_rate=args.sample_rate,
     )
+    configure_audio(model, args)
+    check_audio_budget(model)
+    teacher = setup_teacher(model, args, device)
+    check_audio_budget(model)
     counts = model.parameter_counts()
     print(
         f"model: research.CausalAudioVAE encoder={counts['encoder']:,} "
@@ -677,7 +795,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         model.load_state_dict(extract_model_state_dict(init_path), strict=True)
         print(f"initialized model weights from {init_path}", flush=True)
 
-    dataset = AudioDataset(
+    dataset = WenetPairs(args) if teacher is not None else AudioDataset(
         args.data,
         transforms=AudioToWaveform(
             sample_rate=args.sample_rate,
@@ -766,26 +884,31 @@ def main(argv: Optional[list[str]] = None) -> int:
         num_workers=args.num_workers,
         persistent_workers=bool(args.persistent_workers),
         prefetch_factor=args.prefetch_factor,
-        batch_size=args.batch_size,
+        batch_size=effective_batch_size,
         eval_every_epochs=args.eval_every,
     )
-    pipeline = AudioAutoencoderPipeline(config, model=model, callbacks=callbacks)
+    pipeline = ResearchAudioAutoencoderPipeline(config, model=model, callbacks=callbacks)
+    pipeline.spectral_weight = args.spectral_weight
+    pipeline.teacher = teacher
+    pipeline.training_args = args
+    if teacher is not None:
+        teacher.calibrate(dataset)
     if args.log_every > 0:
         pipeline.callbacks.append(
             StepLogger(
                 interval=args.log_every,
-                keys=("loss/train", "loss/recon", "loss/quant", "lr"),
+                keys=("loss/train", "loss/recon", "loss/repa", "loss/contrast", "loss/variance", "lr"),
             )
         )
     if not args.no_progress:
-        if schedule_steps is None:
+        if run_steps is None:
             # Unlimited run: scan-based steps_per_epoch is the bar total and the
             # bar restarts on every pass over the training set.
             pipeline.callbacks.append(
                 CleanProgressBar(pipeline, epoch_total=steps_per_epoch)
             )
         else:
-            pipeline.callbacks.append(CleanProgressBar(pipeline, total=schedule_steps))
+            pipeline.callbacks.append(CleanProgressBar(pipeline, total=run_steps))
     if sample_reference is not None:
         pipeline.callbacks.append(
             MelSampleCallback(

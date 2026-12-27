@@ -46,8 +46,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from codon.data.audio import AudioDataset, AudioToWaveform, collate_audio_items
-from research.model import CausalAudioVAE
-from research.params import DEFAULT_DECODER_CONFIG, DEFAULT_ENCODER_CONFIG
+from research.repa import WenetPairs, add_repa_options, setup_teacher, training_losses
+from research.losses import add_audio_options, configure_audio, spectral_loss, stage_scale, check_audio_budget
+from research.model import CausalAudioVAE, align_reconstruction
+from research.params import DEFAULT_DECODER_CONFIG, DEFAULT_ENCODER_CONFIG, WIDE_DECODER_CONFIG
 
 
 CHECKPOINT_FORMAT = "research_causal_audio_vae_direct_v1"
@@ -232,6 +234,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--warmup-steps", type=int, default=100)
     parser.add_argument("--min-lr-ratio", type=float, default=0.1)
     parser.add_argument("--grad-clip", type=float, default=1.0)
+    parser.add_argument("--decoder-size", choices=("base", "wide"), default="base")
+    add_audio_options(parser)
+    add_repa_options(parser)
     parser.add_argument("--recon-loss", choices=("l1", "l2", "mse"), default="l1")
     parser.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--amp-dtype", choices=("bf16", "fp16"), default="bf16")
@@ -295,13 +300,17 @@ def main(argv: Optional[list[str]] = None) -> int:
         args.encoder_config, "encoder", DEFAULT_ENCODER_CONFIG
     )
     decoder_config = parse_json_mapping(
-        args.decoder_config, "decoder", DEFAULT_DECODER_CONFIG
+        args.decoder_config, "decoder", WIDE_DECODER_CONFIG if args.decoder_size == "wide" else DEFAULT_DECODER_CONFIG
     )
     model = CausalAudioVAE(
         encoder_config=encoder_config,
         decoder_config=decoder_config,
         sample_rate=args.sample_rate,
     )
+    configure_audio(model, args)
+    check_audio_budget(model)
+    teacher = setup_teacher(model, args, device)
+    check_audio_budget(model)
     counts = getattr(model, "parameter_counts", lambda: None)()
     if counts is None:
         counts = {
@@ -369,6 +378,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             f"resumed from {resume_path} at step {start_step} (epoch {start_epoch})",
             flush=True,
         )
+        if teacher is not None and checkpoint.get("repa_state"):
+            teacher.load_state_dict(checkpoint["repa_state"])
         del checkpoint
 
     if start_step >= args.max_steps:
@@ -387,12 +398,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         mono=True,
         random_crop=bool(args.random_crop),
     )
-    dataset = AudioDataset(
+    dataset = WenetPairs(args) if teacher is not None else AudioDataset(
         args.data,
         transforms=transforms,
         sample_rate=args.sample_rate,
         mono=True,
     )
+    if teacher is not None and not teacher.bank:
+        teacher.calibrate(dataset)
     prepare_elapsed = time.perf_counter() - prepare_start
     dataset_len = len(dataset) if hasattr(dataset, "__len__") else None
     loader_kwargs: Dict[str, Any] = {
@@ -463,6 +476,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 else None
             ),
             "args": vars(args),
+            "repa_state": teacher.state_dict() if teacher else None,
             "model_config": {
                 "encoder": encoder_config,
                 "decoder": decoder_config,
@@ -474,6 +488,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         while step < args.max_steps:
             optimizer.zero_grad(set_to_none=True)
             micro_losses = []
+            scale = stage_scale(args, step)
+            model.latent_noise = scale * args.latent_noise
             for _ in range(args.grad_accum):
                 batch = cyclic.next_batch()
                 audio = extract_audio(batch, device)
@@ -482,13 +498,22 @@ def main(argv: Optional[list[str]] = None) -> int:
                     dtype=amp_dtype,
                     enabled=amp_enabled,
                 ):
-                    reconstruction = model(audio)
+                    latent = model.encode(audio)
+                    reconstruction = model.decode(latent, target_length=audio.size(-1))
                     if reconstruction.shape != audio.shape:
                         raise RuntimeError(
                             f"reconstruction shape {tuple(reconstruction.shape)} "
                             f"does not match input {tuple(audio.shape)}"
                         )
-                    loss = criterion(reconstruction, audio)
+                    aligned_reconstruction, aligned_audio = align_reconstruction(
+                        reconstruction, audio, model.hop_length
+                    )
+                    loss = criterion(aligned_reconstruction, aligned_audio)
+                    if args.spectral_weight:
+                        loss = loss + args.spectral_weight * spectral_loss(aligned_reconstruction, aligned_audio)
+                    extra = training_losses(model, teacher, latent,
+                                            batch["text"] if teacher else None, args, scale)
+                    loss = loss + sum(extra.values())
                 scaled_loss = loss / float(args.grad_accum)
                 if scaler is not None:
                     scaler.scale(scaled_loss).backward()
@@ -519,7 +544,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 print(
                     f"step {step:6d}/{args.max_steps} | loss {window_loss / window_count:.6f} "
                     f"| lr {lr_now:.3e} | {samples_per_sec:.1f} samples/s "
-                    f"| elapsed {elapsed:.0f}s",
+                    f"| elapsed {elapsed:.0f}s"
+                    + "".join(f" | {k} {v.item():.5f}" for k, v in extra.items()),
                     flush=True,
                 )
                 window_loss = 0.0

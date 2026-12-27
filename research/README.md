@@ -255,3 +255,19 @@ Whisper 风格 log-mel 频谱对比，共用色标并标注步数与对齐区间
 
 可选参数 --sphere 将每帧投影到半径 sqrt(C) 的球面，保持与原 LayerNorm 接近的尺度。--sphere --latent-noise 0.05 在训练时沿随机切向旋转最多 0.05 弧度。评估关闭噪声。加载权重进行推理时需要沿用训练时的 sphere 设置。建议先固定数据和学习率，分别比较多损失、加投影、再加噪声的效果。
 
+## WenetSpeech4TTS 与 ChipLM 对齐
+
+两个入口都支持 --repa-weight，默认为 0。以下命令使用当前本地数据与冻结的 start/ckpt/chiplm-2048/final.pt，可用 --teacher 和 --tokenizer 指定其他兼容路径。
+
+```powershell
+python research/train_pipeline.py --data D:\Datasets\Wenet_Sub --output-dir research/checkpoints/hybrid --decoder-size base --upsample hybrid --output-gain 0.05 --sphere --latent-noise 0.05 --spectral-weight 0.03 --variance-weight 0.02 --repa-weight 0.01 --contrast-weight 0.005 --recon-only-steps 500 --ramp-steps 500 --lr 3e-5 --batch-size 1 --grad-accum 4 --num-workers 0 --max-steps 1000 --log-every 10 --sample-every 100
+```
+
+要求 AudioDataset 已将 WAV 解包到 .codon_cache/archives。首次扫描每个原始压缩包生成 .codon_cache/*.transcripts.json，替换同名压缩包后需要清理对应缓存。按分片和文件名核对正文 ID，只保留汉字与时间区间一一对应的样本。随机选一个字作为裁剪中心，取完整落在片段中的文字。关闭随机裁剪时取首字作为中心。无完整文字的片段仅训练重建。
+
+两个训练入口均检查音频模型总参数不超过 50,000,000。冻结的外部教师不参与推理，不计入此预算。--decoder-size base 使用 18M 解码器，--decoder-size wide 将前两级加宽为 896 和 672，解码器共 25,597,152 个参数。加上编码器和 96→768 投影头，两版分别为 42,073,728 和 49,670,880 个参数。
+
+--upsample hybrid 保留首级转置卷积，后三级采用最近邻插值和因果卷积。nearest 对四级都使用插值，transpose 保留原结构。推理和续训请沿用训练时的 decoder-size、upsample、sphere 和 output-gain。仅推理可去掉 repa_head.weight。模型参数和训练选项分别保存在 pipeline 的 payload.model 和 payload.research_args 中。含教师的训练检查点另含负样本文本和向量，分享推理模型时只导出音频权重和必要配置。
+
+示例前 500 步仅训练波形和多分辨率频谱重建，之后 500 步线性增加噪声、时间维方差惩罚、余弦损失和对比损失。时间标准差目标下限为 0.5。ChipLM 默认使用最后一层，可用 --teacher-layer 指定从 1 开始的层号。对文本向量减去固定校准均值，在 64 条转写的滚动队列中按文本去重，以温度 0.1 做音频到文本的交叉熵。两种入口均记录加权辅助损失，直接训练日志使用最后一个微批次。验证仅评估重建。
+
