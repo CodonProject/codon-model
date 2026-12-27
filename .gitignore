@@ -228,3 +228,4 @@ runs/
 train_exp/
 ckpt/
 .pt
+checkpoints/
