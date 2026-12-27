@@ -63,6 +63,11 @@ codon/
 │   │   ├── conditioning.py   # ConditionEmbedder
 │   │   ├── dit.py            # DiTBlock / FinalLayer
 │   │   └── mmdit.py          # MMDiTBlock / MMDiTList
+│   ├── vae/             # Causal audio VAE model and building blocks
+│   │   ├── causal_audio.py       # CausalAudioVAEEncoder / CausalAudioVAEDecoder / streaming states
+│   │   ├── causal_audio_vae.py   # CausalAudioVAE model wrapper (42M default, streaming)
+│   │   ├── blocks.py          # CausalResidualBlock / CausalUpsampleBlock / CausalUpsampleState
+│   │   └── transformer.py     # CausalSelfAttention / SwiGLUFFN / CausalTransformerBlock
 │   └── norm.py          # RMSNorm / Zero-Centered RMSNorm
 ├── impl/           # Reference model implementations (DAC, DiT, ResNet, ...)
 │   ├── dac.py           # DAC Audio Codec
@@ -165,6 +170,7 @@ codon/
   - [Fusion](block/fusion.md) - Multimodal fusion
   - [Codebook](block/codebook.md) - LookupFreeQuantization / VectorQuantize
   - [Diffusion](block/diffusion.md) - ConditionEmbedder / DiTBlock / FinalLayer / MMDiT
+  - [VAE Blocks](block/vae.md) - CausalResidualBlock / CausalUpsampleBlock / CausalTransformerBlock
 
 - [QAT / INT8](qat/)
   - [INT8 Quantization](qat/int8.md) - W8A8 Triton kernels, fused quantize/dequantize, `Int8Linear`, QAT policies
@@ -199,6 +205,7 @@ codon/
 
 - [Model Zoo](model/)
   - [Autoencoder](model/autoencoder.md) - Audio / Image autoencoder base classes (Autoencoder / AudioAutoencoder / ImageAutoencoder)
+  - [Causal Audio VAE](model/causal_audio_vae.md) - Parameterizable causal waveform autoencoder (42M default, streaming)
   - [ResNet](model/resnet.md)
   - [TCN](model/tcn.md)
   - [Patch Discriminator](model/patch_disc.md) - PatchGAN Discriminator

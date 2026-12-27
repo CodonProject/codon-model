@@ -605,6 +605,13 @@ assert block(torch.randn(2, 64, 120)).shape == (2, 64, 120)
 
 ---
 
+### Causal Residual / Upsample Blocks
+
+`CausalResidualBlock`, `CausalUpsampleBlock` and `CausalUpsampleState` now
+live in the [VAE Blocks](vae.md) package (`codon.block.vae`).
+
+---
+
 ## Usage Patterns
 
 ### Building a WaveNet-like Model

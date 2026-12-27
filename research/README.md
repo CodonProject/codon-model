@@ -57,12 +57,15 @@
 | `ChannelLayerNorm` | `codon.block.norm.LayerNorm(channel_first=True)` |
 | 编码器因果卷积 / 解码器残差卷积 / 最终输出卷积 | `codon.block.conv.CausalConv`（`dim=1, norm=None, activation=None, use_res=False, weight_norm=False`） |
 | decoder 上采样 `ConvTranspose1d` | `codon.block.conv.CausalConvTranspose`（`kernel_size=2*stride`，自动裁剪尾部样本） |
-| `CausalSelfAttention` | `codon.block.attention.mha.MultiHeadAttention`（`use_qk_norm=False, use_gate=False, bias=False, is_causal=True`） |
-| `SwiGLUFFN` | `codon.block.mlp.MLP.SwiGLU`（`bias=False`） |
+| 上采样块 / 残差块 / Transformer 块 | `codon.block.vae` 中的 `CausalUpsampleBlock` / `CausalResidualBlock` / `CausalTransformerBlock` |
+| VAE encoder / decoder | `codon.block.vae` 中的 `CausalAudioVAEEncoder` / `CausalAudioVAEDecoder`（及 `CausalAudioEncoderState` / `CausalAudioDecoderState`） |
+| VAE 模型封装 | `codon.block.vae.CausalAudioVAE`（输出 `CausalAudioVAEOutput`，默认配置 / `count_parameters` 也在 `codon.block.vae`） |
+| `CausalSelfAttention` | `codon.block.vae.CausalSelfAttention`（内部复用 `codon.block.attention.mha.MultiHeadAttention`） |
+| `SwiGLUFFN` | `codon.block.vae.SwiGLUFFN`（内部复用 `codon.block.mlp.MLP.SwiGLU`） |
 | Transformer/投影/输出层 | `codon.block.norm.LayerNorm`；激活函数来自 `codon.block.activation.get_activation('silu')` |
 | 模型基类 | `codon.base.BasicModel` |
 
-说明：正式库 `codon.block.conv` 已补充 `CausalConv` 的 stride/状态化 chunk 支持、`CausalConvTranspose` 以及配套的 `CausalConvState` / `CausalConvTransposeState`；研究的 encoder/decoder 全部使用这些官方组件，参数中不引入 weight norm 参数化（`weight_norm=False`），默认配置仍精确为 42,000,000 参数（`verify_params.py` 会同时断言参数量与组件类型）。
+说明：正式库 `codon.block.conv` 已补充 `CausalConv` 的 stride/状态化 chunk 支持、`CausalConvTranspose` 以及配套的 `CausalConvState` / `CausalConvTransposeState`；VAE 专用上采样/残差块与因果 Transformer 块位于 `codon.block.vae`；研究的 encoder/decoder 全部使用这些官方组件，参数中不引入 weight norm 参数化（`weight_norm=False`），默认配置仍精确为 42,000,000 参数（`verify_params.py` 会同时断言参数量与组件类型）。
 
 ## 流式（chunk）推理
 

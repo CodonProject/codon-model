@@ -162,6 +162,7 @@ class CausalConv(BasicModel):
         out_channels: int,
         kernel_size: Union[int, Tuple[int, ...]] = 3,
         dilation: Union[int, Tuple[int, ...]] = 1,
+        groups: int = 1,
         norm: str = None,
         activation: str = 'leaky_relu',
         leaky_relu: float = 0.1,
@@ -180,6 +181,7 @@ class CausalConv(BasicModel):
             out_channels (int): Number of output channels.
             kernel_size (int or tuple, optional): Kernel size. Defaults to 3.
             dilation (int or tuple, optional): Dilation factor. Defaults to 1.
+            groups (int, optional): Number of grouped channels. Defaults to 1.
             norm (str, optional): Normalization type. Defaults to None.
             activation (str, optional): Activation function type. Defaults to 'leaky_relu'.
             leaky_relu (float, optional): Negative slope for LeakyReLU (only valid when activation='leaky_relu'). Defaults to 0.1.
@@ -223,6 +225,9 @@ class CausalConv(BasicModel):
 
         self.in_channels = in_channels
         self.out_channels = out_channels
+        if not isinstance(groups, int) or isinstance(groups, bool) or groups <= 0:
+            raise ValueError(f'groups must be a positive int, got {groups!r}')
+        self.groups = groups
         self.weight_norm = bool(weight_norm)
         self.use_res = use_res
 
@@ -233,6 +238,7 @@ class CausalConv(BasicModel):
             stride=self._stride,
             padding=0,
             dilation=self._dilation,
+            groups=groups,
             dim=dim,
             norm=norm,
             activation=activation,

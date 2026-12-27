@@ -53,7 +53,7 @@ def main() -> None:
     assert isinstance(model.encoder.blocks[0].ffn.mlp, MLP)
     assert isinstance(model.encoder.final_norm, LayerNorm)
     assert isinstance(model.decoder.up_blocks[0].up, CausalConvTranspose)
-    assert isinstance(model.decoder.up_blocks[0].norm.norm, LayerNorm)
+    assert isinstance(model.decoder.up_blocks[0].norm, LayerNorm)
     assert model.encoder.blocks[0].attn.attn.window_size == 63
     print(
         "codon components: CausalConv, CausalConvTranspose, ConvBlock, "

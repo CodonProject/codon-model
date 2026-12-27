@@ -26,6 +26,24 @@ from .conv import (
     SERes2NetBlock,
     calculate_causal_layer,
 )
+from .vae import (
+    CausalAudioDecoderState,
+    CausalAudioEncoderState,
+    CausalAudioVAE,
+    CausalAudioVAEDecoder,
+    CausalAudioVAEEncoder,
+    CausalAudioVAEOutput,
+    CausalAudioVAEState,
+    CausalResidualBlock,
+    CausalSelfAttention,
+    CausalTransformerBlock,
+    CausalUpsampleBlock,
+    CausalUpsampleState,
+    DEFAULT_DECODER_CONFIG,
+    DEFAULT_ENCODER_CONFIG,
+    SwiGLUFFN,
+    count_parameters,
+)
 from .pooling import AttentiveStatisticsPooling
 from .embedding import (
     BasicEmbedding,
@@ -150,6 +168,23 @@ __all__ = [
     'SERes2Block',
     'SERes2NetBlock',
     'calculate_causal_layer',
+    # vae
+    'CausalAudioDecoderState',
+    'CausalAudioEncoderState',
+    'CausalAudioVAE',
+    'CausalAudioVAEDecoder',
+    'CausalAudioVAEEncoder',
+    'CausalAudioVAEOutput',
+    'CausalAudioVAEState',
+    'CausalResidualBlock',
+    'CausalUpsampleBlock',
+    'CausalUpsampleState',
+    'CausalSelfAttention',
+    'CausalTransformerBlock',
+    'DEFAULT_DECODER_CONFIG',
+    'DEFAULT_ENCODER_CONFIG',
+    'SwiGLUFFN',
+    'count_parameters',
     # pooling
     'AttentiveStatisticsPooling',
     # embedding

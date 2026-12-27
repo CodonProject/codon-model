@@ -239,6 +239,13 @@ class TransformerDecoderOutput:
 
 ---
 
+## Causal Transformer Blocks
+
+`CausalSelfAttention`, `SwiGLUFFN` and `CausalTransformerBlock` now live in
+the [VAE Blocks](vae.md) package (`codon.block.vae`).
+
+---
+
 ## Usage Patterns
 
 ### Building a Transformer Decoder Stack
