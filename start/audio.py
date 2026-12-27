@@ -76,6 +76,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--batch-size', type=int, default=16)
     parser.add_argument('--sample-rate', type=int, default=None)
     parser.add_argument('--duration', type=float, default=None, help='training clip duration in seconds')
+    parser.add_argument('--random-crop', action='store_true', help='randomly crop long audio clips')
     parser.add_argument('--num-workers', type=int, default=0)
     parser.add_argument('--lr', type=float, default=3e-4)
     parser.add_argument('--weight-decay', type=float, default=0.05)
@@ -246,6 +247,7 @@ def main() -> None:
             transforms=AudioToWaveform(
                 sample_rate=int(sample_rate),
                 duration=float(duration),
+                random_crop=bool(args.random_crop),
             ),
         )
         pipeline = AudioAutoencoderPipeline(config)
@@ -282,6 +284,7 @@ def main() -> None:
             transforms=AudioToWaveform(
                 sample_rate=int(sample_rate),
                 duration=float(duration),
+                random_crop=bool(args.random_crop),
             ),
         )
         if config.num_classes is None:
