@@ -406,6 +406,249 @@ class TestAudioDiffusionPipeline(AudioTestBase):
                 mode='latent', autoencoder_type='unknown', sample_rate=16000, ckpt_dir=str(self.ckpt_dir)))
 
 
+class TestResearchPipelineAdapter(AudioTestBase):
+    def test_research_model_adapter_trains_in_audio_pipeline(self) -> None:
+        from research.model import CausalAudioVAE, CausalAudioVAEOutput
+        from research.train_pipeline import PipelineCausalAudioVAE, StopAtStep
+
+        encoder_config = {
+            'input_channels': 1,
+            'stem_channels': (8, 16),
+            'model_dim': 32,
+            'num_layers': 2,
+            'num_heads': 2,
+            'swiglu_hidden': 64,
+            'latent_dim': 8,
+            'kernel_size': 3,
+            'strides': (4, 4, 4),
+            'window_size': 8,
+        }
+        decoder_config = {
+            'latent_dim': 8,
+            'model_dim': 32,
+            'up_channels': (32, 16, 8),
+            'num_res_blocks': (1, 1, 1),
+            'strides': (4, 4, 4),
+            'kernel_size': 3,
+            'final_kernel_size': 3,
+            'output_channels': 1,
+            'final_bias': True,
+        }
+        adapter = PipelineCausalAudioVAE(
+            encoder_config=encoder_config,
+            decoder_config=decoder_config,
+            sample_rate=16000,
+        )
+        research_model = CausalAudioVAE(
+            encoder_config=encoder_config,
+            decoder_config=decoder_config,
+            sample_rate=16000,
+        )
+        self.assertEqual(list(adapter.state_dict()), list(research_model.state_dict()))
+        self.assertEqual(adapter.hop_length, 64)
+
+        output = adapter(torch.randn(2, 1, 800), sample_rate=16000)
+        self.assertIsInstance(output, CausalAudioVAEOutput)
+        self.assertEqual(output.reconstruction.shape, (2, 1, 800))
+        self.assertEqual(output.latent.shape, (2, 8, 13))
+        self.assertTrue(torch.isfinite(output.reconstruction).all())
+
+        config = AudioAutoencoderConfig(
+            autoencoder_type='causal_audio_vae',
+            model_kwargs={},
+            sample_rate=16000,
+            duration=0.05,
+            batch_size=2,
+            use_ema=False,
+            use_progress=False,
+            save_every_steps=0,
+            ckpt_dir=str(self.ckpt_dir),
+            device='cpu',
+            seed=0,
+        )
+        pipeline = AudioAutoencoderPipeline(config, model=adapter, callbacks=[StopAtStep(1)])
+        metrics = pipeline.train(self.make_dataset(duration=0.05), num_epochs=5, steps_per_epoch=1)
+        self.assertEqual(pipeline.state.global_step, 1)
+        self.assertIn('loss/train', metrics)
+        self.assertIn('loss/recon', metrics)
+        reconstructed = pipeline.reconstruct(torch.randn(2, 1, 800))
+        self.assertEqual(reconstructed.shape, (2, 1, 800))
+        self.assertTrue(torch.isfinite(reconstructed).all())
+
+
+    def test_parser_has_no_default_step_limit(self) -> None:
+        from research.train_pipeline import UNLIMITED_EPOCHS, _resolve_end_epoch, build_parser
+
+        defaults = build_parser().parse_args([])
+        self.assertIsNone(defaults.max_steps)
+        self.assertIsNone(defaults.epochs)
+        self.assertEqual(defaults.log_every, 0)
+        self.assertEqual(defaults.sample_every, 500)
+        self.assertEqual(defaults.sample_index, 0)
+        from research.train_pipeline import _validate_args
+
+        invalid = build_parser().parse_args([])
+        invalid.sample_every = -1
+        with self.assertRaises(SystemExit):
+            _validate_args(invalid)
+        self.assertEqual(
+            _resolve_end_epoch(defaults, start_epoch=2, start_step=5, steps_per_epoch=3),
+            2 + UNLIMITED_EPOCHS,
+        )
+        bounded = build_parser().parse_args(['--max-steps', '10', '--epochs', '2'])
+        self.assertEqual((bounded.max_steps, bounded.epochs), (10, 2))
+        self.assertEqual(
+            _resolve_end_epoch(bounded, start_epoch=0, start_step=0, steps_per_epoch=3), 2
+        )
+        steps_only = build_parser().parse_args(['--max-steps', '10'])
+        self.assertEqual(
+            _resolve_end_epoch(steps_only, start_epoch=0, start_step=0, steps_per_epoch=3), 4
+        )
+
+    def test_quiet_progress_and_checkpoint_callbacks(self) -> None:
+        import contextlib
+        import io
+
+        from codon.pipeline.callbacks import AutoCheckpoint, ProgressBar
+        from research.train_pipeline import CleanProgressBar, QuietAutoCheckpoint
+
+        class FakeState:
+            global_step = 0
+            epoch = 0
+            interrupted = False
+            phase = None
+
+        class FakePipeline:
+            def __init__(self) -> None:
+                self.state = FakeState()
+                self.total_steps = 10**9
+                self.saved = []
+
+            def save_checkpoint(self, path, wait=True, stream_shards=False):
+                self.saved.append((path, wait))
+                return path
+
+        pipeline = FakePipeline()
+        self.assertIsInstance(CleanProgressBar(pipeline, total=None), ProgressBar)
+        self.assertIsNone(CleanProgressBar(pipeline, total=None)._total(pipeline))
+        self.assertEqual(CleanProgressBar(pipeline, total=123)._total(pipeline), 123)
+        self.assertEqual(ProgressBar(pipeline)._total(pipeline), 10**9)
+        per_epoch = CleanProgressBar(pipeline, epoch_total=4)
+        self.assertEqual(per_epoch._total(pipeline), 4)
+        captured = io.StringIO()
+        with contextlib.redirect_stderr(captured):
+            per_epoch.on_train_start(pipeline)
+            per_epoch.on_epoch_start(pipeline)
+            self.assertEqual(per_epoch.pbar.total, 4)
+            self.assertEqual(per_epoch.pbar.n, 0)
+            self.assertIn('E1', per_epoch.pbar.desc)
+            pipeline.state.global_step = 1
+            per_epoch.on_step_end(pipeline, {'loss/train': 1.0, 'lr': 1e-3})
+            self.assertEqual(per_epoch.pbar.n, 1)
+            pipeline.state.epoch = 1
+            per_epoch.on_epoch_start(pipeline)
+            self.assertEqual(per_epoch.pbar.n, 0)
+            self.assertIn('E2', per_epoch.pbar.desc)
+            per_epoch.on_train_end(pipeline)
+            self.assertIsNone(per_epoch.pbar)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = QuietAutoCheckpoint(pipeline, directory=tmp, every_steps=1)
+            self.assertIsInstance(ckpt, AutoCheckpoint)
+            captured = io.StringIO()
+            with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(captured):
+                ckpt._save('last')
+                ckpt._save('final')
+            self.assertEqual(captured.getvalue(), '')
+            self.assertEqual(
+                [Path(path).name for path, _ in pipeline.saved], ['last.pt', 'final.pt']
+            )
+            self.assertTrue(all(wait is True for _, wait in pipeline.saved))
+
+    def test_periodic_mel_sample_callback(self) -> None:
+        import wave as wave_mod
+
+        from research.train_pipeline import (
+            MelSampleCallback,
+            PipelineCausalAudioVAE,
+            StopAtStep,
+            load_reference_sample,
+        )
+
+        dataset = self.make_dataset(duration=0.05)
+        reference = load_reference_sample(dataset, 0)
+        self.assertEqual(reference.shape, (1, 1, 800))
+        self.assertEqual(reference.dtype, torch.float32)
+
+        encoder_config = {
+            'input_channels': 1,
+            'stem_channels': (8, 16),
+            'model_dim': 32,
+            'num_layers': 2,
+            'num_heads': 2,
+            'swiglu_hidden': 64,
+            'latent_dim': 8,
+            'kernel_size': 3,
+            'strides': (4, 4, 4),
+            'window_size': 8,
+        }
+        decoder_config = {
+            'latent_dim': 8,
+            'model_dim': 32,
+            'up_channels': (32, 16, 8),
+            'num_res_blocks': (1, 1, 1),
+            'strides': (4, 4, 4),
+            'kernel_size': 3,
+            'final_kernel_size': 3,
+            'output_channels': 1,
+            'final_bias': True,
+        }
+        adapter = PipelineCausalAudioVAE(
+            encoder_config=encoder_config,
+            decoder_config=decoder_config,
+            sample_rate=16000,
+        )
+        config = AudioAutoencoderConfig(
+            autoencoder_type='causal_audio_vae',
+            model_kwargs={},
+            sample_rate=16000,
+            duration=0.05,
+            batch_size=2,
+            use_ema=False,
+            use_progress=False,
+            save_every_steps=0,
+            ckpt_dir=str(self.ckpt_dir),
+            device='cpu',
+            seed=0,
+        )
+        pipeline = AudioAutoencoderPipeline(config, model=adapter, callbacks=[StopAtStep(2)])
+        samples_dir = self.root / 'samples'
+        callback = MelSampleCallback(
+            pipeline,
+            reference=reference,
+            directory=samples_dir,
+            every_steps=1,
+            sample_rate=16000,
+        )
+        pipeline.callbacks.append(callback)
+        metrics = pipeline.train(dataset, num_epochs=3, steps_per_epoch=1)
+        self.assertEqual(pipeline.state.global_step, 2)
+        self.assertIn('loss/train', metrics)
+        self.assertEqual(callback._last_step, 2)
+        self.assertEqual(
+            sorted(path.name for path in samples_dir.iterdir()),
+            ['step_00000001', 'step_00000002'],
+        )
+        for step_name in ('step_00000001', 'step_00000002'):
+            sample_dir = samples_dir / step_name
+            self.assertGreater((sample_dir / 'mel_comparison.png').stat().st_size, 0)
+            for wav_name in ('original.wav', 'reconstructed.wav'):
+                with wave_mod.open(str(sample_dir / wav_name), 'rb') as handle:
+                    self.assertEqual(handle.getnchannels(), 1)
+                    self.assertEqual(handle.getframerate(), 16000)
+                    self.assertEqual(handle.getnframes(), 800)
+
+
 class TestAudioConfigAndCli(unittest.TestCase):
     def test_defaults(self) -> None:
         config = AudioConfig()

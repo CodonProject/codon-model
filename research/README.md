@@ -1,6 +1,6 @@
 # 因果音频 VAE 参数量研究（42M 精确预算）
 
-这个文件夹用于研究“因果音频编码器 + 因果转置卷积解码器”的参数量分配，并给出一个**总参数恰好为 42,000,000（24M encoder + 18M decoder）**的可运行原型配置。原型独立于 `codon` 的训练管线，仅用于参数预算与结构验证；模型内部复用 `codon.block` 的组件实现。
+这个文件夹用于研究“因果音频编码器 + 因果转置卷积解码器”的参数量分配，并给出一个**总参数恰好为 42,000,000（24M encoder + 18M decoder）**的可运行原型配置。原型用于参数预算与结构验证，模型内部复用 `codon.block` 的组件实现；训练提供 `train.py`（独立 PyTorch 循环）与 `train_pipeline.py`（接入 `codon.pipeline.audio.AudioAutoencoderPipeline`）两个脚本。
 
 ## 最终配置
 
@@ -46,6 +46,7 @@
 - `params.py`：解析参数量公式、默认配置、`find_encoder_configs` / `find_decoder_configs` 搜索。
 - `model.py`：基于 `codon.block` 组件的 PyTorch 原型实现（encoder / decoder / wrapper）。
 - `train.py`：直接训练 `research.model.CausalAudioVAE` 的独立 PyTorch 训练脚本（不依赖 `codon.pipeline`）。
+- `train_pipeline.py`：用 `codon.pipeline.audio.AudioAutoencoderPipeline` 训练 `research.model.CausalAudioVAE` 的脚本（优化器/调度器/EMA/检查点/进度条由 pipeline 提供）。
 - `verify_params.py`：用真实 `nn.Module` 计数并做最小前向形状检查。
 - `search_params.py`：打印精确配置与候选项。
 
@@ -165,8 +166,73 @@ scaler、RNG 状态、step/epoch、当前配置和 loss；`--init-from` 也支�
 `payload['model']` 读取权重。首次访问 `Wenet_Sub` 时数据集会自动解压两个 `tar.gz` 到
 `.codon_cache`，需要预留数分钟和磁盘空间。
 
+## Pipeline 训练（`research/train_pipeline.py`）
+
+`research/train_pipeline.py` 把同一个 `research.model.CausalAudioVAE` 接入
+`codon.pipeline.audio.AudioAutoencoderPipeline`：AdamW + warmup/cosine 调度、梯度累积与裁剪、
+EMA、CUDA bf16 autocast、后台 batch prefetch、tqdm 进度条以及 pipeline 检查点（同时保存
+`model`、optimizer、scheduler、EMA、metrics 和 callback 状态）全部由 `codon.pipeline` 提供。
+研究模型返回张量，而 pipeline 需要输出对象，脚本中的 `PipelineCausalAudioVAE` 因此只重写了
+`forward`（校验采样率、按 `hop_length` 补齐输入并在末尾截断回原长度）；参数、
+`state_dict` 键和结构与 `research/train.py` 及 `codon.block.vae.CausalAudioVAE` 完全一致，
+检查点可互换。默认**不限制训练步数**：不传 `--epochs` / `--max-steps` 时持续遍历数据直到
+Ctrl+C 中断（pipeline 会把中断前状态写入 `interrupted.pt`）；此时没有调度总步数，pipeline 不创建
+warmup/cosine 调度器，学习率保持恒定。其余默认：micro-batch 4 × grad_accum 4、AdamW lr 3e-4、
+L1 重建损失、bf16 autocast，额外默认开启 EMA。训练过程中每隔 `--sample-every`（默认 500）步，
+脚本会把同一个固定音频片段的原始/重建音频和 log-mel 频谱对比图保存到
+`<output-dir>/samples/step_XXXXXXXX/`。
+
+```powershell
+# 默认配置：不限制步数（Ctrl+C 停止），micro-batch 4 × grad_accum 4，输出到 research\checkpoints\pipeline
+python research\train_pipeline.py
+
+# 按 epoch 训练（--epochs 或 --max-steps 同时给出时先到者生效）
+python research\train_pipeline.py --data D:\Datasets\Wenet_Sub `
+    --output-dir research\checkpoints\pipeline `
+    --epochs 10 --batch-size 4 --grad-accum 4 --save-every 250 --sample-every 500
+
+# 只限制总优化步数
+python research\train_pipeline.py --max-steps 5000
+
+# 从 pipeline 检查点恢复（model / optimizer / scheduler / EMA / step / callback）
+python research\train_pipeline.py --resume research\checkpoints\pipeline\last.pt
+
+# 只加载已有权重（支持 research/train.py 的直接训练检查点或 pipeline 的 payload['model']）
+python research\train_pipeline.py --init-from research\checkpoints\direct\last.pt `
+    --output-dir research\checkpoints\pipeline_from_direct
+```
+
+常用参数：
+
+- 数据：`--sample-rate 16000 --duration 1.0 --random-crop/--no-random-crop`、`--num-workers`、`--persistent-workers`、`--prefetch-factor`、`--prefetch-batches`
+- 训练：`--epochs`（总 epoch 数，默认不限制）、`--max-steps`（总优化步数上限，默认不限制；只给 `--max-steps` 时按 `ceil(剩余步数 / steps_per_epoch)` 个 pass 训练到该步数）、`--steps-per-epoch`（默认 `ceil(len(dataset)/batch_size)`）、`--batch-size`、`--grad-accum`、`--lr`、`--weight-decay`、`--warmup-steps`、`--min-lr-ratio`、`--grad-clip`、`--recon-loss l1|l2|mse`
+- pipeline 特性：`--amp/--no-amp`（CUDA bf16 autocast，CPU 无效）、`--use-ema/--no-use-ema`、`--ema-decay`、`--eval-every N`（每 N 个 pass 在训练数据上评估 `loss/eval`、`snr/eval`）、`--compile`、`--no-progress`、`--prefetch-batches`
+- 设备/日志/保存：`--device auto|cpu|cuda:0`、`--seed`、`--log-every 0`（默认关闭周期日志）、`--save-every 250`（`0` 仅关闭周期保存，结束时/中断时仍会写检查点）
+- 音频样品：`--sample-every 500`（每 N 个优化步生成一次，`0` 关闭）、`--sample-index 0`（固定使用数据集中该索引的片段做对比，保证不同 step 之间可比）
+- 结构覆盖：`--encoder-config '{"num_layers":14}'`、`--decoder-config '{"final_bias":false}'`（JSON 覆盖默认配置）
+
+保存文件：`last.pt`（`--save-every` 周期滚动覆盖，由脚本内的 `QuietAutoCheckpoint` 异步写入，不打印保存提示）、
+`final.pt`（训练结束）、`interrupted.pt`（Ctrl+C 中断）。检查点格式为 `codon.pipeline` 的
+`__pipeline__: AudioAutoencoderPipeline`；`--resume` 需要这种 pipeline 格式，直接训练脚本的
+检查点请用 `--init-from` 载入。给定 `--max-steps` 时由 `StopAtStep` callback 在达到该步数时
+停止；只给 `--epochs` 时按 epoch 数停止。warmup + cosine 调度器的总步数取 `--max-steps`，
+否则取 `--epochs × steps_per_epoch`（两者都给出取较小者）；两个都不给时使用恒定学习率。
+训练期间控制台保持简洁：默认只有一行 tqdm 进度条（Loss/LR），不输出逐 step 日志和检查点保存提示；
+给定 `--epochs` 或 `--max-steps` 时进度条总量是计划总步数；两者都不给（无限模式）时，脚本用扫描
+训练集得到的 `steps_per_epoch` 作为进度条总量，每个 epoch 重置，描述中显示 `E{epoch}`，
+postfix 额外显示全局 `Step`；
+`--log-every N`（默认 `0` 关闭）时由 `StepLogger` 回调通过 `tqdm.write` 输出窗口平均指标，
+`--no-progress` 可关闭进度条。
+
+音频样品保存在 `<output-dir>/samples/step_XXXXXXXX/`：`original.wav`（原始片段）、
+`reconstructed.wav`（模型重建）、`mel_comparison.png`（上下两栏的 Whisper 风格 log-mel 频谱
+对比，共用色标并标注步数与重建 SNR）。采样时会临时切到 eval 模式与 EMA 权重（`--use-ema` 开启时），
+推理后恢复训练状态；每次采样只通过 `tqdm.write` 打印一行 `[sample] step ...: SNR ... dB -> 目录`。
+训练结束或 Ctrl+C 中断时若当前步尚未采样，会再补生成一次；依赖 `torchaudio` 和 `matplotlib`
+（缺失时脚本启动即报错，可用 `--sample-every 0` 关闭该功能）。
+
 ## 备注
 
-- 这是参数量研究原型，不是完整的 VAE 训练实现：尚未加入变分后验头、KL 正则、量化/语义约束或与训练管线的对接。
+- 这是参数量研究原型，不是完整的 VAE 训练实现：尚未加入变分后验头、KL 正则或量化/语义约束（训练对接见上一节的 `train_pipeline.py`）。
 - Encoder 当前使用局部因果注意力（window=64），未实现 RoPE；两者都不影响参数量。
 - 输入长度不是 320 的倍数时，encoder 输出 `ceil(T/320)` 帧，decoder 给出 `ceil(T/320)*320` 个样本，目标长度可截断至原长度。
