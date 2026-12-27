@@ -271,3 +271,52 @@ python research/train_pipeline.py --data D:\Datasets\Wenet_Sub --output-dir rese
 
 示例前 500 步仅训练波形和多分辨率频谱重建，之后 500 步线性增加噪声、时间维方差惩罚、余弦损失和对比损失。时间标准差目标下限为 0.5。ChipLM 默认使用最后一层，可用 --teacher-layer 指定从 1 开始的层号。对文本向量减去固定校准均值，在 64 条转写的滚动队列中按文本去重，以温度 0.1 做音频到文本的交叉熵。两种入口均记录加权辅助损失，直接训练日志使用最后一个微批次。验证仅评估重建。
 
+## 说话人参考编码与条件解码
+
+[SpeakerEmbedder](speaker.py) 使用 16 kHz 单声道波形，默认输出 192 维单位向量。参考片段建议从 2～5 秒开始尝试。变长批次用 lengths 传入右侧补零前的采样点数。参考编码需要完整片段，音频解码可流式运行。默认使用 torchaudio 的 80 维 Log-Mel、三层扩张 TDNN、通道门控和逐通道注意力统计池化。
+
+先按训练参数构建并加载原 research.CausalAudioVAE，再包装为 SpeakerAudioVAE。以下假定 vae、reference、audio 已位于同一设备，且音频为 [B,1,T]。
+
+```python
+from research import SpeakerAudioVAE
+
+model = SpeakerAudioVAE(vae)
+speaker = model.embedder(reference)
+reconstruction = model(audio, speaker)
+```
+
+同一说话人的另一段录音适合作为 reference。现有 Wenet 文本和时间戳不能单独证明说话人身份。当前未建立说话人标签或配对训练集。四级 AdaLN 的仿射投影初始为零，可复现加载的基础模型输出。首步重建梯度只更新条件投影和未冻结的音频参数，投影权重离开零后，重建梯度才能传至说话人编码器。可以单独训练说话人编码器，或加入有可靠标签的身份损失。
+
+```python
+import torch
+
+model.eval()
+with torch.inference_mode():
+    speaker = model.embedder(reference)
+    state = model.vae.init_state(audio.size(0))
+    chunks = [model.forward_chunk(chunk, speaker, state) for chunk in audio.split(640, -1)]
+    waveform = torch.cat(chunks, -1)[..., :audio.size(-1)]
+```
+
+每个新会话重新创建 state。输出与已有 VAE 同样需要考虑一帧延迟，训练对齐请使用 align_reconstruction。基础版含说话人编码器和条件投影共 44,534,976 个参数，保留 REPA 头时为 44,608,704。当前 wide 版加上这些模块会超过 50M，包装器会报错。
+
+## 说话人弱监督试验
+
+在仓库根目录执行以下命令，输出目录须为新目录。要求分片 2、3 已生成完整 WAV 缓存。脚本只训练参考编码器和四级 AdaLN，基础模型使用已冻结的 EMA 权重。
+
+```powershell
+python -m research.train_speaker --backbone research/checkpoints/hybrid/last.pt --output research/checkpoints/speaker_run_02 --steps 100
+```
+
+每个批次从分片 2 抽取 8 条录音，每条随机选取 2 秒参考和 1 秒目标，间隔 100 ms。使用双向对比损失，另取批内一对计算波形与频谱损失。分片 3 用于对比无条件、匹配参考及循环错配参考。pair_top1 是目标检索同一录音参考片段的命中率，pair_gap 是正确与错误配对的平均余弦相似度之差。录音可能包含多人，同一人也可能出现在不同录音中，不能把这些指标当成身份识别准确率。
+
+speaker.pt 只保存新增模块和基础权重的来源信息。加载时需要显式提供同一份基础检查点。首次试验已保留该文件的副本。
+
+```python
+from pathlib import Path
+from research.train_speaker import load_pilot
+
+folder = Path("research/checkpoints/speaker_pilot")
+model = load_pilot(folder / "hybrid_step_24750.pt", folder / "speaker.pt", "cuda")
+```
+
