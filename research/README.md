@@ -352,3 +352,22 @@ python research/train_image.py --data D:\Datasets\mini_image --output research/c
 python research/train_image.py --data D:\Datasets\mini_image --output research/checkpoints/image --resume research/checkpoints/image/last.pt --steps 20000 --eval-every 100
 ```
 
+## Audio VAE 重建微调
+
+从冻结保存的第 24750 步 EMA 快照构建基础模型，移除语义头，联合微调编码器和解码器。保留球面投影及混合因果上采样，关闭噪声和语义辅助目标。训练使用 Wenet 分片 0、1、2，按片段 RMS 归一化重建误差，叠加波形 L1 和多分辨率频谱误差。
+
+```powershell
+python research/finetune_audio.py --output research/checkpoints/audio_new_run --steps 600 --eval-every 100 --spectral-weight 0.85
+```
+
+每次使用新输出目录。分片 3 的 48 条固定语音用于选模型，另外 128 条复用先前说话人试验的对照样本，二者按文件排除重叠。候选权重 candidate.pt 按验证 SNR 减去 15 倍频谱误差排序。best.pt 要求验证频谱误差不高于原模型，并在满足条件的权重中选取 SNR 超过基线的最高者。未达到条件时 best_step 为 0，after.wav 使用原模型。试听 WAV 顺次拼接前四条对齐后的测试片段。微调文件只保存 EMA 和配置，不包含优化器状态，适合推理或新一轮微调。
+
+```python
+import torch
+from research.train_speaker import load_backbone
+from research.model import align_reconstruction
+
+vae, step = load_backbone("research/checkpoints/audio_refined/best.pt", "cuda")
+with torch.inference_mode():
+    prediction, target = align_reconstruction(vae(audio), audio, vae.hop_length)
+```

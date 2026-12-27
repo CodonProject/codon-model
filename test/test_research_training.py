@@ -1,3 +1,23 @@
+import io
+import itertools
+
+import pytest
+import torch
+from PIL import Image
+
+from research.finetune_audio import objective
+
+
+def test_relative_audio_objective():
+    target = torch.randn(2, 1, 1600) * 0.08
+    target[0].zero_()
+    y = (target + torch.randn_like(target) * 0.01).requires_grad_()
+    loss = objective(y, target)
+    assert loss > objective(target, target)
+    loss.backward()
+    assert y.grad.isfinite().all()
+
+
 def test_image_stream_resumes_without_reordering(tmp_path):
     pa = pytest.importorskip("pyarrow")
     import pyarrow.parquet as pq
