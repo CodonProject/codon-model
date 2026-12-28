@@ -63,6 +63,7 @@ DEFAULT_DECODER_CONFIG: Dict[str, object] = {
 # Larger models leave the 16 kHz waveform stages narrow for streaming.
 # Entries are (width, depth, FFN width, decoder widths).
 _AUDIO_SIZES = {
+    "196m": (576, 23, 1888, (1600, 1280, 768, 288)),
     "128m": (512, 18, 1824, (1376, 864, 576, 320)),
     "96m": (448, 17, 1600, (1152, 864, 544, 320)),
     "64m": (384, 15, 1408, (928, 672, 512, 320)),
@@ -76,11 +77,12 @@ def audio_vae_configs(size):
     if size == "42m":
         return enc, dec
     if size not in _AUDIO_SIZES:
-        raise ValueError(f"Unknown audio VAE size {size!r}, expected 42m/64m/96m/128m")
+        raise ValueError(f"Unknown audio VAE size {size!r}, expected 42m/64m/96m/128m/196m")
     width, depth, hidden, channels = _AUDIO_SIZES[size]
-    enc.update(latent_dim=128, stem_channels=(64, 128, 256), model_dim=width, num_layers=depth,
+    latent = 768 if size == "196m" else 128
+    enc.update(latent_dim=latent, stem_channels=(64, 128, 256), model_dim=width, num_layers=depth,
                num_heads=width // 64, swiglu_hidden=hidden)
-    dec.update(latent_dim=128, model_dim=channels[0], up_channels=channels, num_res_blocks=(3, 2, 1, 2))
+    dec.update(latent_dim=latent, model_dim=channels[0], up_channels=channels, num_res_blocks=(3, 2, 1, 2))
     return enc, dec
 
 
@@ -98,7 +100,7 @@ class CausalAudioVAE(AudioAutoencoder):
         decoder_config (Mapping, optional): Keyword arguments for :class:`CausalAudioVAEDecoder`.
             Defaults to the exact-budget research decoder preset (18M parameters).
         sample_rate (int, optional): Expected waveform sample rate in Hz; None disables validation. Defaults to 16000.
-        preset (str, optional): 42m (legacy), 64m, 96m or 128m. Larger presets use 128 latent channels.
+        preset (str, optional): 42m (legacy), 64m, 96m, 128m or 196m. 196m uses 768 latent channels.
         upsample (str): transpose, nearest, or hybrid (only the first stage uses transposed convolution).
         sphere (bool): Project each latent frame to radius sqrt(latent_dim).
         latent_noise (float): Maximum random rotation in radians during training with sphere enabled.

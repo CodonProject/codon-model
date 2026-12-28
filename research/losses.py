@@ -4,7 +4,7 @@ import torch.nn.functional as F
 
 
 def add_audio_options(parser, allow_auto=False):
-    sizes = ("42m", "64m", "96m", "128m") + (("auto",) if allow_auto else ())
+    sizes = ("42m", "64m", "96m", "128m", "196m") + (("auto",) if allow_auto else ())
     parser.add_argument("--model-size", type=str.lower, choices=sizes, default="42m")
     parser.add_argument("--upsample", choices=("transpose", "nearest", "hybrid"), default="transpose")
     parser.add_argument("--output-gain", type=float, default=1.0)

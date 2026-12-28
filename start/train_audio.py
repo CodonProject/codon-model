@@ -21,7 +21,7 @@ def parse_args(argv=None):
     parser.description = __doc__
     parser.set_defaults(
         output_dir=str(START_DIR / "ckpt" / "tiny_audio_codec"),
-        model_size="128m", upsample="hybrid", output_gain=0.05, sphere=True,
+        model_size="196m", upsample="hybrid", output_gain=0.05, sphere=True,
         batch_size=1, grad_accum=4, num_workers=0, lr=3e-5, max_steps=50000,
         schedule_steps=50000, log_every=20, sample_every=500, spectral_weight=0.03,
         variance_weight=0.02, latent_noise=0.05, repa_weight=0.01,

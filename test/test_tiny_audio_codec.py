@@ -8,15 +8,16 @@ from start.tiny_audio_codec import TinyAudioCodec
 from start.train_audio import parse_args
 
 
-@pytest.mark.parametrize("size,count", [
-    ("128m", 127858432), ("96m", 95878880), ("64m", 63900672),
+@pytest.mark.parametrize("size,count,latent", [
+    ("196m", 195410176, 768), ("128m", 127858432, 128),
+    ("96m", 95878880, 128), ("64m", 63900672, 128),
 ])
-def test_codec_presets(size, count):
+def test_codec_presets(size, count, latent):
     with torch.device("meta"):
         model = TinyAudioCodec(size)
     assert model.parameter_counts()["total"] == count
-    assert model.latent_dim == 128 and model.hop_length == 320
-    assert count + 128 * 768 <= int(size[:-1]) * 1_000_000
+    assert model.latent_dim == latent and model.hop_length == 320
+    assert count + latent * 768 <= int(size[:-1]) * 1_000_000
 
 
 def test_public_research_aliases():
