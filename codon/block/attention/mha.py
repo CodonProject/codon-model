@@ -506,6 +506,20 @@ class MultiHeadAttention(BasicAttention):
                 attention_mask = past_key_value.attention_mask()
                 additive_mask = True
 
+        # Audio-only short-query specialization; other users retain the normal dispatch.
+        audio_attention = getattr(self, "audio_attention", None)
+        short_out = None
+        if (audio_attention is not None and use_cache and attention_mask is None
+                and self.is_causal and not output_attentions and self.chunk_size is None
+                and not self.training and not self.use_triton):
+            short_out = audio_attention(q, k, v, self.window_size)
+        if short_out is not None:
+            out = short_out.transpose(1, 2).contiguous().view(batch_size, q_len, self.hidden_size)
+            out = self.o_proj(out)
+            if self.use_gate:
+                out = out * G
+            return AttentionOutput(output=out, past_key_value=current_key_value)
+
         # Triton GQA Prefill / Decode
         if triton_eligible and HAS_TRITON_GQA and attention_mask is None:
             if q_len == 1:

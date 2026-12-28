@@ -9,11 +9,12 @@ number of residual blocks is fixed.
 
 from codon import *
 
-from codon.block.activation import get_activation
+from codon.block.activation import SiLU, get_activation
+from codon.ops.audio import try_channel_norm
 from codon.block.norm import LayerNorm
 
+from .audio_features import AudioCausalConv
 from codon.block.conv.causal import (
-    CausalConv,
     CausalConvState,
     CausalConvTranspose,
     CausalConvTransposeState,
@@ -106,7 +107,7 @@ class CausalResidualBlock(BasicModel):
         self.activation = activation
         self.norm_eps = norm_eps
         self.residual_scale = residual_scale
-        self.conv = CausalConv(
+        self.conv = AudioCausalConv(
             channels,
             channels,
             kernel_size=kernel_size,
@@ -141,6 +142,10 @@ class CausalResidualBlock(BasicModel):
     ) -> torch.Tensor:
         '''Forward pass; ``state`` enables chunked streaming along the last axis.'''
         y = self.conv(x, state=state)
+        if type(self.act) is SiLU and isinstance(self.dropout, nn.Identity):
+            fused = try_channel_norm(y, self.norm, x, self.residual_scale)
+            if fused is not None:
+                return fused
         y = self.norm(y)
         if self.act is not None:
             y = self.act(y)
@@ -274,9 +279,13 @@ class CausalUpsampleBlock(BasicModel):
             if len(state.res) != len(self.res_blocks):
                 raise ValueError('upsample stream state does not match this block')
         x = self.up(x, state=None if state is None else state.up)
-        x = self.norm(x)
-        if self.act is not None:
-            x = self.act(x)
+        fused = try_channel_norm(x, self.norm) if type(self.act) is SiLU else None
+        if fused is None:
+            x = self.norm(x)
+            if self.act is not None:
+                x = self.act(x)
+        else:
+            x = fused
         x = self.dropout(x)
         for index, block in enumerate(self.res_blocks):
             x = block(

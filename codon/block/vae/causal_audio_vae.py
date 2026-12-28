@@ -20,6 +20,8 @@ to the original waveform length. Streaming chunk inference is available via
 from codon import *
 
 from typing import Any, Mapping
+from .audio_features import NearestCausalUpsample
+from codon.ops.audio import project_sphere
 
 from codon.block.vae.causal_audio import (
     CausalAudioDecoderState,
@@ -58,6 +60,30 @@ DEFAULT_DECODER_CONFIG: Dict[str, object] = {
 }
 
 
+# Larger models leave the 16 kHz waveform stages narrow for streaming.
+# Entries are (width, depth, FFN width, decoder widths).
+_AUDIO_SIZES = {
+    "128m": (512, 18, 1824, (1376, 864, 576, 320)),
+    "96m": (448, 17, 1600, (1152, 864, 544, 320)),
+    "64m": (384, 15, 1408, (928, 672, 512, 320)),
+}
+
+
+def audio_vae_configs(size):
+    """Return independent encoder/decoder kwargs. The legacy 42M model remains loadable."""
+    enc, dec = dict(DEFAULT_ENCODER_CONFIG), dict(DEFAULT_DECODER_CONFIG)
+    size = size.lower()
+    if size == "42m":
+        return enc, dec
+    if size not in _AUDIO_SIZES:
+        raise ValueError(f"Unknown audio VAE size {size!r}, expected 42m/64m/96m/128m")
+    width, depth, hidden, channels = _AUDIO_SIZES[size]
+    enc.update(latent_dim=128, stem_channels=(64, 128, 256), model_dim=width, num_layers=depth,
+               num_heads=width // 64, swiglu_hidden=hidden)
+    dec.update(latent_dim=128, model_dim=channels[0], up_channels=channels, num_res_blocks=(3, 2, 1, 2))
+    return enc, dec
+
+
 @dataclass
 class CausalAudioVAEOutput(AutoencoderOutput):
     '''Output of :class:`CausalAudioVAE` encode / decode / forward passes.'''
@@ -72,6 +98,11 @@ class CausalAudioVAE(AudioAutoencoder):
         decoder_config (Mapping, optional): Keyword arguments for :class:`CausalAudioVAEDecoder`.
             Defaults to the exact-budget research decoder preset (18M parameters).
         sample_rate (int, optional): Expected waveform sample rate in Hz; None disables validation. Defaults to 16000.
+        preset (str, optional): 42m (legacy), 64m, 96m or 128m. Larger presets use 128 latent channels.
+        upsample (str): transpose, nearest, or hybrid (only the first stage uses transposed convolution).
+        sphere (bool): Project each latent frame to radius sqrt(latent_dim).
+        latent_noise (float): Maximum random rotation in radians during training with sphere enabled.
+        output_gain (float): Positive scale applied to the decoded waveform.
         scaling_factor (float, optional): Latent scaling convention metadata. Defaults to 1.0.
         encoder (CausalAudioVAEEncoder, optional): Pre-built encoder instance (mutually exclusive with encoder_config).
         decoder (CausalAudioVAEDecoder, optional): Pre-built decoder instance (mutually exclusive with decoder_config).
@@ -93,8 +124,18 @@ class CausalAudioVAE(AudioAutoencoder):
         scaling_factor: float = 1.0,
         encoder: Optional[CausalAudioVAEEncoder] = None,
         decoder: Optional[CausalAudioVAEDecoder] = None,
+        *,
+        preset: Optional[str] = None,
+        upsample: str = "transpose",
+        sphere: bool = False,
+        latent_noise: float = 0.0,
+        output_gain: float = 1.0,
     ) -> None:
         super().__init__()
+        if preset is not None:
+            if any(v is not None for v in (encoder, decoder, encoder_config, decoder_config)):
+                raise ValueError("preset cannot be combined with explicit encoder or decoder")
+            encoder_config, decoder_config = audio_vae_configs(preset)
         if encoder is not None and encoder_config is not None:
             raise ValueError('pass either encoder or encoder_config, not both')
         if decoder is not None and decoder_config is not None:
@@ -122,10 +163,38 @@ class CausalAudioVAE(AudioAutoencoder):
         if self.encoder.hop_length != self.decoder.hop_length:
             raise ValueError('encoder/decoder hop_length mismatch')
         self.hop_length = self.encoder.hop_length
+        self.reconstruction_delay = self.hop_length
         self.latent_dim = self.encoder.latent_dim
         self.latent_channels = self.latent_dim
         self.sample_rate = sample_rate
         self.scaling_factor = scaling_factor
+
+        self.configure_audio(upsample, sphere, latent_noise, output_gain)
+
+    def configure_audio(self, upsample, sphere, latent_noise, output_gain):
+        """Configure once before moving to a device or creating the optimizer."""
+        if upsample not in ("transpose", "nearest", "hybrid"):
+            raise ValueError("Unknown upsample mode")
+        if not 0 <= latent_noise <= 1 or (latent_noise and not sphere):
+            raise ValueError("latent_noise requires sphere and must be in [0, 1]")
+        if not 0 < output_gain < float("inf"):
+            raise ValueError("Invalid output gain")
+        if getattr(self, "upsample", "transpose") not in ("transpose", upsample):
+            raise ValueError("Build a new decoder to change upsample mode")
+        if upsample != "transpose":
+            for i, block in enumerate(self.decoder.up_blocks):
+                if (i == 0 and upsample == "hybrid") or isinstance(block.up, NearestCausalUpsample):
+                    continue
+                block.up = NearestCausalUpsample(block).to(next(block.parameters()))
+        self.upsample = upsample
+        self.sphere = sphere
+        self.latent_noise = latent_noise
+        self.output_gain = output_gain
+
+    def _project(self, z):
+        if not self.sphere:
+            return z
+        return project_sphere(z, self.latent_noise if self.training else 0.0)
 
     def init_state(
         self,
@@ -145,7 +214,7 @@ class CausalAudioVAE(AudioAutoencoder):
         state: Optional[CausalAudioEncoderState] = None,
     ) -> CausalAudioVAEOutput:
         '''Encode waveform ``[B, input_channels, T]`` to an output holding ``latent``.'''
-        latent = self.encoder(audio, state=state)
+        latent = self._project(self.encoder(audio, state=state))
         return CausalAudioVAEOutput(
             latent=latent,
             aux={'length': audio.shape[-1], 'frames': latent.shape[-1]},
@@ -163,7 +232,7 @@ class CausalAudioVAE(AudioAutoencoder):
         waveform = self.decoder(z, state=state)
         if target_length is not None:
             waveform = waveform[..., :target_length]
-        return waveform
+        return waveform if self.output_gain == 1 else waveform * self.output_gain
 
     def encode_chunk(
         self,
@@ -171,7 +240,7 @@ class CausalAudioVAE(AudioAutoencoder):
         state: CausalAudioEncoderState,
     ) -> torch.Tensor:
         '''Streaming encoder step returning the latent frames for this chunk.'''
-        return self.encoder(audio, state=state)
+        return self._project(self.encoder(audio, state=state))
 
     def decode_chunk(
         self,
@@ -180,12 +249,7 @@ class CausalAudioVAE(AudioAutoencoder):
         target_length: Optional[int] = None,
     ) -> torch.Tensor:
         '''Streaming decoder step returning the waveform frames for this chunk.'''
-        self._validate_target_length(target_length)
-        z = self._extract_latent(latent)
-        waveform = self.decoder(z, state=state)
-        if target_length is not None:
-            waveform = waveform[..., :target_length]
-        return waveform
+        return self.decode(latent, target_length=target_length, state=state)
 
     @staticmethod
     def _validate_target_length(target_length: Optional[int]) -> None:

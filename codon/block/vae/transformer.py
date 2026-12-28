@@ -10,6 +10,7 @@ from codon import *
 
 from codon.block.attention.mha import MultiHeadAttention
 from codon.block.mlp import MLP
+from codon.ops.audio import add_layernorm, try_short_attention
 from codon.block.norm import LayerNorm
 from codon.model.cache import KVLayerCache
 
@@ -82,6 +83,8 @@ class CausalSelfAttention(BasicModel):
             chunk_window_size=chunk_window_size,
             sink_chunks=sink_chunks,
         )
+
+        self.attn.audio_attention = try_short_attention
 
     def forward(
         self,
@@ -208,10 +211,6 @@ class CausalTransformerBlock(BasicModel):
         past_key_value: Optional[KVLayerCache] = None,
     ) -> torch.Tensor:
         '''Forward pass; ``past_key_value`` is the per-layer KV cache.'''
-        x = x + self.residual_scale * self.dropout(
-            self.attn(self.norm1(x), past_key_value=past_key_value)
-        )
-        x = x + self.residual_scale * self.dropout(
-            self.ffn(self.norm2(x))
-        )
-        return x
+        update = self.dropout(self.attn(self.norm1(x), past_key_value=past_key_value))
+        x, normalized = add_layernorm(x, update, self.norm2, self.residual_scale)
+        return x + self.residual_scale * self.dropout(self.ffn(normalized))

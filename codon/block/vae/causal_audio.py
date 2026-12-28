@@ -13,7 +13,8 @@ from codon import *
 
 from typing import Union
 
-from codon.block.activation import get_activation
+from codon.block.activation import SiLU, get_activation
+from codon.ops.audio import try_channel_norm
 from codon.block.conv import CausalConv, CausalConvState
 from codon.block.norm import LayerNorm
 from codon.block.vae.blocks import CausalUpsampleBlock, CausalUpsampleState
@@ -150,6 +151,10 @@ class _StemBlock(BasicModel):
         state: Optional[CausalConvState] = None,
     ) -> torch.Tensor:
         y = self.conv(x, state=state)
+        if type(self.act) is SiLU:
+            fused = try_channel_norm(y, self.norm)
+            if fused is not None:
+                return self.dropout(fused)
         y = self.norm(y)
         if self.act is not None:
             y = self.act(y)

@@ -4,6 +4,10 @@ residual and upsampling building blocks.
 ``from codon.block.vae import X`` and ``from codon.block import X`` both work.
 '''
 
+from .image import TinyImageVAE, ImagePosterior
+from .speaker import SpeakerEmbedder
+from .audio_features import NearestCausalUpsample, align_reconstruction
+from .causal_audio_vae import audio_vae_configs
 from codon.block.vae.blocks import (
     CausalResidualBlock,
     CausalUpsampleBlock,
@@ -32,6 +36,12 @@ from codon.block.vae.transformer import (
 __all__ = [
     'CausalAudioDecoderState',
     'CausalAudioEncoderState',
+    'TinyImageVAE',
+    'ImagePosterior',
+    'SpeakerEmbedder',
+    'NearestCausalUpsample',
+    'align_reconstruction',
+    'audio_vae_configs',
     'CausalAudioVAE',
     'CausalAudioVAEDecoder',
     'CausalAudioVAEEncoder',

@@ -1,4 +1,4 @@
-"""Train the 42M research CausalAudioVAE through ``codon.pipeline``.
+"""Train the research CausalAudioVAE through ``codon.pipeline``.
 
 ``research/train.py`` bypasses the pipeline framework with a hand-written
 PyTorch loop.  This script wires the same model and data into
@@ -72,10 +72,9 @@ from codon.pipeline.callback import Callback
 from codon.pipeline.callbacks import AutoCheckpoint, ProgressBar
 from codon.utils import seed_everything
 from research.repa import WenetPairs, add_repa_options, setup_teacher, training_losses
-from research.losses import add_audio_options, configure_audio, spectral_loss, stage_scale, check_audio_budget
-from research.model import CausalAudioVAE, CausalAudioVAEOutput, align_reconstruction
-from research.params import DEFAULT_DECODER_CONFIG, DEFAULT_ENCODER_CONFIG, WIDE_DECODER_CONFIG
-from research.train import extract_model_state_dict, parse_json_mapping, resolve_device
+from research.losses import add_audio_options, configure_audio, stage_scale, check_audio_budget
+from research.model import CausalAudioVAE, CausalAudioVAEOutput
+from research.train import extract_model_state_dict, resolve_audio_configs, resolve_device
 
 # Epoch count handed to the pipeline when training has neither --epochs nor --max-steps.
 UNLIMITED_EPOCHS = 2**31 - 1
@@ -133,6 +132,11 @@ class ResearchAudioAutoencoderPipeline(AudioAutoencoderPipeline):
 
     def _extra_state_payload(self):
         extra = super()._extra_state_payload()
+        if hasattr(self._model, "codec_config"):
+            extra["codec_config"] = self._model.codec_config
+            extra["torch_rng"] = torch.get_rng_state()
+            if self.device.type == "cuda":
+                extra["cuda_rng"] = torch.cuda.get_rng_state(self.device)
         if self.training_args is not None:
             extra["research_args"] = vars(self.training_args).copy()
         if self.teacher is not None:
@@ -141,8 +145,21 @@ class ResearchAudioAutoencoderPipeline(AudioAutoencoderPipeline):
 
     def _load_extra_payload(self, payload):
         super()._load_extra_payload(payload)
+        if "torch_rng" in payload:
+            torch.set_rng_state(payload["torch_rng"].cpu())
+            if self.device.type == "cuda" and "cuda_rng" in payload:
+                torch.cuda.set_rng_state(payload["cuda_rng"].cpu(), self.device)
+        elif self.training_args is not None and self.state.global_step:
+            # Old runs have no RNG state. Avoid replaying the first shuffle on every resume.
+            torch.manual_seed(self.training_args.seed + self.state.global_step)
         if self.teacher is not None and "repa_state" in payload:
             self.teacher.load_state_dict(payload["repa_state"])
+
+    def setup(self):
+        was_ready = self._setup_done
+        super().setup()
+        if not was_ready and self._ema is not None:
+            self._ema._capture = self.state.global_step
 
     def train_step(self, batch):
         if self.training_args is not None:
@@ -156,58 +173,6 @@ class ResearchAudioAutoencoderPipeline(AudioAutoencoderPipeline):
         scale = stage_scale(self.training_args, self.state.global_step)
         texts = batch["text"][chunk] if self.teacher else None
         return training_losses(self._model, self.teacher, output.latent, texts, self.training_args, scale)
-
-    def _alignment_shift(self) -> int:
-        return max(0, int(getattr(self._model, "hop_length", 0) or 0))
-
-    def _aligned_pair(
-        self,
-        reconstruction: torch.Tensor,
-        target: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        return align_reconstruction(reconstruction, target, self._alignment_shift())
-
-    def _recon_loss(self, reconstruction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        reconstruction, target = self._aligned_pair(reconstruction, target)
-        loss = super()._recon_loss(reconstruction, target)
-        weight = getattr(self, "spectral_weight", 0.0)
-        if weight:
-            loss = loss + weight * spectral_loss(reconstruction, target)
-        return loss
-
-    def evaluate(self, dataset=None) -> dict[str, float]:
-        if dataset is None:
-            return {}
-        was_training = self._model.training
-        self._model.eval()
-        total_loss = 0.0
-        total_snr = 0.0
-        total = 0
-        use_ema = bool(getattr(self.config, "eval_use_ema", True))
-        recon_weight = float(getattr(self.config, "recon_weight", 1.0))
-        quant_weight = float(getattr(self.config, "quant_weight", 1.0))
-        with torch.no_grad(), self._ema_context(use_ema):
-            for batch in self._iter_batches(dataset, shuffle=False):
-                audio, _ = self._batch_inputs(batch)
-                output = self._model(audio, sample_rate=self.config.sample_rate)
-                recon = self._recon_loss(output.reconstruction, audio)
-                quant = self._quant_loss(output)
-                loss = recon_weight * recon + quant_weight * quant
-                aligned_recon, aligned_audio = self._aligned_pair(
-                    output.reconstruction, audio
-                )
-                signal = aligned_audio.pow(2).mean()
-                noise = (aligned_recon - aligned_audio).pow(2).mean()
-                snr = 10.0 * torch.log10((signal / (noise + 1e-8)).clamp(min=1e-8))
-                count = int(audio.shape[0])
-                total_loss += float(loss.detach().item()) * count
-                total_snr += float(snr.detach().item()) * count
-                total += count
-        self._model.train(was_training)
-        return {
-            "loss/eval": total_loss / max(1, total),
-            "snr/eval": total_snr / max(1, total),
-        }
 
 
 class StopAtStep(Callback):
@@ -234,7 +199,8 @@ class StepLogger(Callback):
         if self.interval <= 0 or state.global_step % self.interval != 0:
             return
         keys = self.keys or tuple(pipeline.metrics.keys())
-        parts = [f"{key}={pipeline.metrics.running_avg(key):.4f}" for key in keys]
+        parts = [f"lr={step_metrics['lr']:.3e}" if key == "lr" else
+                 f"{key}={pipeline.metrics.running_avg(key):.4f}" for key in keys]
         tqdm.write(f"[E{state.epoch + 1} S{state.global_step}] " + " ".join(parts))
 
 
@@ -510,7 +476,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "-o",
-        "--output-dir",
+        "--output-dir", "--ckpt-dir",
         default=str(ROOT / "research" / "checkpoints" / "pipeline"),
         help="directory for pipeline checkpoints (last.pt / final.pt / interrupted.pt)",
     )
@@ -571,7 +537,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--decoder-size", choices=("base", "wide"), default="base")
-    add_audio_options(parser)
+    add_audio_options(parser, allow_auto=True)
     add_repa_options(parser)
     parser.add_argument("--recon-loss", choices=("l1", "l2", "mse"), default="l1")
     parser.add_argument(
@@ -628,7 +594,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="dataset index of the fixed clip used for periodic audio samples",
     )
     parser.add_argument(
-        "--resume",
+        "--resume", "--resume-from",
         default=None,
         help="resume from a pipeline checkpoint written by this script or AudioAutoencoderPipeline",
     )
@@ -640,12 +606,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--encoder-config",
         default=None,
-        help=f"JSON object overriding the default encoder config {DEFAULT_ENCODER_CONFIG}",
+        help="JSON overrides for the selected encoder preset",
     )
     parser.add_argument(
         "--decoder-config",
         default=None,
-        help=f"JSON object overriding the default decoder config {DEFAULT_DECODER_CONFIG}",
+        help="JSON overrides for the selected decoder preset",
     )
     return parser
 
@@ -757,8 +723,35 @@ def _resolve_schedule_steps(args: argparse.Namespace, steps_per_epoch: int) -> i
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    args = build_parser().parse_args(argv)
+    return run_training(build_parser().parse_args(argv))
+
+
+def run_training(args, model_factory=None):
+    """Shared pipeline lifecycle for the research and start/ entry points."""
     _validate_args(args)
+    if args.model_size != "auto":
+        return _train(args, model_factory)
+    if args.resume or args.init_from or args.encoder_config or args.decoder_config or args.decoder_size != "base":
+        raise SystemExit("--model-size auto is for fresh preset runs. Specify a fixed size for existing weights or overrides.")
+    import gc
+    for size in ("128m", "96m", "64m"):
+        run = argparse.Namespace(**vars(args))
+        run.model_size = size
+        run.output_dir = str(Path(args.output_dir) / size)
+        if any(Path(run.output_dir).glob("*.pt")):
+            raise SystemExit(f"Checkpoints exist in {run.output_dir}. Use a fresh output or resume with --model-size {size}.")
+        try:
+            return _train(run, model_factory)
+        except torch.cuda.OutOfMemoryError:
+            if size == "64m" or resolve_device(args.device).type != "cuda":
+                raise
+            print(f"CUDA OOM at {size}. Restarting with the next smaller preset.", flush=True)
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+def _train(args, model_factory=None):
+
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8")
@@ -768,21 +761,19 @@ def main(argv: Optional[list[str]] = None) -> int:
     seed_everything(args.seed, verbose=False)
 
     device = resolve_device(args.device)
-    encoder_config = parse_json_mapping(args.encoder_config, "encoder", DEFAULT_ENCODER_CONFIG)
-    decoder_config = parse_json_mapping(args.decoder_config, "decoder", WIDE_DECODER_CONFIG if args.decoder_size == "wide" else DEFAULT_DECODER_CONFIG)
-
-    model = PipelineCausalAudioVAE(
-        encoder_config=encoder_config,
-        decoder_config=decoder_config,
-        sample_rate=args.sample_rate,
-    )
+    encoder_config, decoder_config = resolve_audio_configs(args)
+    if model_factory is None:
+        model = PipelineCausalAudioVAE(encoder_config=encoder_config,
+                                       decoder_config=decoder_config, sample_rate=args.sample_rate)
+    else:
+        model = model_factory(args, encoder_config, decoder_config)
     configure_audio(model, args)
     check_audio_budget(model)
     teacher = setup_teacher(model, args, device)
     check_audio_budget(model)
     counts = model.parameter_counts()
     print(
-        f"model: research.CausalAudioVAE encoder={counts['encoder']:,} "
+        f"model: {type(model).__name__} encoder={counts['encoder']:,} "
         f"decoder={counts['decoder']:,} total={counts['total']:,} "
         f"latent_dim={model.latent_dim} hop_length={model.hop_length}",
         flush=True,
@@ -860,6 +851,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         autoencoder_type="causal_audio_vae",
         model_kwargs={},  # the research model instance is passed to the pipeline directly
         recon_loss=args.recon_loss,
+        spectral_weight=args.spectral_weight,
         recon_weight=1.0,
         quant_weight=1.0,
         compiled=bool(args.compile),
@@ -888,7 +880,6 @@ def main(argv: Optional[list[str]] = None) -> int:
         eval_every_epochs=args.eval_every,
     )
     pipeline = ResearchAudioAutoencoderPipeline(config, model=model, callbacks=callbacks)
-    pipeline.spectral_weight = args.spectral_weight
     pipeline.teacher = teacher
     pipeline.training_args = args
     if teacher is not None:
@@ -941,6 +932,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 "this script or by AudioAutoencoderPipeline); use --init-from to "
                 f"initialize weights from a research/train.py checkpoint. Details: {exc}"
             ) from exc
+        pipeline.state.interrupted = False
         start_step = pipeline.state.global_step
         print(
             f"resumed from {resume_path}: step={start_step} epoch={pipeline.state.epoch}",

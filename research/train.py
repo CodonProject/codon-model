@@ -1,4 +1,4 @@
-"""Directly train the 42M research CausalAudioVAE with a plain PyTorch loop.
+"""Directly train the research CausalAudioVAE with a plain PyTorch loop.
 
 This script deliberately bypasses ``codon.pipeline`` and calls
 ``research.model.CausalAudioVAE.forward`` directly:
@@ -49,7 +49,8 @@ from codon.data.audio import AudioDataset, AudioToWaveform, collate_audio_items
 from research.repa import WenetPairs, add_repa_options, setup_teacher, training_losses
 from research.losses import add_audio_options, configure_audio, spectral_loss, stage_scale, check_audio_budget
 from research.model import CausalAudioVAE, align_reconstruction
-from research.params import DEFAULT_DECODER_CONFIG, DEFAULT_ENCODER_CONFIG, WIDE_DECODER_CONFIG
+from codon.block.vae import audio_vae_configs
+from research.params import WIDE_DECODER_CONFIG
 
 
 CHECKPOINT_FORMAT = "research_causal_audio_vae_direct_v1"
@@ -90,6 +91,17 @@ def parse_json_mapping(text: Optional[str], name: str, base: Mapping[str, Any]) 
         raise SystemExit(f"--{name}-config must be a JSON object")
     result.update(override)
     return result
+
+
+def resolve_audio_configs(args):
+    size = getattr(args, "model_size", "42m")
+    enc, dec = audio_vae_configs(size)
+    if args.decoder_size == "wide":
+        if size != "42m":
+            raise ValueError("--decoder-size wide applies only to the legacy 42m model")
+        dec = WIDE_DECODER_CONFIG
+    return (parse_json_mapping(args.encoder_config, "encoder", enc),
+            parse_json_mapping(args.decoder_config, "decoder", dec))
 
 
 def make_lr_lambda(warmup_steps: int, max_steps: int, min_lr_ratio: float):
@@ -201,7 +213,7 @@ class CyclicLoader:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Directly train research.model.CausalAudioVAE (42M) without codon.pipeline.",
+        description="Directly train research.model.CausalAudioVAE without codon.pipeline.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument(
@@ -296,12 +308,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     if device.type == "cuda":
         torch.backends.cudnn.benchmark = True
 
-    encoder_config = parse_json_mapping(
-        args.encoder_config, "encoder", DEFAULT_ENCODER_CONFIG
-    )
-    decoder_config = parse_json_mapping(
-        args.decoder_config, "decoder", WIDE_DECODER_CONFIG if args.decoder_size == "wide" else DEFAULT_DECODER_CONFIG
-    )
+    encoder_config, decoder_config = resolve_audio_configs(args)
     model = CausalAudioVAE(
         encoder_config=encoder_config,
         decoder_config=decoder_config,

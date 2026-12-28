@@ -27,6 +27,12 @@ from .conv import (
     calculate_causal_layer,
 )
 from .vae import (
+    TinyImageVAE,
+    ImagePosterior,
+    SpeakerEmbedder,
+    NearestCausalUpsample,
+    align_reconstruction,
+    audio_vae_configs,
     CausalAudioDecoderState,
     CausalAudioEncoderState,
     CausalAudioVAE,
@@ -171,6 +177,12 @@ __all__ = [
     # vae
     'CausalAudioDecoderState',
     'CausalAudioEncoderState',
+    'TinyImageVAE',
+    'ImagePosterior',
+    'SpeakerEmbedder',
+    'NearestCausalUpsample',
+    'align_reconstruction',
+    'audio_vae_configs',
     'CausalAudioVAE',
     'CausalAudioVAEDecoder',
     'CausalAudioVAEEncoder',

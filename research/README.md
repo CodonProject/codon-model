@@ -1,4 +1,42 @@
-# 因果音频 VAE 参数量研究（42M 基础模型，50M 上限）
+# 因果音频编解码器
+
+## TinyAudioCodec
+
+正式组件从 codon.block.vae 导入，包括 CausalAudioVAE、NearestCausalUpsample、SpeakerEmbedder、TinyImageVAE 和 align_reconstruction。频谱损失位于 codon.loss.audio。正式 AudioAutoencoderPipeline 根据模型声明的 reconstruction_delay 对齐波形及 SNR，spectral_weight 控制频谱项。research 保留旧导入路径及实验性的 ChipLM 对齐和条件解码逻辑。
+
+| 预设 | 编码器 | 解码器 | 含 REPA 头 | 潜变量通道 |
+|---|---:|---:|---:|---:|
+| 128m | 70,615,680 | 57,242,752 | 127,956,736 | 128 |
+| 96m | 51,386,432 | 44,492,448 | 95,977,184 | 128 |
+| 64m | 34,228,736 | 29,671,936 | 63,998,976 | 128 |
+
+start/tiny_audio_codec.py 默认使用 128m、混合上采样、球面投影、0.05 输出增益。输入为 16 kHz 单声道。音频帧率 50 Hz，延迟一个 hop。冻结的 ChipLM 仅供训练使用。CausalAudioVAE() 保留 42M 旧版默认参数，可显式指定 preset="128m"。
+
+从项目根目录启动。默认检查 start/ckpt/tiny_audio_codec/last.pt，存在时恢复模型、优化器、调度器、EMA 和负样本队列。--max-steps 表示累计目标步数。恢复会重新创建数据迭代器，不保证逐条复现上次未读的样本顺序。原始 42M 和 128M 不能直接互换权重。
+
+```powershell
+python start/train_audio.py --max-steps 50000
+```
+
+若要重新训练并允许在 CUDA 显存不足时自动改用 96m、64m，使用新目录。每档使用独立子目录重新初始化，续训时指向实际选中的子目录并保持原配置。
+
+```powershell
+python start/train_audio.py --model-size auto --ckpt-dir start/ckpt/fresh_audio
+```
+
+```python
+from start.tiny_audio_codec import TinyAudioCodec
+import torch
+
+codec = TinyAudioCodec.from_checkpoint("start/ckpt/tiny_audio_codec/last.pt", device="cuda")
+with torch.inference_mode():
+    z = codec.encode(audio).latent
+    waveform = codec.decode(z, target_length=audio.size(-1))
+    state = codec.init_state(audio.size(0))
+    chunks = [codec.forward_chunk(part, state) for part in audio.split(640, -1)]
+```
+
+## 旧版 42M 基础模型
 
 这个文件夹用于研究“因果音频编码器 + 因果转置卷积解码器”的参数量分配，并给出一个**总参数恰好为 42,000,000（24M encoder + 18M decoder）**的可运行原型配置。原型用于参数预算与结构验证，模型内部复用 `codon.block` 的组件实现；训练提供 `train.py`（独立 PyTorch 循环）与 `train_pipeline.py`（接入 `codon.pipeline.audio.AudioAutoencoderPipeline`）两个脚本。
 
@@ -265,7 +303,7 @@ python research/train_pipeline.py --data D:\Datasets\Wenet_Sub --output-dir rese
 
 要求 AudioDataset 已将 WAV 解包到 .codon_cache/archives。首次扫描每个原始压缩包生成 .codon_cache/*.transcripts.json，替换同名压缩包后需要清理对应缓存。按分片和文件名核对正文 ID，只保留汉字与时间区间一一对应的样本。随机选一个字作为裁剪中心，取完整落在片段中的文字。关闭随机裁剪时取首字作为中心。无完整文字的片段仅训练重建。
 
-两个训练入口均检查音频模型总参数不超过 50,000,000。冻结的外部教师不参与推理，不计入此预算。--decoder-size base 使用 18M 解码器，--decoder-size wide 将前两级加宽为 896 和 672，解码器共 25,597,152 个参数。加上编码器和 96→768 投影头，两版分别为 42,073,728 和 49,670,880 个参数。
+旧版 42m 配置及其 wide 变体的参数上限为 50,000,000，新预设按各自的档位检查上限。冻结的外部教师不参与推理，不计入此预算。--decoder-size base 使用 18M 解码器，--decoder-size wide 将前两级加宽为 896 和 672，解码器共 25,597,152 个参数。加上编码器和 96→768 投影头，两版分别为 42,073,728 和 49,670,880 个参数。
 
 --upsample hybrid 保留首级转置卷积，后三级采用最近邻插值和因果卷积。nearest 对四级都使用插值，transpose 保留原结构。推理和续训请沿用训练时的 decoder-size、upsample、sphere 和 output-gain。仅推理可去掉 repa_head.weight。模型参数和训练选项分别保存在 pipeline 的 payload.model 和 payload.research_args 中。含教师的训练检查点另含负样本文本和向量，分享推理模型时只导出音频权重和必要配置。
 

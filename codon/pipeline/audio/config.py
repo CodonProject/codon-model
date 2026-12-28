@@ -44,6 +44,7 @@ class AudioAutoencoderConfig(AudioConfig):
     )
     model_kwargs: Any = field(default_factory=dict)
     recon_loss: str = field(default='l1', description="Reconstruction loss: 'l1', 'l2' or 'mse'.")
+    spectral_weight: float = field(default=0.0, description="Multi-resolution STFT loss weight.")
     recon_weight: float = field(default=1.0)
     quant_weight: float = field(default=1.0)
 

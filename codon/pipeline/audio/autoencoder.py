@@ -4,7 +4,8 @@ from codon.pipeline.audio.common import AudioPipelineBase, build_audio_autoencod
 from codon.pipeline.audio.config import AudioAutoencoderConfig
 from codon.pipeline.base import split_chunk_slices, slice_batch_value
 
-import math
+from codon.block.vae import align_reconstruction
+from codon.loss.audio import spectral_loss
 
 
 class AudioAutoencoderPipeline(AudioPipelineBase):
@@ -33,11 +34,23 @@ class AudioAutoencoderPipeline(AudioPipelineBase):
                 params['sample_rate'] = int(config.sample_rate)
             model = build_audio_autoencoder(getattr(config, 'autoencoder_type', 'dac'), params)
         self._model = model
+        self.spectral_weight = float(config.spectral_weight)
+        if not 0 <= self.spectral_weight < float("inf"):
+            raise ValueError("spectral_weight must be finite and nonnegative")
+
+    def _alignment_shift(self):
+        return int(getattr(self._model, "reconstruction_delay", 0))
+
+    def _aligned_pair(self, reconstruction, target):
+        return align_reconstruction(reconstruction, target, self._alignment_shift())
 
     def _recon_loss(self, reconstruction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        if self.recon_loss == 'l1':
-            return F.l1_loss(reconstruction, target)
-        return F.mse_loss(reconstruction, target)
+        reconstruction, target = self._aligned_pair(reconstruction, target)
+        criterion = F.l1_loss if self.recon_loss == 'l1' else F.mse_loss
+        loss = criterion(reconstruction, target)
+        if self.spectral_weight:
+            loss = loss + self.spectral_weight * spectral_loss(reconstruction, target)
+        return loss
 
     def _quant_loss(self, output: Any) -> torch.Tensor:
         losses = getattr(output, 'losses', None) or {}
@@ -111,8 +124,9 @@ class AudioAutoencoderPipeline(AudioPipelineBase):
                 loss = float(getattr(self.config, 'recon_weight', 1.0)) * recon + float(
                     getattr(self.config, 'quant_weight', 1.0)
                 ) * quant
-                signal = audio.pow(2).mean()
-                noise = (output.reconstruction - audio).pow(2).mean()
+                y, x = self._aligned_pair(output.reconstruction, audio)
+                signal = x.pow(2).mean()
+                noise = (y - x).pow(2).mean()
                 snr = 10.0 * torch.log10((signal / (noise + 1e-8)).clamp(min=1e-8))
                 count = int(audio.shape[0])
                 total_loss += float(loss.detach().item()) * count

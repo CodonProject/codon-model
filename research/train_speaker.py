@@ -11,9 +11,8 @@ from codon.data.audio import load_audio
 from codon.pipeline.base import PipelinePhase
 from .losses import configure_audio, spectral_loss
 from .model import CausalAudioVAE, align_reconstruction
-from .params import DEFAULT_ENCODER_CONFIG, DEFAULT_DECODER_CONFIG, WIDE_DECODER_CONFIG
 from .speaker import SpeakerAudioVAE
-from .train import parse_json_mapping, write_checkpoint
+from .train import resolve_audio_configs, write_checkpoint
 
 
 def load_backbone(path, device, key="ema"):
@@ -21,12 +20,8 @@ def load_backbone(path, device, key="ema"):
         saved = torch.load(path, map_location="cpu", mmap=True, weights_only=True)
     payload = saved["payload"]
     args = argparse.Namespace(**payload["research_args"])
-    base = WIDE_DECODER_CONFIG if args.decoder_size == "wide" else DEFAULT_DECODER_CONFIG
-    vae = CausalAudioVAE(
-        encoder_config=parse_json_mapping(args.encoder_config, "encoder", DEFAULT_ENCODER_CONFIG),
-        decoder_config=parse_json_mapping(args.decoder_config, "decoder", base),
-        sample_rate=args.sample_rate,
-    )
+    enc, dec = resolve_audio_configs(args)
+    vae = CausalAudioVAE(encoder_config=enc, decoder_config=dec, sample_rate=args.sample_rate)
     configure_audio(vae, args)
     weights = {k: v for k, v in payload[key].items() if not k.startswith("repa_head.")}
     vae.load_state_dict(weights, strict=True)

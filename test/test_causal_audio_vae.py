@@ -32,6 +32,8 @@ def test_block_vae_package_exports():
     import codon.block.vae as vae_pkg
 
     expected = {
+        'TinyImageVAE', 'ImagePosterior', 'SpeakerEmbedder', 'NearestCausalUpsample',
+        'align_reconstruction', 'audio_vae_configs',
         'CausalAudioDecoderState',
         'CausalAudioEncoderState',
         'CausalAudioVAE',
