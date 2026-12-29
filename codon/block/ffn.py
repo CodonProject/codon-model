@@ -1,4 +1,7 @@
-from codon import *
+from typing import Optional
+import torch
+import torch.nn as nn
+from codon.base import BasicModel
 from codon.block.mlp import MLP
 from codon.block.moe import MoEOutput, MoE, ParallelMoE
 

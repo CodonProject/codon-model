@@ -1,4 +1,6 @@
-from codon import *
+from typing import List
+import torch
+from codon.base import BasicModel
 from codon.block.conv import CausalConv, calculate_causal_layer
 
 

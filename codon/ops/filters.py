@@ -1,4 +1,6 @@
-from codon import *
+from typing import Tuple
+import torch
+import torch.nn.functional as F
 from functools import lru_cache
 from .tensor_utils import prepare_input_tensor
 

@@ -1,4 +1,5 @@
-from codon import *
+import numpy as np
+import numba
 
 @numba.jit(nopython=True, fastmath=True)
 def nms_2d_suppression(

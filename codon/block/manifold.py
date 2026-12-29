@@ -1,4 +1,9 @@
-from codon import *
+from dataclasses import dataclass
+from typing import Tuple, Union
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from codon.base import BasicModel
 from codon.ops import riemannian_manifold_linear, riemannian_manifold_conv2d
 
 

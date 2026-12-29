@@ -1,4 +1,7 @@
-from codon import *
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import math
 from codon.block.attention.base import BasicLinearAttention, depthwise_causal_conv
 from codon.block.attention.gdn import GatedRMSNorm
 from codon.block.value_residual import ValueResidualGate

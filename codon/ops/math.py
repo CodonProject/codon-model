@@ -1,4 +1,6 @@
-from codon import *
+from typing import Tuple
+import numpy as np
+import numba
 
 
 @numba.jit(nopython=True, fastmath=True)

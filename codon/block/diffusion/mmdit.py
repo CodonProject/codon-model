@@ -1,4 +1,6 @@
-from codon import *
+import torch.nn as nn
+import torch.nn.functional as F
+from codon.base import BasicModel
 from codon.block.mlp import MLP
 
 

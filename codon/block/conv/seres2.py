@@ -1,4 +1,7 @@
-from codon import *
+from typing import Optional
+import torch
+import torch.nn as nn
+from codon.base import BasicModel
 
 from .block import ConvBlock
 from .se import SEBlock

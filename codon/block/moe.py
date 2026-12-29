@@ -1,4 +1,11 @@
-from codon import *
+from dataclasses import dataclass
+from typing import Optional, Union
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from codon.base import BasicModel
+import copy
+import math
 from codon.block.mlp import MLP
 from codon.distributed import all_to_all_counts, all_to_all_single
 

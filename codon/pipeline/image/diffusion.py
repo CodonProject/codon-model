@@ -1,4 +1,7 @@
-from codon import *
+from typing import Any, Dict, List, Optional, Tuple
+import torch
+import torch.nn.functional as F
+import math
 
 from codon.impl import DINOv3ViT, DiT
 from codon.loss.repa import REPALoss

@@ -1,5 +1,4 @@
 from typing import Literal, Optional, Dict, Any, TypeVar, Union
-from codon.builtin.repo import Repo
 from codon.mixins.base  import CodonMixin
 
 
@@ -51,6 +50,8 @@ class RemoteResourceMixin(CodonMixin):
         Raises:
             ValueError: If no repository configuration is found.
         '''
+        from codon.builtin.repo import Repo
+
         if url:
             local_path = Repo.download_from_url(url, dest_dir=cache_dir)
             self._dispatch_load([local_path])

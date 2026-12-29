@@ -1,4 +1,6 @@
-from codon import *
+from typing import Tuple, Union
+import torch
+from codon.base import BasicModel
 from codon.block.activation import get_activation
 from .block import ConvBlock
 

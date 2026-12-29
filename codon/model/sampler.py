@@ -1,4 +1,7 @@
-from codon import *
+from typing import Optional, TYPE_CHECKING
+import torch
+import torch.nn.functional as F
+import copy
 
 if TYPE_CHECKING:
     from codon.model.grammar import JSONConstraint

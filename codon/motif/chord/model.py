@@ -1,4 +1,7 @@
-from codon import *
+from typing import List, Optional, Union
+import torch
+import torch.nn as nn
+from codon.base import BasicModel
 
 from codon.model.cache import ModelCache, build_cache
 from codon.model.sampler import Sampler

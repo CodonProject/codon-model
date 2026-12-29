@@ -1,4 +1,5 @@
-from codon import *
+from typing import Dict
+import torch
 
 
 def split_model_output(model_output: torch.Tensor, x: torch.Tensor):

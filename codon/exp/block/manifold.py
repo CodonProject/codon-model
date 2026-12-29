@@ -1,4 +1,6 @@
-from codon import *
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
 from codon.block import BasicManifoldLinear
 
 

@@ -1,4 +1,7 @@
-from codon import *
+from typing import List, Optional
+import torch
+import torch.nn as nn
+from codon.base import BasicModel
 
 
 class LowRankFusion(BasicModel):

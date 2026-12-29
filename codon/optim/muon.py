@@ -1,4 +1,4 @@
-from codon import *
+import torch
 from .base import BasicOptimizer
 
 

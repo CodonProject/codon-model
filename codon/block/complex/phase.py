@@ -1,4 +1,6 @@
-from codon import *
+import torch
+import torch.nn as nn
+from codon.base import BasicModel
 
 
 class PhaseShift(BasicModel):

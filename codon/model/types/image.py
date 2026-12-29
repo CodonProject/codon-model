@@ -1,4 +1,6 @@
-from codon import *
+from typing import Optional
+import torch
+import torch.nn.functional as F
 from typing import ClassVar, Tuple
 
 from .autoencoder import Autoencoder

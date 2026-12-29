@@ -1,4 +1,6 @@
-from codon import *
+from typing import Any, Dict, List, Optional
+import torch
+import torch.nn.functional as F
 
 from codon.pipeline.audio.common import AudioPipelineBase, build_audio_autoencoder, config_value_to_plain
 from codon.pipeline.audio.config import AudioAutoencoderConfig

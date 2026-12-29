@@ -6,7 +6,8 @@ START_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(START_DIR.parent))
 
 from start.tiny_audio_codec import TinyAudioCodec, read_pipeline_checkpoint
-from research.train_pipeline import build_parser, run_training
+from research.audio.options import build_parser
+from research.audio.runner import run_training
 
 
 def build_codec(args, encoder_config, decoder_config):

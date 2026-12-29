@@ -9,7 +9,11 @@ constructor argument. Streaming chunk inference is supported through the
 state dataclasses in this module.
 """
 
-from codon import *
+from dataclasses import dataclass, field
+from typing import List, Optional, Sequence
+import torch
+import torch.nn as nn
+from codon.base import BasicModel
 
 from typing import Union
 

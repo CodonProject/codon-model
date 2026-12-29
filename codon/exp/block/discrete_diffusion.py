@@ -1,4 +1,8 @@
-from codon import *
+from typing import Optional, Tuple
+import torch
+import torch.nn.functional as F
+from codon.base import BasicModel
+import math
 from codon.block import (
     MLP, AdaLayerNorm, MultiHeadAttention
 )

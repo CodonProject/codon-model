@@ -1,4 +1,7 @@
-from codon import *
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from codon.base import BasicModel
 from codon.block.complex import ComplexLinear, ModReLU, PhaseShift
 from typing import Optional, Literal
 import math

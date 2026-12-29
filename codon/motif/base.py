@@ -1,4 +1,8 @@
-from codon import *
+from dataclasses import dataclass
+from typing import List, Optional, Tuple, Union
+import torch
+import torch.nn as nn
+from codon.base import BasicModel
 from codon.model.types.autoencoder import AutoencoderOutput
 from codon.model.types.image import ImageAutoencoder
 import json

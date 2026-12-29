@@ -1,4 +1,10 @@
-from codon import *
+from dataclasses import dataclass
+from typing import Dict, Optional
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from codon.base import BasicModel
+import math
 from codon.ops.bio import (
     hebbian_update, 
     oja_update, 

@@ -19,7 +19,7 @@ from codon.model.types.autoencoder import AutoencoderOutput
 from codon.pipeline.callback import Callback
 from codon.pipeline.image import ImageAutoencoderConfig, ImageAutoencoderPipeline
 from research.image_vae import TinyImageVAE
-from research.train import write_checkpoint
+from research.checkpoint_io import write_checkpoint
 
 
 def transform(raw, size, rng=None):

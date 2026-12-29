@@ -7,7 +7,11 @@ widths, kernel sizes, dilations, activation, normalization, dropouts or
 number of residual blocks is fixed.
 '''
 
-from codon import *
+from dataclasses import dataclass, field
+from typing import List, Optional, Tuple, Union
+import torch
+import torch.nn as nn
+from codon.base import BasicModel
 
 from codon.block.activation import SiLU, get_activation
 from codon.ops.audio import try_channel_norm

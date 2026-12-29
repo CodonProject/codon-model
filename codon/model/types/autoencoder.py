@@ -1,4 +1,7 @@
-from codon import *
+from dataclasses import dataclass, field
+from typing import Any, Dict, Optional, Union
+import torch
+from codon.base import BasicModel
 from typing import ClassVar
 
 import inspect

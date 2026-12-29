@@ -1,4 +1,8 @@
-from codon import *
+from dataclasses import dataclass
+from typing import Optional, Union
+import torch
+import torch.nn as nn
+from codon.base import BasicModel
 
 from codon.ops import AttentionOutput, ValueResidualState
 from codon.block.attention import GatedDeltaAttention, MultiHeadAttention
@@ -172,7 +176,7 @@ class HybridDecoder(BasicModel):
             raise ValueError(f"layer_type must be 'gdn' or 'gqa', got {layer_type!r}")
 
         self.layer_type = layer_type
-        self.idx = str(idx) if idx is not None else safecode()
+        self.idx = str(idx) if idx is not None else self.safecode()
 
         if layer_type == 'gdn':
             self.inner = GDNDecoder(config)

@@ -2,7 +2,7 @@ import torch
 import torch.nn as nn
 
 from codon.block import BasicManifoldLinear, RiemannianManifoldLinear
-from codon.base  import *
+from codon.base import BasicModel
 
 from codon.exp.block.manifold import ExpManifoldLinear
 

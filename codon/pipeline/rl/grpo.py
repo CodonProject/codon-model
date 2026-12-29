@@ -15,7 +15,8 @@ Alignment convention (critical):
     advantages) follows that convention; -100 in labels marks prompt/pad.
 """
 
-from codon import *
+from typing import Callable
+import torch
 from codon.config import field, configclass
 from codon.pipeline.config import OptimizerMixin, RLCompileMixin
 from codon.loss.rl.grpo import GRPOLoss

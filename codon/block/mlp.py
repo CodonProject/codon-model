@@ -1,4 +1,7 @@
-from codon import *
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from codon.base import BasicModel
 from codon.block.activation import SwiGLU, get_activation
 from codon.block.modulation import ScaleShiftAffine
 

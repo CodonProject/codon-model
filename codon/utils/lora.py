@@ -1,5 +1,7 @@
-from codon import *
-from codon.block.lora import *
+from typing import Any, Dict, List, Optional, Tuple, Type, Union
+import torch
+import torch.nn as nn
+from codon.block.lora import BasicLoRA, Conv1dLoRA, Conv2dLoRA, EmbeddingLoRA, LinearLoRA
 
 import os
 from safetensors.torch import save_file, load_file

@@ -1,4 +1,6 @@
-from codon import *
+import torch
+import torch.nn as nn
+from codon.base import BasicModel
 from codon.block.attention.mha import MultiHeadAttention
 from codon.block.mlp import MLP
 

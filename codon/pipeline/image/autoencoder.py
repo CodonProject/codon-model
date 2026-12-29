@@ -1,4 +1,7 @@
-from codon import *
+from typing import Any, Dict, List, Optional
+import torch
+import torch.nn.functional as F
+import math
 
 from codon.impl import PatchDiscriminator
 from codon.loss.image import ImageCombinedLoss

@@ -1,4 +1,6 @@
-from codon import *
+import torch
+import torch.nn as nn
+from codon.base import BasicModel
 from codon.block import BasicEmbedding, FiLM
 from codon.ops.attention import AttentionOutput, apply_attention
 

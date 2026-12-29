@@ -1,5 +1,9 @@
-from codon import *
-from codon.ops.complex import *
+import torch
+import torch.nn as nn
+from codon.base import BasicModel
+from codon.ops.complex import (
+    complex_relu, complex_silu, complex_sigmoid, mod_relu, mod_silu, mod_sigmoid,
+)
 
 
 class ComplexReLU(BasicModel):

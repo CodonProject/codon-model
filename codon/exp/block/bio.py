@@ -1,4 +1,7 @@
-from codon import *
+from dataclasses import dataclass
+from typing import List, Optional, Union
+import torch
+from codon.base import BasicModel
 from codon.data.base import CodonDataset
 
 @dataclass

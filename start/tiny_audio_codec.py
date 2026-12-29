@@ -40,7 +40,7 @@ class TinyAudioCodec(CausalAudioVAE):
         if config is None:
             # Earlier research pipeline snapshots store CLI arguments only.
             from argparse import Namespace
-            from research.train import resolve_audio_configs
+            from research.audio.config import resolve_audio_configs
             args = Namespace(**payload["research_args"])
             enc, dec = resolve_audio_configs(args)
             config = dict(size=getattr(args, "model_size", "42m"), sample_rate=args.sample_rate,

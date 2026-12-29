@@ -1,4 +1,5 @@
-from codon import *
+from typing import Dict, Sequence, Union
+import torch
 from .base import randn_tensor
 from .cfg import classifier_free_guidance, split_model_output
 

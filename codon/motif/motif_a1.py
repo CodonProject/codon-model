@@ -1,4 +1,5 @@
-from codon import *
+from typing import List, Optional, Union
+import torch.nn as nn
 import torch
 from torch.utils.checkpoint import checkpoint
 from codon.block.transformer import TransformerDenseDecoder

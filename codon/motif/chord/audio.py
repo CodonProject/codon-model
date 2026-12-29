@@ -1,4 +1,6 @@
-from codon import *
+from typing import Optional
+import torch
+from codon.base import BasicModel
 
 from codon.impl.whisper_tiny import WhisperTinyAudioEncoder
 from codon.block.mlp import MLP

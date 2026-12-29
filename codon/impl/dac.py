@@ -1,4 +1,9 @@
-from codon import *
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Union
+import torch
+import torch.nn as nn
+from codon.base import BasicModel
+import math
 from codon.block.codebook import VectorQuantize
 from codon.block.conv import ConvBlock
 from codon.model.types.autoencoder import AutoencoderOutput

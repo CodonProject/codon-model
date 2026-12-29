@@ -1,5 +1,7 @@
 '''Output containers for Transformer decoder and encoder layers.'''
-from codon import *
+from dataclasses import dataclass
+from typing import Any, List, Optional
+import torch
 
 from codon.block.embedding import BasicEmbedding
 from codon.model.cache import BasicLayerCache

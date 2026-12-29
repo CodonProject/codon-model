@@ -1,4 +1,9 @@
-from codon import *
+from typing import Optional, Union
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from codon.base import BasicModel
+import os
 from codon.ops import AttentionOutput
 
 
@@ -108,7 +113,7 @@ class WhisperEncoderLayer(BasicModel):
         idx: Union[int, str] = None,
     ):
         super().__init__()
-        self.idx = str(idx) if idx is not None else safecode()
+        self.idx = str(idx) if idx is not None else self.safecode()
 
         self.attn_norm = nn.LayerNorm(model_dim)
         self.attn = WhisperEncoderAttention(model_dim, num_heads, dropout)

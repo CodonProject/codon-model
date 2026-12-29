@@ -1,5 +1,6 @@
 from codon.block import BasicLoRA
-from codon.base  import *
+import torch.nn as nn
+from codon.base import BasicModel
 
 from typing import Union, Optional
 

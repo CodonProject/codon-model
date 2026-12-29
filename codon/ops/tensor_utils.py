@@ -1,4 +1,6 @@
-from codon import *
+from typing import Union
+import torch
+import numpy as np
 
 def prepare_input_tensor(img: Union[np.ndarray, torch.Tensor], device: str = 'cpu') -> torch.Tensor:
     '''

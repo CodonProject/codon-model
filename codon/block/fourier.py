@@ -1,7 +1,11 @@
 '''
 From Huawei 'Caracal: Causal Architecture via Spectral Mixing' [arXiv:2605.00292 cs.LG]
 '''
-from codon import *
+from typing import Optional
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from codon.base import BasicModel
 from codon.ops import AttentionOutput, apply_fourier_mixing
 from codon.model.cache import BasicLayerCache, FourierLayerCache
 

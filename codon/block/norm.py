@@ -1,4 +1,5 @@
-from codon import *
+from typing import Union
+from codon.base import BasicModel
 import torch
 import torch.nn as nn
 import torch.nn.functional as F

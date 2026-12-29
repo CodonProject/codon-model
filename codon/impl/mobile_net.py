@@ -1,5 +1,7 @@
 import os
-from codon import *
+import torch
+import torch.nn as nn
+from codon.base import BasicModel
 from torch.nn import init
 
 from safetensors.torch import load_file, save_file

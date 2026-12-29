@@ -1,4 +1,7 @@
-from codon import *
+from typing import Optional, Union
+import torch
+from codon.base import BasicModel
+import math
 from typing import Dict, Tuple
 from codon.utils.theta import validate_rope_config
 from codon.block.mlp   import MLP

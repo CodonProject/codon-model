@@ -6,6 +6,7 @@ sys.path.insert(0, project_root)
 
 import gc
 import shutil
+from uuid import uuid4
 
 from safetensors.torch import save_file
 from transformers import ConvNextConfig, ConvNextModel
@@ -250,9 +251,8 @@ def test_parity_with_transformers():
     model = ConvNeXt(variant=variant).eval()
 
     # No tempfile here: mkdtemp/TemporaryDirectory create 0o700 directories that this sandbox refuses to write to
-    tmp = os.path.join(project_root, '_convnext_tmp')
-    shutil.rmtree(tmp, ignore_errors=True)
-    os.makedirs(tmp, exist_ok=True)
+    tmp = os.path.join(project_root, f'_convnext_tmp_{uuid4().hex}')
+    os.mkdir(tmp)
     try:
         # Go through the real local loading path (safetensors + remap + strict validation)
         safe_path = os.path.join(tmp, 'hf_convnext.safetensors')
@@ -367,9 +367,8 @@ def test_serialization():
                                   'transitions.2.norm.bias', 'transitions.2.conv.bias')))
     check('Layer Scale keys keep the gamma name', 'stages.0.0.gamma' in keys)
 
-    tmp = os.path.join(project_root, '_convnext_tmp')
-    shutil.rmtree(tmp, ignore_errors=True)
-    os.makedirs(tmp, exist_ok=True)
+    tmp = os.path.join(project_root, f'_convnext_tmp_{uuid4().hex}')
+    os.mkdir(tmp)
     x = torch.randn(2, 3, 64, 64)
     with torch.no_grad():
         ref_out = model(x)

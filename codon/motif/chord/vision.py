@@ -1,4 +1,5 @@
-from codon import *
+import torch
+from codon.base import BasicModel
 
 from codon.impl.dinov3_vit import DINOv3ViT_Base
 from codon.block.mlp import MLP

@@ -26,9 +26,7 @@ Examples (run from the repository root):
 from __future__ import annotations
 
 import argparse
-import json
 import math
-import os
 import random
 import re
 import shutil
@@ -46,12 +44,18 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from codon.data.audio import AudioDataset, AudioToWaveform, collate_audio_items
-from research.repa import WenetPairs, add_repa_options, setup_teacher, training_losses
-from research.losses import add_audio_options, configure_audio, spectral_loss, stage_scale, check_audio_budget
+from research.audio.config import parse_json_mapping as parse_json_mapping
+from research.audio.config import resolve_audio_configs, resolve_device
+from research.checkpoint_io import extract_model_state_dict, write_checkpoint
+from research.losses import (
+    add_audio_options,
+    check_audio_budget,
+    configure_audio,
+    spectral_loss,
+    stage_scale,
+)
 from research.model import CausalAudioVAE, align_reconstruction
-from codon.block.vae import audio_vae_configs
-from research.params import WIDE_DECODER_CONFIG
-
+from research.repa import WenetPairs, add_repa_options, setup_teacher, training_losses
 
 CHECKPOINT_FORMAT = "research_causal_audio_vae_direct_v1"
 _STEP_RE = re.compile(r"^step_(\d+)\.pt$")
@@ -68,40 +72,6 @@ def seed_everything(seed: int) -> None:
         np.random.seed(seed)
     except Exception:
         pass
-
-
-def resolve_device(name: str) -> torch.device:
-    if name == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    device = torch.device(name)
-    if device.type == "cuda" and not torch.cuda.is_available():
-        raise SystemExit("--device cuda requested but CUDA is not available")
-    return device
-
-
-def parse_json_mapping(text: Optional[str], name: str, base: Mapping[str, Any]) -> Dict[str, Any]:
-    result = dict(base)
-    if text is None:
-        return result
-    try:
-        override = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise SystemExit(f"--{name}-config is not valid JSON: {exc}") from exc
-    if not isinstance(override, dict):
-        raise SystemExit(f"--{name}-config must be a JSON object")
-    result.update(override)
-    return result
-
-
-def resolve_audio_configs(args):
-    size = getattr(args, "model_size", "42m")
-    enc, dec = audio_vae_configs(size)
-    if args.decoder_size == "wide":
-        if size != "42m":
-            raise ValueError("--decoder-size wide applies only to the legacy 42m model")
-        dec = WIDE_DECODER_CONFIG
-    return (parse_json_mapping(args.encoder_config, "encoder", enc),
-            parse_json_mapping(args.decoder_config, "decoder", dec))
 
 
 def make_lr_lambda(warmup_steps: int, max_steps: int, min_lr_ratio: float):
@@ -135,45 +105,6 @@ def extract_audio(batch: Any, device: torch.device) -> torch.Tensor:
     if audio.ndim != 3:
         raise ValueError(f"expected waveform [B, C, T], got shape {tuple(audio.shape)}")
     return audio.to(device=device, dtype=torch.float32, non_blocking=(device.type == "cuda"))
-
-
-def extract_model_state_dict(path: Path) -> Dict[str, torch.Tensor]:
-    """Load model weights from a direct or pipeline checkpoint."""
-    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
-    state: Optional[Mapping[str, Any]] = None
-    if isinstance(checkpoint, Mapping):
-        for key in ("model", "model_state_dict"):
-            value = checkpoint.get(key)
-            if isinstance(value, Mapping):
-                state = value
-                break
-        if state is None and isinstance(checkpoint.get("payload"), Mapping):
-            payload = checkpoint["payload"]
-            for key in ("model", "model_state_dict"):
-                value = payload.get(key)
-                if isinstance(value, Mapping):
-                    state = value
-                    break
-        if state is None and checkpoint and all(
-            isinstance(value, torch.Tensor) for value in checkpoint.values()
-        ):
-            state = checkpoint
-    if state is None:
-        raise SystemExit(f"could not find model weights in checkpoint: {path}")
-    cleaned: Dict[str, torch.Tensor] = {}
-    for name, value in state.items():
-        for prefix in ("module.", "_orig_mod."):
-            if name.startswith(prefix):
-                name = name[len(prefix):]
-        cleaned[name] = value
-    return cleaned
-
-
-def write_checkpoint(path: Path, payload: Dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    torch.save(payload, tmp)
-    os.replace(tmp, path)
 
 
 def prune_step_checkpoints(directory: Path, keep_last: int) -> None:

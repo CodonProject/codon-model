@@ -1,11 +1,16 @@
-from codon import *
+from typing import Optional
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from codon.base import BasicModel
 from codon.block.embedding import BasicEmbedding
 from codon.ops import (
     AttentionOutput,
     apply_attention
 )
-from codon.ops.attn_cuda import *
 from codon.ops.attn_cuda import (
+    HAS_TRITON_CSA, HAS_TRITON_GQA, HAS_TRITON_HCA, HAS_TRITON_MLA,
+    triton_csa_forward, triton_gqa_forward, triton_hca_forward, triton_mla_forward,
     triton_attention_eligible,
     triton_dim_ok,
     triton_gqa_shape_ok,

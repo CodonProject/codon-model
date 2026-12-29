@@ -1,5 +1,7 @@
 '''Residual topologies (cross-layer residual state) for configurable Transformer layers.'''
-from codon import *
+from dataclasses import dataclass
+from typing import Any, Optional
+import torch
 
 from codon.ops.attention_residuals import AttnResState
 from codon.ops.hyper_connections import expand_streams, reduce_streams

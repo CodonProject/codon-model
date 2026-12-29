@@ -6,7 +6,10 @@ normalization epsilon, dropouts and attention options are constructor
 arguments; no audio-specific width is hardcoded.
 '''
 
-from codon import *
+from typing import Optional
+import torch
+import torch.nn as nn
+from codon.base import BasicModel
 
 from codon.block.attention.mha import MultiHeadAttention
 from codon.block.mlp import MLP

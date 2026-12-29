@@ -1,4 +1,7 @@
-from codon import *
+from dataclasses import dataclass
+import torch
+import torch.nn as nn
+from codon.base import BasicModel
 from codon.block.activation import get_activation
 
 

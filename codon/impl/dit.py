@@ -1,4 +1,8 @@
-from codon import *
+from typing import List, Optional, Sequence, Tuple, Union
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from codon.base import BasicModel
 from collections.abc import Sequence as SequenceABC
 from codon.block.embedding import TimestepMLPEmbedding
 from codon.block.diffusion import (

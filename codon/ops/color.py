@@ -1,4 +1,4 @@
-from codon import *
+import torch
 from functools import lru_cache
 from .tensor_utils import prepare_input_tensor
 

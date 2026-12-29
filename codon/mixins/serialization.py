@@ -2,10 +2,6 @@ import torch
 import torch.nn as nn
 from typing import Union
 
-from safetensors.torch import save_model as safe_save_model
-from safetensors.torch import save_file  as safe_save_file
-from safetensors.torch import load_model as safe_load_model
-
 from codon.mixins._types import TModule
 
 
@@ -14,7 +10,8 @@ class SerializationMixin:
         orig = getattr(self, 'original_model', self)
         
         if path.endswith('.safetensors'):
-            safe_load_model(orig, path, strict=strict)
+            from safetensors.torch import load_model
+            load_model(orig, path, strict=strict)
             return self
         
         device = getattr(self, 'device', torch.device('cpu'))
@@ -105,7 +102,11 @@ class SerializationMixin:
             if is_modified: state_dict = filtered_dict
 
         if path.endswith('.safetensors'):
-            safe_save_model(orig, path) if not is_modified else safe_save_file(state_dict, path)
+            from safetensors.torch import save_file, save_model
+            if is_modified:
+                save_file(state_dict, path)
+            else:
+                save_model(orig, path)
         else:
             torch.save(state_dict, path)
         return self

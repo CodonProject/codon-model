@@ -8,7 +8,8 @@ Data flow:
     -> utils.sequence_logprob -> DPOLoss (pure objective) -> backward
 """
 
-from codon import *
+from typing import Union
+import torch
 from codon.config import field, configclass
 from codon.pipeline.config import OptimizerMixin, RLCompileMixin
 from codon.loss.rl.dpo import DPOLoss

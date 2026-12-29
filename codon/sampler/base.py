@@ -1,4 +1,6 @@
-from codon import *
+from typing import Sequence, Union
+import torch
+import math
 
 
 def randn_tensor(shape, generator=None, device=None, dtype: torch.dtype = torch.float32):

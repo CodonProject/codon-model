@@ -1,4 +1,6 @@
-from codon import *
+from typing import Optional, Tuple
+import torch
+import torch.nn as nn
 from codon.block.norm import NativeRMSNorm
 from codon.block.embedding import BasicEmbedding, RotaryEmbedding
 from codon.ops import (

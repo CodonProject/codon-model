@@ -11,7 +11,12 @@ This module provides a combined loss with switchable components:
 Each component can be enabled by providing a positive weight.
 '''
 
-from codon import *
+from typing import Literal, Optional
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from codon.base import BasicModel
+from codon.loss.base import BasicLoss
 from torchvision import models
 from torchvision.models import VGG19_Weights, AlexNet_Weights
 from codon.loss.base import LossOutput

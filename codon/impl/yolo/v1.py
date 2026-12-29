@@ -1,4 +1,7 @@
-from codon import *
+from typing import Tuple
+import torch
+import torch.nn as nn
+from codon.base import BasicModel
 from codon.block.activation import LeakyReLU
 
 from codon.impl.yolo.darknet import Darknet

@@ -1,4 +1,10 @@
-from codon import *
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+import torch
+import torch.nn as nn
+import numpy as np
+from codon.base import BasicModel
+import os
+import math
 from safetensors.torch import load_file
 
 from codon.block.activation import get_activation

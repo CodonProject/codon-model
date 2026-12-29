@@ -1,4 +1,9 @@
-from codon import *
+from typing import Literal
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from codon.base import BasicModel
+import math
 
 
 class ComplexLinear(BasicModel):

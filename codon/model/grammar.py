@@ -49,7 +49,9 @@ Explicit errors (``UnsupportedSchemaError`` - never a silent downgrade):
 * A completed document only allows trailing whitespace.
 '''
 
-from codon import *
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple
+import torch
 import json
 import warnings
 

@@ -1,4 +1,8 @@
-from codon import *
+from dataclasses import dataclass
+from typing import Any, List, Optional, Union
+import torch
+import torch.nn as nn
+from codon.base import BasicModel
 
 import warnings
 

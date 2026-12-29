@@ -1,4 +1,9 @@
-from codon import *
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, Union
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from codon.base import BasicModel
+import math
 from codon.block.conv import ConvBlock
 from codon.block.activation import LeakyReLU
 

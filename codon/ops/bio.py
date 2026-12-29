@@ -1,4 +1,5 @@
-from codon import *
+from typing import Tuple
+import torch
 
 
 def _prepare_tensors(input_tensor: torch.Tensor, output_tensor: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, int]:

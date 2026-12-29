@@ -1,4 +1,7 @@
-from codon import *
+from typing import Any, List, Optional, Tuple
+import torch
+import torch.nn as nn
+from codon.base import BasicModel
 from codon.ops.attention_residuals import (
     AttnResState,
     AttnResOutput,

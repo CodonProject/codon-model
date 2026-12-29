@@ -1,4 +1,4 @@
-from codon import *
+from typing import Any, Optional
 
 from codon.config import field, configclass
 from codon.pipeline.config import CheckpointMixin, CompileMixin, OptimizerMixin

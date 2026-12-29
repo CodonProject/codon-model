@@ -1,4 +1,5 @@
-from codon import *
+from typing import Dict, Sequence
+import torch
 from .base import DiffusionSchedule, broadcast_timestep, extract, randn_tensor
 from .cfg import classifier_free_guidance, split_model_output
 

@@ -1,4 +1,8 @@
-from codon import *
+from dataclasses import dataclass
+from typing import Any, Dict, Iterable, List, Optional, TYPE_CHECKING, Tuple, Union
+import torch
+import torch.nn.functional as F
+from codon.base import BasicModel
 from codon.model.cache import ModelCache
 from codon.model.sampler import Sampler
 

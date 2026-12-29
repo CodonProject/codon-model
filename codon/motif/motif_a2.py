@@ -1,4 +1,6 @@
-from codon import *
+from typing import Optional, Union
+import torch
+import torch.nn as nn
 from codon.block.transformer import TransformerMoEDecoder
 from codon.block.embedding   import RotaryEmbedding
 from codon.utils.tokens      import PackedTokenizer

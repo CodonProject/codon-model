@@ -1,4 +1,7 @@
-from codon import *
+from typing import Any, Dict, Optional
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
 
 from codon.impl import ConvNeXt, DINOv3ViT, MobileNetV3, ResNet
 from codon.pipeline.image.common import (

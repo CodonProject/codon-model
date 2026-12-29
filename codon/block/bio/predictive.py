@@ -1,4 +1,7 @@
-from codon import *
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from codon.base import BasicModel
 from codon.ops.bio import (
     hebbian_update, 
     oja_update, 

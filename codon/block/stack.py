@@ -1,5 +1,9 @@
 '''Generic sequential stack of layers with signature-aware calling.'''
-from codon import *
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Sequence, Union
+import torch
+import torch.nn as nn
+from codon.base import BasicModel
 
 import inspect
 

@@ -1,4 +1,7 @@
-from codon import *
+from typing import Optional, Union
+import torch
+import torch.nn as nn
+from codon.base import BasicModel
 from codon.block.complex import ComplexLinear, ModReLU, PhaseShift
 from codon.exp.block.phase_attn import PhaseCrossAttention
 

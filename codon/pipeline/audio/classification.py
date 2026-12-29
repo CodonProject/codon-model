@@ -1,4 +1,8 @@
-from codon import *
+from typing import Any, Dict, List, Optional
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from codon.base import BasicModel
 
 from codon.impl.ecapa_tdnn import (
     AAMSoftmax,

@@ -17,7 +17,10 @@ to the original waveform length. Streaming chunk inference is available via
 ``init_state`` / ``encode_chunk`` / ``decode_chunk`` / ``forward_chunk``.
 '''
 
-from codon import *
+from dataclasses import dataclass
+from typing import Dict, Optional, Union
+import torch
+import torch.nn as nn
 
 from typing import Any, Mapping
 from .audio_features import NearestCausalUpsample

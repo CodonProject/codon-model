@@ -1,11 +1,14 @@
 '''Bidirectional Transformer encoder layer and stack.'''
-from codon import *
+from typing import Optional, Sequence, Union
+import torch
+import torch.nn as nn
+from codon.base import BasicModel
 
 from codon.block.embedding import BasicEmbedding
 from .base import _TransformerDecoder
 from .builders import build_norm
 from .outputs import TransformerEncoderOutput
-from .config import _plain_kwargs
+from .config import DecoderLayerConfig, EncoderConfig, _plain_kwargs
 
 
 class EncoderLayer(_TransformerDecoder):

@@ -16,9 +16,9 @@ from codon.data.audio import load_audio
 from codon.pipeline.base import PipelinePhase
 from research.losses import check_audio_budget, spectral_loss
 from research.model import align_reconstruction
-from research.train import write_checkpoint
-from research.train_speaker import batch, load_backbone, shard_files
-from research.train_pipeline import _write_wav
+from research.checkpoint_io import write_checkpoint
+from research.audio.speaker_data import batch, load_backbone, shard_files
+from research.audio.samples import _write_wav
 
 
 def objective(y, x, spectral_weight=0.85):
@@ -144,4 +144,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

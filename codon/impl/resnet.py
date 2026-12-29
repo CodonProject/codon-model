@@ -1,4 +1,8 @@
-from codon import *
+from typing import List, Optional, Tuple
+import torch
+import torch.nn as nn
+from codon.base import BasicModel
+import math
 from codon.block.conv import ConvBlock, ResBasicBlock
 
 

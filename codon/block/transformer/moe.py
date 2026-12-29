@@ -1,5 +1,6 @@
 '''Mixture-of-Experts Transformer decoder layer.'''
-from codon import *
+from typing import Optional, Union
+import torch.nn as nn
 
 from .config import (
     DecoderLayerConfig,

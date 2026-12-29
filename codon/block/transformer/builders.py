@@ -13,7 +13,9 @@ Factories read the resolved names and kwargs from the config:
 ``factory(config)`` for attention / feed-forward, ``factory(model_dim)`` for
 normalization and ``factory(config)`` for residual (returning a function).
 '''
-from codon import *
+from typing import Any, Callable, Dict, Optional
+import torch
+import torch.nn as nn
 
 from .config import DecoderLayerConfig
 from codon.block.attention import (

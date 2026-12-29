@@ -1,4 +1,5 @@
-from codon import *
+import torch
+import torch.nn as nn
 
 
 def string_has(content: str, keywords:list[str], strict:bool=False) -> bool:

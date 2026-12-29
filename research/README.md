@@ -1,5 +1,22 @@
 # 因果音频编解码器
 
+## 训练代码导航
+
+从项目根目录运行原有命令。训练脚本负责解析用户选择并启动训练，共享逻辑放在下列模块。
+
+| 模块 | 修改场景 |
+| --- | --- |
+| `start/train_audio.py`、`research/train_pipeline.py` | 分别启动 TinyAudioCodec 和研究模型的训练 |
+| `research/audio/config.py` | 模型规模、编解码器配置覆盖、设备选择 |
+| `research/audio/options.py` | Pipeline 参数、校验、批量大小与学习率调度步数 |
+| `research/audio/runner.py` | 组装数据与训练管线，处理恢复和自动降档 |
+| `research/audio/pipeline.py` | 模型输出适配、多损失计算 |
+| `research/audio/callbacks.py`、`samples.py` | 进度、定期保存、音频与梅尔谱对照 |
+| `research/audio/speaker_data.py` | 加载冻结的音频模型，构造说话人训练和微调样本 |
+| `research/checkpoint_io.py` | 提取模型权重，原子写入音频和图像实验检查点 |
+
+新增实验直接导入共享模块。旧脚本可继续从 `research.train_pipeline` 导入原有回调和调度函数。通用模型、损失、算子和基础训练管线分别维护在 `codon/block/vae`、`codon/loss`、`codon/ops/audio` 和 `codon/pipeline/audio`。
+
 ## TinyAudioCodec
 
 正式组件从 codon.block.vae 导入，包括 CausalAudioVAE、NearestCausalUpsample、SpeakerEmbedder、TinyImageVAE 和 align_reconstruction。频谱损失位于 codon.loss.audio。正式 AudioAutoencoderPipeline 根据模型声明的 reconstruction_delay 对齐波形及 SNR，spectral_weight 控制频谱项。research 保留旧导入路径及实验性的 ChipLM 对齐和条件解码逻辑。

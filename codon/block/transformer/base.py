@@ -1,5 +1,8 @@
 '''Base Transformer decoder layer with config-driven building blocks and hooks.'''
-from codon import *
+from typing import Any, Dict, Optional, Union
+import torch
+import torch.nn as nn
+from codon.base import BasicModel
 from codon.utils import safecode
 
 from codon.block.embedding import BasicEmbedding

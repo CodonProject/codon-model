@@ -1,4 +1,6 @@
-from codon import *
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
+import torch
+import math
 
 from torch.utils.data import DataLoader, IterableDataset
 

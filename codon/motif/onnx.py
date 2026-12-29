@@ -1,4 +1,5 @@
-from codon.base import *
+import torch
+from codon.base import BasicModel
 from codon.utils.onnx import patch_rms_norm
 
 from typing import TYPE_CHECKING, Tuple, Optional, Any

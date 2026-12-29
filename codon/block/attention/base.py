@@ -1,4 +1,8 @@
-from codon import *
+from typing import Optional
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from codon.base import BasicModel
 from codon.ops import AttentionOutput
 from codon.block.embedding import BasicEmbedding
 from codon.model.cache import BasicLayerCache, LinearAttentionLayerCache

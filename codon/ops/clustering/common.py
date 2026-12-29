@@ -1,4 +1,4 @@
-from codon import *
+import torch
 
 
 def _rgb_to_lab_pytorch(img_tensor: torch.Tensor) -> torch.Tensor:

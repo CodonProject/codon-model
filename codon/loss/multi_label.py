@@ -1,4 +1,6 @@
-from codon import *
+import torch
+import torch.nn.functional as F
+from codon.loss.base import BasicLoss
 from codon.loss.base import LossOutput, register_loss
 
 
