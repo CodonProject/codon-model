@@ -28,7 +28,7 @@ def _cast_weight_cached(module, name: str, weight: torch.Tensor, dtype: torch.dt
         is_tracing = is_exporting() or torch.compiler.is_compiling()
     except Exception:
         pass
-    if torch.is_grad_enabled() or is_tracing:
+    if torch.is_grad_enabled() or is_tracing or weight.is_inference():
         return weight.to(dtype)
     cache = module.__dict__.get('_norm_cast_cache')
     if cache is None:
@@ -148,23 +148,50 @@ class _L1RMSNormFunc(torch.autograd.Function):
         return dx.to(orig_dtype), d_gamma.to(gamma.dtype), None, None
 
 
+def _standardize(x, dim, eps):
+    if not x.is_cuda or is_exporting():
+        mean = x.mean(dim=dim, keepdim=True)
+        var = x.var(dim=dim, keepdim=True, unbiased=False)
+    else:
+        var, mean = torch.var_mean(x, dim=dim, keepdim=True, unbiased=False)
+    return (x - mean) * torch.rsqrt(var + eps)
+
+
 class RMSNorm(BasicModel):
     """
     Root Mean Square Normalization (RMSNorm).
     Formula: y = (x / RMS(x)) * gamma
     """
-    def __init__(self, d_model: int, eps: float = 1e-6, channel_first: bool = False):
+    def __init__(self, d_model: int, eps: float = 1e-6, channel_first: bool = False, *, backend="auto"):
         super().__init__()
+        if backend not in ("auto", "torch", "triton"):
+            raise ValueError(f"Unknown RMSNorm backend {backend!r}")
+        self.backend = backend
         self.eps = eps
         self.channel_first = channel_first
         self.gamma = nn.Parameter(torch.ones(d_model))
 
+    def explain_backend(self, x):
+        if self.backend != "triton":
+            return "torch: native RMSNorm" if HAS_NATIVE_RMSNORM and not self.channel_first else "torch: reference RMSNorm"
+        from codon.ops.residual_norm import fused_add_rmsnorm_eligible
+        if self.channel_first or x.device != self.gamma.device or not fused_add_rmsnorm_eligible(x, x, self.gamma):
+            return "unavailable: Triton requires compatible contiguous channel-last CUDA inputs"
+        return "triton: standalone RMSNorm"
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.backend == "triton":
+            from codon.ops.residual_norm import fused_add_rmsnorm_eligible, triton_rmsnorm
+            if (self.channel_first or x.device != self.gamma.device
+                    or not fused_add_rmsnorm_eligible(x, x, self.gamma)):
+                raise RuntimeError("Triton RMSNorm requires contiguous channel-last CUDA inputs and matching weights")
+            return triton_rmsnorm(x, self.gamma, self.eps)
         dim = 1 if self.channel_first else -1
         
-        if is_exporting():
+        if is_exporting() or ((self.channel_first or not HAS_NATIVE_RMSNORM)
+                              and (x.dtype == torch.float64 or x.ndim == 1)):
             orig_dtype = x.dtype
-            x_f32 = x.float()
+            x_f32 = x if x.dtype == torch.float64 else x.float()
             rms = torch.rsqrt(x_f32.pow(2).mean(dim=dim, keepdim=True) + self.eps)
             x_normed = (x_f32 * rms).to(orig_dtype)
             gamma = _reshape_parameter(self.gamma, x.ndim, self.channel_first)
@@ -214,9 +241,9 @@ class ZCRMSNorm(BasicModel):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         dim = 1 if self.channel_first else -1
         
-        if is_exporting():
+        if is_exporting() or x.dtype == torch.float64 or x.ndim == 1:
             orig_dtype = x.dtype
-            x_f32 = x.float()
+            x_f32 = x if x.dtype == torch.float64 else x.float()
             rms = torch.rsqrt(x_f32.pow(2).mean(dim=dim, keepdim=True) + self.eps)
             x_normed = (x_f32 * rms).to(orig_dtype)
             gamma = _reshape_parameter(self.gamma, x.ndim, self.channel_first)
@@ -244,10 +271,8 @@ class LayerNorm(BasicModel):
             return F.layer_norm(x, (x.size(-1),), weight, bias, self.eps)
             
         orig_dtype = x.dtype
-        x_f32 = x.float()
-        mean = x_f32.mean(dim=dim, keepdim=True)
-        var = x_f32.var(dim=dim, keepdim=True, unbiased=False)
-        x_normed = (x_f32 - mean) * torch.rsqrt(var + self.eps)
+        x_f32 = x if x.dtype == torch.float64 else x.float()
+        x_normed = _standardize(x_f32, dim, self.eps)
         
         weight = _reshape_parameter(self.weight, x.ndim, self.channel_first)
         bias = _reshape_parameter(self.bias, x.ndim, self.channel_first)
@@ -267,10 +292,8 @@ class ZCLayerNorm(BasicModel):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         dim = 1 if self.channel_first else -1
         orig_dtype = x.dtype
-        x_f32 = x.float()
-        mean = x_f32.mean(dim=dim, keepdim=True)
-        var = x_f32.var(dim=dim, keepdim=True, unbiased=False)
-        x_normed = (x_f32 - mean) * torch.rsqrt(var + self.eps)
+        x_f32 = x if x.dtype == torch.float64 else x.float()
+        x_normed = _standardize(x_f32, dim, self.eps)
         
         weight = _reshape_parameter(
             _cast_weight_cached(self, 'weight', self.weight, orig_dtype),
@@ -293,7 +316,7 @@ class ScaleNorm(BasicModel):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         dim = 1 if self.channel_first else -1
         orig_dtype = x.dtype
-        x_f32 = x.float()
+        x_f32 = x if x.dtype == torch.float64 else x.float()
         
         l2_norm = torch.rsqrt(x_f32.pow(2).sum(dim=dim, keepdim=True) + self.eps)
         x_normed = (x_f32 * l2_norm).to(orig_dtype)
@@ -318,9 +341,9 @@ class L1RMSNorm(BasicModel):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         dim = 1 if self.channel_first else -1
         
-        if is_exporting():
+        if is_exporting() or x.dtype == torch.float64 or x.ndim == 1:
             orig_dtype = x.dtype
-            x_f32 = x.float()
+            x_f32 = x if x.dtype == torch.float64 else x.float()
             mean_abs = x_f32.abs().mean(dim=dim, keepdim=True)
             x_normed = (x_f32 / (mean_abs + self.eps)).to(orig_dtype)
             gamma = _reshape_parameter(self.gamma, x.ndim, self.channel_first)

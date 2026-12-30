@@ -16,6 +16,7 @@ torch.compile tracing and export keep the eager path.
 """
 
 import os
+from functools import lru_cache
 
 import torch
 
@@ -44,13 +45,16 @@ if _HAS_TRITON:
         mask = cols < D
         base = row * D
         x = tl.load(X + base + cols, mask=mask, other=0.0).to(tl.float32)
-        u = tl.load(U + base + cols, mask=mask, other=0.0).to(tl.float32)
-        r = x + u
+        if U is None:
+            r = x
+        else:
+            u = tl.load(U + base + cols, mask=mask, other=0.0).to(tl.float32)
+            r = x + u
+            tl.store(RES + base + cols, r, mask=mask)
         r2 = tl.where(mask, r * r, 0.0)
         inv = tl.rsqrt(tl.sum(r2, axis=0) / D + EPS)
         w = tl.load(W + cols, mask=mask, other=0.0).to(tl.float32)
         y = r * inv * w
-        tl.store(RES + base + cols, r, mask=mask)
         tl.store(Y + base + cols, y, mask=mask)
         tl.store(INV + row, inv)
 
@@ -152,25 +156,41 @@ def _block_for(d: int) -> int:
     return max(16, triton.next_power_of_2(d))
 
 
+@lru_cache(maxsize=1)
+def _tuned_forward():
+    # Optional tuning for repeated workloads. Older Triton versions cache only in memory.
+    import inspect
+    options = {"cache_results": True} if "cache_results" in inspect.signature(triton.autotune).parameters else {}
+    return triton.autotune(
+        configs=[triton.Config({}, num_warps=w) for w in (1, 2, 4, 8)],
+        key=["N_ROWS", "D"], **options,
+    )(_add_rmsnorm_fwd_kernel)
+
+
 class _FusedAddRMSNormFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, update, weight, eps):
         rows = x.numel() // x.size(-1)
         D = x.size(-1)
         block = _block_for(D)
-        residual = torch.empty_like(x)
+        residual = torch.empty_like(x) if update is not None else x
         out = torch.empty_like(x)
         inv = torch.empty(rows, dtype=torch.float32, device=x.device)
-        _add_rmsnorm_fwd_kernel[(rows,)](
+        tune = (update is None and os.getenv("CODON_TUNE_RMSNORM") == "1"
+                and not torch.cuda.is_current_stream_capturing())
+        kernel = _tuned_forward() if tune else _add_rmsnorm_fwd_kernel
+        kernel[(rows,)](
             x, update, weight, residual, out, inv,
             rows,
             float(eps),
-            D=D, BLOCK=block, num_warps=4,
+            D=D, BLOCK=block, **({} if tune else {"num_warps": 4}),
         )
         ctx.save_for_backward(residual, weight, inv)
         ctx.eps = float(eps)
         ctx.weight_requires_grad = weight.requires_grad
-        ctx.update_dtype = update.dtype
+        ctx.update_dtype = update.dtype if update is not None else None
+        if update is None:
+            ctx.set_materialize_grads(False)
         return residual, out
 
     @staticmethod
@@ -199,8 +219,16 @@ class _FusedAddRMSNormFunction(torch.autograd.Function):
             grad_weight = partials.sum(dim=0).to(weight.dtype)
         else:
             grad_weight = None
+        if ctx.update_dtype is None:
+            return grad_x, None, grad_weight, None
         grad_update = grad_x if grad_x.dtype == ctx.update_dtype else grad_x.to(ctx.update_dtype)
         return grad_x, grad_update, grad_weight, None
+
+
+def triton_rmsnorm(x, weight, eps):
+    """Reuse the fused kernel without allocating a residual or reading an update."""
+    with torch.cuda.device(x.device):
+        return _FusedAddRMSNormFunction.apply(x, None, weight, eps)[1]
 
 
 def fused_add_rmsnorm(

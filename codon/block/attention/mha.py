@@ -68,6 +68,7 @@ class MultiHeadAttention(BasicAttention):
         chunk_size: Optional[int] = None,
         chunk_window_size: Optional[int] = None,
         sink_chunks: int = 0,
+        backend: str = "auto",
     ):
         '''
         Initialize a standard MHA / GQA attention layer.
@@ -183,7 +184,12 @@ class MultiHeadAttention(BasicAttention):
         self.chunk_window_size = chunk_window_size
         self.sink_chunks = 0 if sink_chunks is None else sink_chunks
         self.rope_dim = rope_dim
-        self.use_triton = use_triton
+        if backend not in ("auto", "torch", "sdpa", "triton"):
+            raise ValueError(f"Unknown attention backend {backend!r}")
+        if use_triton and backend in ("torch", "sdpa"):
+            raise ValueError("use_triton conflicts with the selected backend")
+        self.backend = backend
+        self.use_triton = use_triton or backend == "triton"
         self.native_gqa = bool(native_gqa)
         if rope_dim < 0 or rope_dim >= self.head_dim:
             raise ValueError(
@@ -232,6 +238,28 @@ class MultiHeadAttention(BasicAttention):
         self.int8_projections = ()
         if qat != 'none':
             self.int8_projections = self._apply_qat(qat)
+
+    def explain_backend(self, x, *, output_attentions=False, attention_mask=None):
+        """Preflight the attention core before projection or cache updates."""
+        if self.backend == "torch":
+            return "torch: explicit attention"
+        if output_attentions:
+            return ("torch: attention weights requested" if self.backend == "auto"
+                    else "unavailable: attention weights require torch")
+        if not self.use_triton:
+            return "sdpa: PyTorch selects the device kernel"
+        reasons = []
+        if not HAS_TRITON_GQA or not x.is_cuda:
+            reasons.append("Triton GQA needs CUDA and Triton")
+        if torch.is_grad_enabled() and (x.requires_grad or any(p.requires_grad for p in self.parameters())):
+            reasons.append("forward-only kernel")
+        if attention_mask is not None or (self.training and self.dropout):
+            reasons.append("mask or dropout")
+        if not triton_gqa_shape_ok(self.head_dim, self.num_heads, self.num_kv_heads):
+            reasons.append("head dimensions")
+        if reasons:
+            return ("unavailable: " if self.backend == "triton" else "sdpa: ") + ", ".join(reasons)
+        return "triton: subject to projected dtype and cache layout"
 
     def _apply_qat(self, mode: str) -> Tuple[str, ...]:
         '''
@@ -511,7 +539,7 @@ class MultiHeadAttention(BasicAttention):
         # Audio-only short-query specialization; other users retain the normal dispatch.
         audio_attention = getattr(self, "audio_attention", None)
         short_out = None
-        if (audio_attention is not None and use_cache and attention_mask is None
+        if (self.backend == "auto" and audio_attention is not None and use_cache and attention_mask is None
                 and self.is_causal and not output_attentions and self.chunk_size is None
                 and not self.training and not self.use_triton):
             short_out = audio_attention(q, k, v, self.window_size)
@@ -523,7 +551,8 @@ class MultiHeadAttention(BasicAttention):
             return AttentionOutput(output=out, past_key_value=current_key_value)
 
         # Triton GQA Prefill / Decode
-        if triton_eligible and HAS_TRITON_GQA and attention_mask is None:
+        if (triton_eligible and HAS_TRITON_GQA and attention_mask is None
+                and not (torch.is_grad_enabled() and (k.requires_grad or v.requires_grad))):
             if q_len == 1:
                 out = triton_gqa_decode(
                     q, k, v,
@@ -548,6 +577,9 @@ class MultiHeadAttention(BasicAttention):
                 out = out * G
             return AttentionOutput(output=out, past_key_value=current_key_value)
 
+        if self.backend == "triton":
+            raise RuntimeError("Triton GQA requires compatible CUDA inference inputs without an explicit mask")
+
         # ---- 3. GQA heads ----
         # By default K/V is explicitly copied to the query head count so SDPA can use the mem-efficient / flash fused kernels.
         # Measured (RTX 5070 Laptop, torch 2.13, bf16, [2,8,2048,96]): expand + is_causal 1.13 ms /
@@ -562,8 +594,14 @@ class MultiHeadAttention(BasicAttention):
             v = v.reshape(batch_size, self.num_heads, kv_seq_len_total, self.head_dim)
 
         # ---- 4. Scaled dot-product attention ----
+        # CPU BF16 SDPA can round differently for a single query and a prefill.
+        # Keep QAT projections quantized, accumulating attention in float32.
+        attn_dtype = q.dtype
+        if self.qat != "none" and q.device.type == "cpu" and q.dtype == torch.bfloat16:
+            q, k, v = q.float(), k.float(), v.float()
         attn_output = apply_attention(
             q, k, v,
+            backend=self.backend,
             attention_mask=attention_mask,
             output_attentions=output_attentions,
             is_causal=self.is_causal,
@@ -584,7 +622,7 @@ class MultiHeadAttention(BasicAttention):
             ),
         )
 
-        output = attn_output.output
+        output = attn_output.output.to(attn_dtype)
         attention_weights = attn_output.attention_weights
         output = output.transpose(1, 2).contiguous().view(batch_size, q_len, self.hidden_size)
         output = self.o_proj(output)

@@ -32,6 +32,9 @@ find `crtdbg.h`.
 
 ## Running the tests
 
+On Windows use `./test/run_windows.ps1 -q` or `python -X utf8 -m pytest -q`.
+This lets TorchInductor read UTF-8 templates under a non-UTF-8 system locale.
+
 ```bash
 python -m pytest test -q                      # full suite
 python -m pytest test/test_attention.py -q    # one module while iterating

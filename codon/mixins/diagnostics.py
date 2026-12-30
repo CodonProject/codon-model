@@ -1,5 +1,8 @@
 import torch
 import dataclasses
+import math
+
+from ._reductions import norms, values
 
 @dataclasses.dataclass
 class ModelIssues:
@@ -12,7 +15,7 @@ class ModelIssues:
 
     @property
     def has_issues(self) -> bool:
-        return bool(self.nan_params or self.inf_params or self.nan_grads or self.inf_params or self.unused_params)
+        return bool(self.nan_params or self.inf_params or self.nan_grads or self.inf_grads or self.unused_params)
 
     def __repr__(self) -> str:
         if not self.has_issues: return f'{self.model_class_name}(Status: HEALTHY)'
@@ -92,11 +95,22 @@ class DiagnosticsMixin:
 
     @property
     def state_signature(self) -> tuple:
+        """Keep the public sequence of (parameter version, gradient signature) pairs."""
+        return self._diagnostic_signature(for_cache=False)
+
+    def _diagnostic_signature(self, *, for_cache):
         signature = []
-        for _, param in self.named_parameters():
+        for name, param in self.named_parameters():
             grad = param.grad
-            grad_sig = (id(grad), grad._version) if grad is not None else (None, 0)
-            signature.append((param._version, grad_sig))
+            # Inference tensors have no version counter. Never reuse their reports.
+            version = None if param.is_inference() else param._version
+            grad_sig = (None, 0) if grad is None else (id(grad), None if grad.is_inference() else grad._version)
+            if for_cache:
+                if version is None or grad_sig[1] is None:
+                    return None
+                signature.append((name, id(param), param.requires_grad, version, grad_sig))
+            else:
+                signature.append((version, grad_sig))
         return tuple(signature)
 
     @property
@@ -123,42 +137,66 @@ class DiagnosticsMixin:
     
     @property
     def grad_norm(self) -> float:
-        # Gather per-parameter norms on-device and perform a single host sync
-        # (the previous implementation called .item() once per parameter).
-        norms = [
-            torch.linalg.vector_norm(p.grad.detach(), 2, dtype=torch.float32)
-            for p in self.parameters()
-            if p.requires_grad and p.grad is not None
-        ]
-        if not norms:
-            return 0.0
-        return torch.stack(norms).pow(2).sum().sqrt().item()
-    
+        return math.hypot(*norms(p.grad for p in self.parameters()
+                                 if p.requires_grad and p.grad is not None))
+
     @property
     def has_grad(self) -> bool:
         return any(p.grad is not None for p in self.parameters() if p.requires_grad)
     
     @property
     def issue(self) -> ModelIssues:
-        current_signature = self.state_signature
-        if self._cached_issues is not None and self._cached_state_signature == current_signature:
+        current_signature = self._diagnostic_signature(for_cache=True)
+        if (current_signature is not None and getattr(self, '_cached_issues', None) is not None
+                and self._cached_state_signature == current_signature):
             return self._cached_issues
         
-        nan_params, inf_params, nan_grads, inf_grads, unused_params = [], [], [], [], []
+        issues = ModelIssues(model_class_name=type(self).__name__)
+        checks = []
+        has_grad = False
         for name, param in self.named_parameters():
-            if param.requires_grad and param.grad is None: unused_params.append(name)
-            if param.numel() > 0:
-                if not torch.isfinite(param).all():
-                    if torch.isnan(param).any(): nan_params.append(name)
-                    if torch.isinf(param).any(): inf_params.append(name)
-            if param.grad is not None and param.grad.numel() > 0:
-                if not torch.isfinite(param.grad).all():
-                    if torch.isnan(param.grad).any(): nan_grads.append(name)
-                    if torch.isinf(param.grad).any(): inf_grads.append(name)
-        
-        issues = ModelIssues(
-            model_class_name=self.__class__.__name__, nan_params=nan_params, inf_params=inf_params,
-            nan_grads=nan_grads, inf_grads=inf_grads, unused_params=unused_params if self.has_grad else []
-        )
+            checks.append((name, param, issues.nan_params, issues.inf_params))
+            if param.grad is not None:
+                has_grad |= param.requires_grad
+                checks.append((name, param.grad, issues.nan_grads, issues.inf_grads))
+            elif param.requires_grad:
+                issues.unused_params.append(name)
+        if not has_grad:
+            issues.unused_params.clear()
+
+        # Infinity norm cannot overflow for finite real inputs. Only anomalies
+        # need a second pass to distinguish NaN, Inf, or both.
+        maxima = norms((t for _, t, _, _ in checks), math.inf)
+        for (name, tensor, nans, infs), maximum in zip(checks, maxima):
+            if not math.isfinite(maximum):
+                data = values(tensor)
+                if torch.isnan(data).any():
+                    nans.append(name)
+                if torch.isinf(data).any():
+                    infs.append(name)
         self._cached_issues, self._cached_state_signature = issues, current_signature
         return issues
+
+    def summary(self, *args, **kwargs):
+        from codon.kit.inspect_model import summary
+        return summary(self, *args, **kwargs)
+
+    def profile(self, *args, **kwargs):
+        from codon.kit.inspect_model import profile
+        return profile(self, *args, **kwargs)
+
+    def benchmark(self, *args, **kwargs):
+        from codon.kit.inspect_model import benchmark
+        return benchmark(self, *args, **kwargs)
+
+    def estimate_memory(self, *args, **kwargs):
+        from codon.kit.inspect_model import estimate_memory
+        return estimate_memory(self, *args, **kwargs)
+
+    def check_shapes(self, *args, **kwargs):
+        from codon.kit.inspect_model import check_shapes
+        return check_shapes(self, *args, **kwargs)
+
+    def check_gradients(self, *args, **kwargs):
+        from codon.kit.inspect_model import check_gradients
+        return check_gradients(self, *args, **kwargs)

@@ -193,9 +193,38 @@ class Stack(BasicModel):
 
         self.layers = nn.ModuleList(layers)
         self.final_norm = final_norm
+        self._checkpoint_layers = frozenset()
         self._plans = tuple(_plan_layer(layer, index) for index, layer in enumerate(layers))
         if gradient_checkpointing:
             self.set_checkpoint(True)
+
+    @classmethod
+    def from_factory(cls, factory, depth, *, share_weights=False, checkpoint_layers=(), **kwargs):
+        """Build layers by index. Sharing reuses the entire module, including buffers."""
+        if isinstance(depth, bool) or not isinstance(depth, int) or depth < 1:
+            raise ValueError("depth must be a positive integer")
+        layers = [factory(0)] * depth if share_weights else [factory(i) for i in range(depth)]
+        return cls(layers, **kwargs).checkpoint_layers(checkpoint_layers)
+
+    def checkpoint_layers(self, indices):
+        """Checkpoint selected layer calls during training, including native torch modules."""
+        chosen = frozenset(indices)
+        if any(type(i) is not int or not 0 <= i < len(self) for i in chosen):
+            raise IndexError("checkpoint layer index out of range")
+        self._checkpoint_layers = chosen
+        return self
+
+    def replace_layer(self, index, layer):
+        """Refresh the call signature together with the module, even for shared stacks."""
+        if not isinstance(layer, nn.Module):
+            raise TypeError("layer must be an nn.Module")
+        plans = list(self._plans)
+        plans[index] = _plan_layer(layer, index)
+        if not self.training:
+            layer.eval()
+        self.layers[index] = layer
+        self._plans = tuple(plans)
+        return self
 
     def __len__(self) -> int:
         return len(self.layers)
@@ -206,14 +235,14 @@ class Stack(BasicModel):
     def __iter__(self):
         return iter(self.layers)
 
-    def alloc_cache(self) -> ModelCache:
+    def alloc_cache(self, *, static_capacity=None) -> ModelCache:
         '''
         Build a ready-to-use :class:`ModelCache` for this Stack.
 
         Each layer's own ``alloc_cache()`` is used when present, otherwise a cache is
         built for its ``attn`` module with :func:`codon.model.cache.build_cache`. Layer
         entries are keyed by their integer index; layers that do not support caching
-        are omitted.
+        are omitted. Set static_capacity for fixed-window KV decode only.
         '''
         caches = ModelCache()
         for index, (layer, plan) in enumerate(zip(self.layers, self._plans)):
@@ -227,6 +256,13 @@ class Stack(BasicModel):
                 ) from e
             if entry is not None:
                 caches[index] = entry
+        if static_capacity is not None:
+            if type(static_capacity) is not int or static_capacity < 1:
+                raise ValueError("static_capacity must be a positive integer")
+            if not len(caches) or not all(hasattr(c, "enable_static_window") for c in caches.values()):
+                raise ValueError("All cached layers must support static KV windows")
+            for entry in caches.values():
+                entry.enable_static_window(static_capacity)
         return caches
 
     def describe(self) -> List[dict]:
@@ -346,6 +382,9 @@ class Stack(BasicModel):
         x = hidden_states
         layer_in = x
         aux_loss = None
+        recompute = self.training and torch.is_grad_enabled() and bool(self._checkpoint_layers)
+        if recompute and cache is not None:
+            raise ValueError("Layer checkpointing cannot replay mutable caches")
         all_attentions = [] if output_attentions else None
         all_hidden_states = [x] if output_hidden_states else None
         last_state = None
@@ -383,11 +422,14 @@ class Stack(BasicModel):
                     kwargs[name] = value
 
             try:
+                args = () if plan.hidden_keyword else (layer_in,)
                 if plan.hidden_keyword:
                     kwargs['hidden_states'] = layer_in
-                    out = layer(**kwargs)
+                if recompute and index in self._checkpoint_layers:
+                    from torch.utils.checkpoint import checkpoint
+                    out = checkpoint(layer, *args, use_reentrant=False, **kwargs)
                 else:
-                    out = layer(layer_in, **kwargs)
+                    out = layer(*args, **kwargs)
                 if torch.is_tensor(out):
                     obj = None
                     x = out

@@ -28,15 +28,17 @@ def _solve_unit_lower_doubling(L, R):
     '''
     C = L.shape[-1]
     eye = torch.eye(C, device=L.device, dtype=L.dtype)
-    N = eye - L                                  # strictly lower-triangular, nilpotent
-    P = eye.expand_as(L).clone()
+    N = L - eye                                  # strictly lower-triangular, nilpotent
+    # Apply the partial sum directly to R, skipping a final unused square.
+    result = R
     S = -N
     m = 1
     while m < C:
-        P = P + S @ P
-        S = S @ S
+        result = result + S @ result
         m *= 2
-    return P @ R
+        if m < C:
+            S = S @ S
+    return result
 
 
 def solve_unit_lower(L, R):

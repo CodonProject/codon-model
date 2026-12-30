@@ -146,10 +146,12 @@ class DecodeGraph:
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             for _ in range(self.warmup):
+                # Reuse the target slot even when it is the last free position.
+                self._set_position(start_pos)
                 self._run(x, start_pos)
         torch.cuda.current_stream().wait_stream(stream)
 
-        # Warm-up advanced the cache by warmup steps; graph construction must start from the target state, otherwise the graph reads the
+        # Warm-up advanced the cache; graph construction must start from the target state, otherwise the graph reads the
         # after-warm-up state (and the hard-coded write offsets would be wrong too).
         self._set_position(start_pos)
         _restore(snap)

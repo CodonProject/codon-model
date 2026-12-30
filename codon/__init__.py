@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     import torch.nn as nn
     import torch.nn.functional as F
     from . import optim
-    from .base import BasicModel
+    from .base import BasicModel, CoreModel
     from .optim.base import BasicOptimizer
     from .config import BasicConfig
     from .pipeline.base import BasicPipeline
@@ -45,7 +45,7 @@ if TYPE_CHECKING:
 __getattr__, __dir__ = _lazy_exports(
     globals(),
     {
-        ".base": ("BasicModel",),
+        ".base": ("BasicModel", "CoreModel"),
         ".optim.base": ("BasicOptimizer",),
         ".config": ("BasicConfig",),
         ".pipeline.base": ("BasicPipeline",),
@@ -110,6 +110,7 @@ __all__ = [
     "field",
     # Base
     "BasicModel",
+    "CoreModel",
     "BasicLoss",
     "BasicOptimizer",
     "BasicConfig",

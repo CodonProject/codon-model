@@ -136,6 +136,17 @@ def _in_chunk_decay_torch(q, k, g):
     the product is exact. s = 1, 2, 4, ..., C/2 covers every element of the lower triangle exactly once.
     '''
     B, H, N, C, Dk = q.shape
+    # Small tiles fit a direct pairwise decay. Avoid the compiled scatter loop
+    # and the rounding of two exponentials around a block pivot.
+    if C <= 64 and Dk <= 32 and q.numel() * C <= 1048576:
+        pos = torch.arange(C, device=q.device)
+        lower = pos[:, None] > pos[None, :]
+        delta = g.unsqueeze(-2) - g.unsqueeze(-3)
+        decay = delta.masked_fill(~lower.unsqueeze(-1), -torch.inf).exp()
+        keys = k.unsqueeze(-3) * decay
+        attn = (q.unsqueeze(-2) * keys).sum(-1)
+        coll = (k.unsqueeze(-2) * keys).sum(-1)
+        return attn + torch.diag_embed((q * k).sum(-1)), coll
     dev = q.device
     attn = q.new_zeros(B, H, N, C, C)
     coll = q.new_zeros(B, H, N, C, C)

@@ -11,11 +11,12 @@ from codon.mixins import (
 TBasicModel = TypeVar('TBasicModel', bound='BasicModel')
 
 
+class CoreModel(nn.Module, DeviceDtypeMixin, ParameterMixin, DiagnosticsMixin):
+    """Minimal PyTorch model with device, parameter and diagnostic helpers."""
+
+
 class BasicModel(
-    nn.Module,
-    DeviceDtypeMixin,
-    ParameterMixin,
-    DiagnosticsMixin,
+    CoreModel,
     ExecutionContextMixin,
     TrainingUtilsMixin,
     SerializationMixin,

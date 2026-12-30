@@ -368,6 +368,7 @@ def apply_attention(
     chunk_size: int = None,
     chunk_window_size: int = None,
     sink_chunks: int = 0,
+    backend: str = "auto",
 ) -> AttentionOutput:
     ''' 
     Compute scaled dot-product attention.
@@ -450,6 +451,9 @@ def apply_attention(
         if window_size < src_len - 1:
             window = window_size
     q_end = src_len if window_q_end is None else window_q_end
+    # Static caches align queries with the written prefix, not the allocated capacity.
+    if window is None and is_causal and tgt_len > 1 and q_end != src_len:
+        window = src_len
 
     # Under mixed precision K/V may be fp32 (projection layers / cache); unify to the query dtype so the backend accepts it
     if key_states.dtype != query_states.dtype:
@@ -503,7 +507,11 @@ def apply_attention(
     #   (a) the caller supplied a mask;
     #   (b) causal with `tgt_len != src_len` (chunked prefill with cache) - backends disagree on the alignment
     #       convention when q_len != kv_len, so explicit right-bottom alignment is the safest.
-    if not output_attentions:
+    if backend not in ("torch", "auto", "sdpa"):
+        raise ValueError(f"Unknown attention backend {backend!r}")
+    if output_attentions and backend == "sdpa":
+        raise ValueError("SDPA cannot return attention weights")
+    if not output_attentions and backend != "torch":
         kwargs = {}
         if enable_gqa and _SUPPORTS_GQA_SDPA:
             kwargs['enable_gqa'] = True
@@ -603,7 +611,8 @@ def apply_attention(
                 output = _sdpa_call()
             return AttentionOutput(output=output, attention_weights=None)
         except (RuntimeError, TypeError):
-            pass
+            if backend == "sdpa":
+                raise
 
     # ---- hand-written path: attention weights are needed, or the backend rejected the call above ----
     if key_states.shape[1] != query_states.shape[1]:
@@ -621,10 +630,11 @@ def apply_attention(
     if chunk_mask is not None:
         attention_mask = chunk_mask if attention_mask is None else attention_mask + chunk_mask
     else:
-        if attention_mask is None and is_causal and tgt_len > 1:
-            attention_mask = _additive_causal_mask(
+        if window is None and is_causal and tgt_len > 1:
+            causal = _additive_causal_mask(
                 tgt_len, src_len, query_states.dtype, query_states.device
             )
+            attention_mask = causal if attention_mask is None else attention_mask + causal
 
         if window is not None:
             win = _additive_sliding_window_mask(
@@ -638,10 +648,14 @@ def apply_attention(
 
     if attention_mask is not None:
         scores = scores + attention_mask.to(scores.dtype)
-    attention_weights = torch.softmax(scores, dim=-1)
+    if attention_mask is not None:
+        empty = torch.isneginf(scores).all(dim=-1, keepdim=True)
+        attention_weights = torch.softmax(scores.masked_fill(empty, 0), dim=-1).masked_fill(empty, 0)
+    else:
+        attention_weights = torch.softmax(scores, dim=-1)
 
     if dropout > 0.0:
         attention_weights = F.dropout(attention_weights, p=dropout)
     output = torch.matmul(attention_weights, value_states)
 
-    return AttentionOutput(output=output, attention_weights=attention_weights)
+    return AttentionOutput(output=output, attention_weights=attention_weights if output_attentions else None)

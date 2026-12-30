@@ -111,6 +111,7 @@ class KVLayerCache(BasicLayerCache):
         self.grow_factor = float(grow_factor)
         self.min_grow = int(min_grow)
         self._static = False
+        self._static_capacity = None
         self._mask_buf: Optional[torch.Tensor] = None
         self._mask_len: int = 0
 
@@ -135,6 +136,10 @@ class KVLayerCache(BasicLayerCache):
         Returns:
             KVLayerCache: self.
         '''
+        if capacity is not None:
+            if type(capacity) is not int or capacity <= 0:
+                raise ValueError("capacity must be a positive integer")
+            self._static_capacity = max(capacity, self._len)
         self._static = True
         if capacity is not None and self._k_buf is not None:
             target = max(int(capacity), self._len)
@@ -154,7 +159,7 @@ class KVLayerCache(BasicLayerCache):
         for name, src_buf in (('_k_buf', self._k_buf), ('_v_buf', self._v_buf)):
             shape = list(src_buf.shape)
             shape[self._dim] = target
-            new_buf = torch.empty(shape, dtype=src_buf.dtype, device=src_buf.device)
+            new_buf = torch.zeros(shape, dtype=src_buf.dtype, device=src_buf.device)
             if self._len > 0:
                 new_buf.narrow(self._dim, 0, self._len).copy_(
                     src_buf.narrow(self._dim, 0, self._len)
@@ -311,13 +316,15 @@ class KVLayerCache(BasicLayerCache):
             self._len = 0
             self._total_len = 0
             self._cap = 0
-            cap = max(n, self.min_grow)
+            cap = self._static_capacity or max(n, self.min_grow)
             k_shape = list(k_new.shape)
             k_shape[dim] = cap
             v_shape = list(v_new.shape)
             v_shape[dim] = cap
-            self._k_buf = torch.empty(k_shape, dtype=k_new.dtype, device=k_new.device)
-            self._v_buf = torch.empty(v_shape, dtype=v_new.dtype, device=v_new.device)
+            # Static views expose the whole window. Uninitialized NaNs survive masking.
+            allocate = torch.zeros if self._static else torch.empty
+            self._k_buf = allocate(k_shape, dtype=k_new.dtype, device=k_new.device)
+            self._v_buf = allocate(v_shape, dtype=v_new.dtype, device=v_new.device)
             self._cap = cap
         else:
             if self._k_buf.device != k_new.device or self._k_buf.dtype != k_new.dtype:

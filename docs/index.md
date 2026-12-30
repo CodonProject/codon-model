@@ -4,6 +4,8 @@ Codon is a PyTorch toolbox designed for research-driven prototyping and experime
 
 [Build a first model on the meta device and check its parameter budget](modeling-audit.md)
 
+[Stack factories, initialization, profiling and backend controls](modeling-tools.md)
+
 ## Overview
 
 Codon is **not** a general-purpose large model training framework. Instead, it prioritizes the following three core workflows:
